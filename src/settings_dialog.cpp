@@ -213,7 +213,11 @@ std::vector<SettingDescriptor> build_descriptors() {
   // Playback & seek tab
   choice(SettingId::SeekMode, SettingsTab::Playback, "SEEKING", "Seek mode", "Responsive, or the original behaviour", "seek-mode", {"Responsive", "Legacy"}, {"responsive", "legacy"}, "responsive");
   choice(SettingId::SeekAccuracy, SettingsTab::Playback, "SEEKING", "Seek accuracy", "Where a seek lands", "seek-accuracy", {"Keyframe", "Hybrid", "Exact"}, {"keyframe", "hybrid", "exact"}, "keyframe");
-  choice(SettingId::AutoLoop, SettingsTab::Playback, "LOOPING", "Auto-loop when buffer fills", "What happens when the buffer is full", "auto-loop-mode", {"Off", "Forward", "Ping-pong"}, {"off", "on", "pp"}, "off");
+  choice(SettingId::AutoLoop, SettingsTab::Playback, "LOOPING", "Auto-loop at start", "Starts a loop once the buffer is full", "auto-loop-mode", {"Off", "Forward", "Ping-pong"}, {"off", "on", "pp"}, "off");
+  // The loop playing now (the transport bar's Loop button, same four states and order): popover only.
+  choice(SettingId::LoopNow, SettingsTab::Playback, "LOOPING", "Loop", "The in-buffer loop playing now", "", {"Off", "Forward", "Backward", "Ping-pong"}, {"off", "fw", "bw", "pp"}, "off");
+  list.back().session = true;
+  list.back().no_badge = true;
   stepper(SettingId::WheelSensitivity, SettingsTab::Playback, "MOUSE", "Mouse wheel zoom sensitivity", "Negative values invert the wheel", "wheel-sensitivity", 0.1, -5.0, 5.0, 1, "", true, "1.0");
 
   choice(SettingId::AutoCrop, SettingsTab::Playback, "BLACK BARS", "Automatic black bar crop", "Detects black bars and crops them", "auto-crop", {"Auto", "Dimension", "Off"}, {"auto", "dimension", "off"}, "auto");
@@ -299,6 +303,10 @@ std::vector<SettingDescriptor> build_descriptors() {
 const char* TAB_TITLES[SETTINGS_TAB_COUNT] = {"Display", "Tone & color", "Playback & seek", "Performance", "Windows integration", "About"};
 
 }  // namespace
+
+bool is_session_setting(SettingId id) {
+  return id == SettingId::LoopNow;
+}
 
 bool is_action_setting(SettingId id) {
   return id == SettingId::AboutCopyVersion || id == SettingId::AboutSettingsFolder || id == SettingId::AboutExport || id == SettingId::AboutResetAll || id == SettingId::ExplorerRegister ||
@@ -960,7 +968,7 @@ void SettingsDialog::compute_layout() {
   int preview_top = 0;
   for (size_t index = 0; index < all.size(); ++index) {
     const SettingDescriptor& d = all[index];
-    if (d.tab != tab_) {
+    if (d.tab != tab_ || d.session) {
       continue;
     }
     if (d.tab == SettingsTab::Windows && !NATIVE_SHELL_ACTIONS) {
@@ -1501,7 +1509,7 @@ void SettingsDialog::emit(const SettingDescriptor& descriptor, const std::string
 
 void SettingsDialog::reset_current_tab() {
   for (const SettingDescriptor& d : settings_descriptors()) {
-    if (d.tab == tab_ && d.kind != SettingKind::Button) {
+    if (d.tab == tab_ && d.kind != SettingKind::Button && !d.session) {
       emit(d, d.default_value, true);
     }
   }
@@ -1743,7 +1751,7 @@ const std::vector<PopoverRowSpec>& popover_rows() {
       {"PICTURE", SettingId::TextureFiltering, "Texture", "T", {}},
       {"PICTURE", SettingId::DisplayMode, "Layout", "Shift+M", {}},
       {"NAVIGATION", SettingId::SeekAccuracy, "Seek accuracy", "F4", {}},
-      {"NAVIGATION", SettingId::AutoLoop, "Auto-loop", "", {}},
+      {"NAVIGATION", SettingId::LoopNow, "Loop", "", {}},
   };
   return rows;
 }

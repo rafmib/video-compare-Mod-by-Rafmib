@@ -30,6 +30,7 @@ enum class SettingId {
   SeekMode,
   SeekAccuracy,
   AutoLoop,
+  LoopNow,  // session state, not a setting: the loop playing now (the transport bar's Loop button); popover only, never saved
   WheelSensitivity,
   ShowRates,
   // Restart settings (saved at once, applied at the next launch)
@@ -69,6 +70,9 @@ enum class SettingId {
   ExplorerExtY4m,
 };
 
+// True for the session controls of the popover (the loop playing now): they have no key, are not shown in the dialog, are not saved
+// and are not reset by "Reset this tab" or "Reset all".
+bool is_session_setting(SettingId id);
 // True for the buttons (About tab, Explorer menu registration); their SettingChange has an empty key and value.
 bool is_action_setting(SettingId id);
 // True for the settings of the Windows integration tab that Display stores in the explorer-* lists (entries and file types).
@@ -112,6 +116,8 @@ struct SettingDescriptor {
   // Toggle only: the button is drawn at the end of the row of the Choice descriptor just before it (button_label names it) and has
   // no row of its own; it keeps its own id and key.
   bool joins_previous_row{false};
+  // Session state shown only in the popover (no key, not saved, no badge, never in the dialog tabs or in a reset).
+  bool session{false};
 };
 
 // Every setting the dialog can show, ordered by tab and section.
@@ -176,7 +182,7 @@ class SettingsDialog {
   bool is_open() const { return open_; }
 
   // Quick settings popover: a second layout of this class. It shows a handful of the descriptors of the dialog (Tone, Exposure,
-  // 8-bit dither, Texture, Layout, Seek accuracy, Auto-loop) with their keyboard shortcuts, the Explorer menu status with its
+  // 8-bit dither, Texture, Layout, Seek accuracy, Loop) with their keyboard shortcuts, the Explorer menu status with its
   // Register / Unregister buttons, and a link to the full dialog. It does not dim anything and never takes the keyboard except Escape.
   // anchor: the gear button, in renderer output pixels; the popover opens above it with a pointer at its centre and stays inside the
   // window. open_popover() returns false (and stays closed) when the window is too small for a readable popover; the caller then

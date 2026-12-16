@@ -6214,6 +6214,7 @@ SettingsSnapshot Display::build_settings_snapshot() const {
   snapshot.set(SettingId::InputAlignment, fast_input_alignment_ ? "on" : "off");
   snapshot.set(SettingId::WheelSensitivity, string_sprintf("%.1f", wheel_sensitivity_));
   snapshot.set(SettingId::ShowRates, fps_pinned_ ? "on" : "off");
+  snapshot.set(SettingId::LoopNow, buffer_play_loop_mode_ == Loop::ForwardOnly ? "fw" : (buffer_play_loop_mode_ == Loop::ReverseOnly ? "bw" : (buffer_play_loop_mode_ == Loop::PingPong ? "pp" : "off")));
 
   // Restart settings show what is saved (what the next launch will use), not what this run started with.
   for (const SettingDescriptor& d : settings_descriptors()) {
@@ -6371,7 +6372,14 @@ void Display::apply_settings_dialog_changes() {
   // The buttons of the About tab are actions, not settings; Reset all turns into a reset of every setting.
   bool reset_all = false;
   for (auto it = changes.begin(); it != changes.end();) {
-    if (is_action_setting(it->id)) {
+    if (is_session_setting(it->id)) {
+      // The loop playing now: the same call as the Loop button, nothing is saved.
+      if (it->id == SettingId::LoopNow) {
+        const std::string& v = it->value;
+        set_buffer_play_loop_mode(v == "fw" ? Loop::ForwardOnly : (v == "bw" ? Loop::ReverseOnly : (v == "pp" ? Loop::PingPong : Loop::Off)));
+      }
+      it = changes.erase(it);
+    } else if (is_action_setting(it->id)) {
       reset_all = handle_settings_action(it->id) || reset_all;
       it = changes.erase(it);
     } else {
@@ -6381,7 +6389,7 @@ void Display::apply_settings_dialog_changes() {
   if (reset_all) {
     changes.clear();
     for (const SettingDescriptor& d : settings_descriptors()) {
-      if (d.kind != SettingKind::Button && d.tab != SettingsTab::Windows) {  // Reset all does not touch the Explorer menu
+      if (d.kind != SettingKind::Button && d.tab != SettingsTab::Windows && !d.session) {  // Reset all does not touch the Explorer menu
         changes.push_back(SettingChange{d.id, d.key, d.default_value, true});
       }
     }

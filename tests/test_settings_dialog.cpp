@@ -170,6 +170,7 @@ SettingsSnapshot varied_snapshot() {
   snapshot.set(SettingId::SeekMode, "legacy");
   snapshot.set(SettingId::SeekAccuracy, "exact");
   snapshot.set(SettingId::AutoLoop, "pp");
+  snapshot.set(SettingId::LoopNow, "pp");
   snapshot.set(SettingId::WheelSensitivity, "-1.0");
   snapshot.set(SettingId::ShowRates, "on");
   snapshot.set(SettingId::WindowSizeAtStart, "fit");
@@ -396,13 +397,20 @@ void test_hit_testing() {
   click(dialog, rect);
   changes = dialog.take_changes();
   check(changes.size() == 1 && changes[0].key == "auto-loop-mode" && changes[0].value == "pp", "clicking Ping-pong gives auto-loop-mode = pp");
+  // The loop playing now is a popover-only session control: the Playback tab does not show it.
+  check(!dialog.control_rect(SettingId::LoopNow, 0, &rect), "the dialog has no Loop row (it is session state)");
+  {
+    const SettingDescriptor* auto_loop = find_setting_descriptor(SettingId::AutoLoop);
+    check(auto_loop != nullptr && auto_loop->label == "Auto-loop at start" && auto_loop->hint == "Starts a loop once the buffer is full" && auto_loop->key == "auto-loop-mode" && auto_loop->choice_values.size() == 3,
+          "the dialog option is Auto-loop at start with its key and three choices");
+  }
 
   // Reset this tab: one reset change per setting of the tab, with the default value.
   click(dialog, dialog.reset_button_rect());
   changes = dialog.take_changes();
   int playback_settings = 0;
   for (const SettingDescriptor& d : settings_descriptors()) {
-    playback_settings += d.tab == SettingsTab::Playback ? 1 : 0;
+    playback_settings += (d.tab == SettingsTab::Playback && !d.session) ? 1 : 0;
   }
   check(static_cast<int>(changes.size()) == playback_settings && playback_settings == 5, "Reset this tab gives one change for each setting of the tab");
   bool all_reset = true;
@@ -914,14 +922,24 @@ void test_popover_behaviour() {
   };
   const Probe probes[] = {{SettingId::ToneMode, 0},        {SettingId::ToneMode, 1},     {SettingId::ToneMode, 2},    {SettingId::ToneExposure, 0}, {SettingId::ToneExposure, 2},
                           {SettingId::Dither, 0},          {SettingId::TextureFiltering, 0}, {SettingId::TextureFiltering, 1}, {SettingId::DisplayMode, 0}, {SettingId::DisplayMode, 1},
-                          {SettingId::DisplayMode, 2},     {SettingId::SeekAccuracy, 0}, {SettingId::SeekAccuracy, 1}, {SettingId::SeekAccuracy, 2},   {SettingId::AutoLoop, 0},
-                          {SettingId::AutoLoop, 1},        {SettingId::AutoLoop, 2},     {SettingId::ExplorerRegister, 0}};
+                          {SettingId::DisplayMode, 2},     {SettingId::SeekAccuracy, 0}, {SettingId::SeekAccuracy, 1}, {SettingId::SeekAccuracy, 2},   {SettingId::LoopNow, 0},
+                          {SettingId::LoopNow, 1},         {SettingId::LoopNow, 2},      {SettingId::LoopNow, 3},       {SettingId::ExplorerRegister, 0}};
   for (const Probe& probe : probes) {
     SDL_Rect r{};
     check(dialog.control_rect(probe.id, probe.index, &r) && rect_inside(r, pop), "popover control " + std::to_string(static_cast<int>(probe.id)) + "/" + std::to_string(probe.index) + " is inside the popover");
   }
   SDL_Rect none{};
   check(!dialog.control_rect(SettingId::WheelSensitivity, 0, &none) && !dialog.control_rect(SettingId::SeekMode, 0, &none), "settings that are not in the popover have no control in it");
+  // The NAVIGATION row is the loop playing now (Off, Forward, Backward, Ping-pong), not the start-up Auto-loop option.
+  check(!dialog.control_rect(SettingId::AutoLoop, 0, &none), "the popover has no Auto-loop row");
+  check(!dialog.control_rect(SettingId::LoopNow, 4, &none), "the Loop row has four choices");
+  {
+    const SettingDescriptor* loop = find_setting_descriptor(SettingId::LoopNow);
+    check(loop != nullptr && loop->session && loop->key.empty() && loop->no_badge && loop->choices.size() == 4 && loop->choices[0] == "Off" && loop->choices[1] == "Forward" && loop->choices[2] == "Backward" &&
+              loop->choices[3] == "Ping-pong" && loop->choice_values[1] == "fw" && loop->choice_values[2] == "bw" && loop->choice_values[3] == "pp",
+          "the Loop descriptor is a keyless session choice: Off, Forward, Backward, Ping-pong in the order of the button cycle");
+    check(is_session_setting(SettingId::LoopNow) && !is_session_setting(SettingId::AutoLoop), "only Loop is a session setting");
+  }
 
   // Each click gives the same SettingChange as in the dialog.
   auto click_control = [&](SettingId id, int index) {
@@ -938,7 +956,7 @@ void test_popover_behaviour() {
   click_control(SettingId::TextureFiltering, 1);
   click_control(SettingId::DisplayMode, 2);
   click_control(SettingId::SeekAccuracy, 2);
-  click_control(SettingId::AutoLoop, 2);
+  click_control(SettingId::LoopNow, 3);
   std::vector<SettingChange> changes = dialog.take_changes();
   check(changes.size() == 8, "eight clicks give eight changes");
   if (changes.size() == 8) {
@@ -949,7 +967,27 @@ void test_popover_behaviour() {
     check(changes[4].key == "bilinear-texture" && changes[4].value == "on", "Texture Bilinear");
     check(changes[5].key == "display-mode" && changes[5].value == "hstack", "Layout H-stack");
     check(changes[6].key == "seek-accuracy" && changes[6].value == "exact", "Seek accuracy Exact");
-    check(changes[7].key == "auto-loop-mode" && changes[7].value == "pp", "Auto-loop Ping-pong");
+    check(changes[7].id == SettingId::LoopNow && changes[7].key.empty() && changes[7].value == "pp" && !changes[7].reset, "Loop Ping-pong gives a session change with no key");
+  }
+  // The row follows the snapshot: the current state gives no change, the others do (each state, in every direction).
+  {
+    const char* const values[4] = {"off", "fw", "bw", "pp"};
+    for (int current = 0; current < 4; ++current) {
+      SettingsSnapshot snapshot = popover_snapshot(false);
+      snapshot.set(SettingId::LoopNow, values[current]);
+      snapshot.set_disabled(SettingId::AutoLoop, "Not available with 'Rebuild history on demand' (Performance tab)");  // does not grey the Loop row
+      dialog.set_snapshot(snapshot);
+      for (int target = 0; target < 4; ++target) {
+        click_control(SettingId::LoopNow, target);
+        const std::vector<SettingChange> loop_changes = dialog.take_changes();
+        if (target == current) {
+          check(loop_changes.empty(), std::string("clicking the current loop state (") + values[current] + ") changes nothing");
+        } else {
+          check(loop_changes.size() == 1 && loop_changes[0].id == SettingId::LoopNow && loop_changes[0].value == values[target], std::string("Loop ") + values[current] + " -> " + values[target]);
+        }
+      }
+    }
+    dialog.set_snapshot(popover_snapshot(false));
   }
   check(dialog.is_popover_open(), "clicks on the controls keep the popover open");
 
@@ -1072,7 +1110,7 @@ void test_popover_footer() {
   }
 }
 
-// Auto-loop is greyed with the dialog's reason; a click on it does nothing, and the reason shows under the row.
+// A greyed popover row (any row the snapshot disables) shows the reason under it; a click on it does nothing.
 void test_popover_greyed_row() {
   Canvas canvas(1280, 720);
   const SDL_Rect gear = gear_anchor(1280, 720, 1.0F);
@@ -1085,12 +1123,12 @@ void test_popover_greyed_row() {
   dialog.close_popover();
 
   SettingsSnapshot greyed = defaults_snapshot();
-  greyed.set_disabled(SettingId::AutoLoop, "Not available with 'Rebuild history on demand' (Performance tab)");
+  greyed.set_disabled(SettingId::SeekAccuracy, "Not available with 'Rebuild history on demand' (Performance tab)");
   dialog.set_snapshot(greyed);
   check(dialog.open_popover(gear), "the popover opens with a greyed row");
   check(dialog.popover_rect().h > plain_h, "the reason makes the popover taller");
   SDL_Rect r{};
-  check(dialog.control_rect(SettingId::AutoLoop, 1, &r), "the greyed row keeps its controls");
+  check(dialog.control_rect(SettingId::SeekAccuracy, 1, &r), "the greyed row keeps its controls");
   dialog.handle_event(mouse_down(r.x + r.w / 2, r.y + r.h / 2));
   check(dialog.take_changes().empty(), "a click on a greyed row changes nothing");
   check(dialog.is_popover_open(), "and keeps the popover open");
@@ -1125,7 +1163,7 @@ void test_popover_rendering(const std::string& png_dir) {
       SettingsDialog dialog(canvas.renderer, font_case.selection);
       dialog.set_scale(config.scale);
       const SDL_Rect gear = gear_anchor(config.w, config.h, config.scale);
-      // Looks: varied values with the greyed Auto-loop, defaults with no Explorer menu, registered, and registered for another copy.
+      // Looks: varied values (loop Ping-pong), defaults with no Explorer menu, registered, and registered for another copy.
       for (int look = 0; look < 4; ++look) {
         SettingsSnapshot snapshot = look == 0 ? varied_snapshot() : defaults_snapshot();
         if (look == 2) {
@@ -1134,6 +1172,8 @@ void test_popover_rendering(const std::string& png_dir) {
           set_explorer_registration_snapshot(&snapshot, "other", "D:/Some folder/with a long name/video-compare/video-compare-shell.exe");
           snapshot.set(SettingId::ToneMode, "off");
         }
+        const char* const loop_values[4] = {"pp", "fw", "bw", "off"};
+        snapshot.set(SettingId::LoopNow, loop_values[look]);
         dialog.set_snapshot(snapshot);
         check(dialog.open_popover(gear), "the popover opens: " + label);
         paint_player_background(canvas, config.scale);
@@ -1143,7 +1183,7 @@ void test_popover_rendering(const std::string& png_dir) {
         check(dialog.effective_scale() >= 0.7F, "the popover scale stays readable: " + label);
         check(pop.w == static_cast<int>(std::lround(400 * dialog.effective_scale())), "the popover is 400 logical pixels wide: " + label);
         // The controls of every row sit right of the label area and inside the panel.
-        for (const SettingId id : {SettingId::ToneMode, SettingId::ToneExposure, SettingId::Dither, SettingId::TextureFiltering, SettingId::DisplayMode, SettingId::SeekAccuracy, SettingId::AutoLoop}) {
+        for (const SettingId id : {SettingId::ToneMode, SettingId::ToneExposure, SettingId::Dither, SettingId::TextureFiltering, SettingId::DisplayMode, SettingId::SeekAccuracy, SettingId::LoopNow}) {
           SDL_Rect r{};
           check(dialog.control_rect(id, 0, &r) && rect_inside(r, pop), "row control inside: " + label);
         }

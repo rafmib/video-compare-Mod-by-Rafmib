@@ -24,8 +24,9 @@ This is a fork of [pixop/video-compare](https://github.com/pixop/video-compare) 
 - static blue-noise dithering of 10-bit and HDR sources to 8-bit output (`--no-dither`, `G`);
 - a bottom transport bar, source-aware and asynchronous seeking, automatic video sync and 1:1 pixel zoom (`4`);
 - a quick settings popover (a click on the gear button at the right end of the transport bar) with the settings changed
-  most often during a comparison: tone mapping, exposure, dither, texture filtering, layout, seek accuracy and auto-loop,
-  each with its keyboard shortcut, the Explorer menu status with a Register or Unregister button, and an
+  most often during a comparison: tone mapping, exposure, dither, texture filtering, layout, seek accuracy and the loop playing now
+  (Off, Forward, Backward, Ping-pong: the same state as the transport bar's Loop button, not saved),
+  each with its keyboard shortcut where one exists, the Explorer menu status with a Register or Unregister button, and an
   "All settings..." link; it does not dim or pause the video, and a click elsewhere or Escape closes it;
 - a settings dialog (Ctrl+comma, or "All settings..." in the popover) with display, tone, playback and interface font
   settings that apply at once ("Live"), start-up settings that apply at the next launch ("Restart": window at start
