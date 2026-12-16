@@ -23,7 +23,11 @@ This is a fork of [pixop/video-compare](https://github.com/pixop/video-compare) 
   reported as removed);
 - static blue-noise dithering of 10-bit and HDR sources to 8-bit output (`--no-dither`, `G`);
 - a bottom transport bar, source-aware and asynchronous seeking, automatic video sync and 1:1 pixel zoom (`4`);
-- a settings dialog (the gear button of the transport bar, or Ctrl+comma) with display, tone, playback and interface font
+- a quick settings popover (a click on the gear button at the right end of the transport bar) with the settings changed
+  most often during a comparison: tone mapping, exposure, dither, texture filtering, layout, seek accuracy and auto-loop,
+  each with its keyboard shortcut, the Explorer menu status with a Register or Unregister button, and an
+  "All settings..." link; it does not dim or pause the video, and a click elsewhere or Escape closes it;
+- a settings dialog (Ctrl+comma, or "All settings..." in the popover) with display, tone, playback and interface font
   settings that apply at once ("Live"), start-up settings that apply at the next launch ("Restart": window at start
   (default size, fit to display, or the last window size; and fullscreen),
   10 bits per component, automatic crop, frame buffer size and on-demand history, hardware decoding, scope windows),
@@ -478,8 +482,8 @@ Note that root privileges are required to perform this operation in most environ
 ### Explorer context menu (Windows)
 
 `video-compare` can add a **Video-compare** submenu to the right-click menu of video files, for the current user only and
-without administrator rights. Open the settings (gear button or **Ctrl+,**), go to **Windows integration** and click
-**Register**. **Unregister** removes it again; **Re-register** after moving `video-compare.exe` or changing the options.
+without administrator rights. Open the settings (**Ctrl+,**, or the gear button and **All settings...**), go to **Windows
+integration** and click **Register** (the quick settings popover of the gear button also has a Register / Unregister button). **Unregister** removes it again; **Re-register** after moving `video-compare.exe` or changing the options.
 
 The entries of the submenu:
 

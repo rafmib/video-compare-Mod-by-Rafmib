@@ -7,7 +7,9 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_ttf.h>
+#include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -853,16 +855,313 @@ void test_scrolling() {
   }
 }
 
-struct Config {
+
+struct FontCase {
+  const char* name;
+  FontSelection selection;
+};
+
+// ---- Quick settings popover ----
+
+// The gear button as Display lays it out: square, at the right end of the first button row of the transport bar.
+SDL_Rect gear_anchor(const int w, const int h, const float scale) {
+  const int margin_x = std::max(10, static_cast<int>(std::lround(12.0F * scale)));
+  const int button_h = std::max(24, static_cast<int>(std::lround(27.0F * scale)));
+  const int panel_h = std::max(56, static_cast<int>(std::lround(92.0F * scale)));
+  const int button_y = h - panel_h + std::max(30, static_cast<int>(std::lround(34.0F * scale)));
+  return SDL_Rect{w - margin_x - button_h, button_y, button_h, button_h};
+}
+
+// The video, a transport bar of the size Display gives it, and the gear button on it.
+void paint_player_background(Canvas& canvas, const float scale) {
+  paint_background(canvas);
+  const int panel_h = std::max(56, static_cast<int>(std::lround(92.0F * scale)));
+  SDL_SetRenderDrawColor(canvas.renderer, 24, 28, 31, 255);
+  const SDL_Rect bar{0, canvas.h - panel_h, canvas.w, panel_h};
+  SDL_RenderFillRect(canvas.renderer, &bar);
+  const SDL_Rect gear = gear_anchor(canvas.w, canvas.h, scale);
+  draw_gear_icon(canvas.renderer, gear.x + gear.w / 2, gear.y + gear.h / 2, gear.h / 3, SDL_Color{242, 182, 90, 255});
+}
+
+SettingsSnapshot popover_snapshot(const bool varied) {
+  SettingsSnapshot snapshot = varied ? varied_snapshot() : defaults_snapshot();
+  if (!varied) {
+    snapshot.disabled.clear();
+  }
+  return snapshot;
+}
+
+bool rect_inside(const SDL_Rect& inner, const SDL_Rect& outer) {
+  return inner.x >= outer.x && inner.y >= outer.y && inner.x + inner.w <= outer.x + outer.w && inner.y + inner.h <= outer.y + outer.h;
+}
+
+void test_popover_behaviour() {
+  Canvas canvas(1280, 720);
+  const SDL_Rect gear = gear_anchor(1280, 720, 1.0F);
+  SettingsDialog dialog(canvas.renderer, bundled_font());
+  dialog.set_scale(1.0F);
+  dialog.set_snapshot(popover_snapshot(false));
+  check(!dialog.is_popover_open() && !dialog.wants_events(), "the popover starts closed and wants no events");
+  check(dialog.open_popover(gear), "the popover opens at 1280x720");
+  check(dialog.is_popover_open() && !dialog.is_open() && dialog.wants_events(), "the popover is open, the dialog is not");
+  const SDL_Rect pop = dialog.popover_rect();
+  check(pop.w == 400 && pop.x >= 8 && pop.x + pop.w <= 1280 - 8 && pop.y >= 8 && pop.y + pop.h < gear.y, "the popover is 400 wide, inside the window and above the gear");
+
+  // Every row of the spec has its controls inside the popover.
+  struct Probe {
+    SettingId id;
+    int index;
+  };
+  const Probe probes[] = {{SettingId::ToneMode, 0},        {SettingId::ToneMode, 1},     {SettingId::ToneMode, 2},    {SettingId::ToneExposure, 0}, {SettingId::ToneExposure, 2},
+                          {SettingId::Dither, 0},          {SettingId::TextureFiltering, 0}, {SettingId::TextureFiltering, 1}, {SettingId::DisplayMode, 0}, {SettingId::DisplayMode, 1},
+                          {SettingId::DisplayMode, 2},     {SettingId::SeekAccuracy, 0}, {SettingId::SeekAccuracy, 1}, {SettingId::SeekAccuracy, 2},   {SettingId::AutoLoop, 0},
+                          {SettingId::AutoLoop, 1},        {SettingId::AutoLoop, 2},     {SettingId::ExplorerRegister, 0}};
+  for (const Probe& probe : probes) {
+    SDL_Rect r{};
+    check(dialog.control_rect(probe.id, probe.index, &r) && rect_inside(r, pop), "popover control " + std::to_string(static_cast<int>(probe.id)) + "/" + std::to_string(probe.index) + " is inside the popover");
+  }
+  SDL_Rect none{};
+  check(!dialog.control_rect(SettingId::WheelSensitivity, 0, &none) && !dialog.control_rect(SettingId::SeekMode, 0, &none), "settings that are not in the popover have no control in it");
+
+  // Each click gives the same SettingChange as in the dialog.
+  auto click_control = [&](SettingId id, int index) {
+    SDL_Rect r{};
+    check(dialog.control_rect(id, index, &r), "control to click exists");
+    const SDL_Event e = mouse_down(r.x + r.w / 2, r.y + r.h / 2);
+    check(dialog.handle_event(e), "a click on a control is consumed");
+    dialog.handle_event(mouse_up(r.x + r.w / 2, r.y + r.h / 2));
+  };
+  click_control(SettingId::ToneMode, 1);
+  click_control(SettingId::ToneMode, 2);
+  click_control(SettingId::ToneExposure, 2);
+  click_control(SettingId::Dither, 0);
+  click_control(SettingId::TextureFiltering, 1);
+  click_control(SettingId::DisplayMode, 2);
+  click_control(SettingId::SeekAccuracy, 2);
+  click_control(SettingId::AutoLoop, 2);
+  std::vector<SettingChange> changes = dialog.take_changes();
+  check(changes.size() == 8, "eight clicks give eight changes");
+  if (changes.size() == 8) {
+    check(changes[0].key == "tone-map-mode" && changes[0].value == "bt2390", "Tone BT.2390");
+    check(changes[1].key == "tone-map-mode" && changes[1].value == "off", "Tone Off");
+    check(changes[2].key == "tone-exposure" && changes[2].value == "0.5", "Exposure + steps by 0.5 EV");
+    check(changes[3].key == "dither" && changes[3].value == "off", "dither toggles off (it is on by default)");
+    check(changes[4].key == "bilinear-texture" && changes[4].value == "on", "Texture Bilinear");
+    check(changes[5].key == "display-mode" && changes[5].value == "hstack", "Layout H-stack");
+    check(changes[6].key == "seek-accuracy" && changes[6].value == "exact", "Seek accuracy Exact");
+    check(changes[7].key == "auto-loop-mode" && changes[7].value == "pp", "Auto-loop Ping-pong");
+  }
+  check(dialog.is_popover_open(), "clicks on the controls keep the popover open");
+
+  // Mouse motion, wheel and release are consumed over the popover only.
+  check(dialog.handle_event(mouse_move(pop.x + 20, pop.y + 20)), "motion over the popover is consumed");
+  check(!dialog.handle_event(mouse_move(20, 20)), "motion elsewhere reaches the video");
+  check(!dialog.handle_event(wheel(1)), "the wheel elsewhere reaches the video");
+  dialog.handle_event(mouse_move(pop.x + 20, pop.y + 20));
+  check(dialog.handle_event(wheel(1)), "the wheel over the popover is consumed");
+  check(dialog.is_popover_open(), "motion and the wheel keep it open");
+  // Keys other than Escape pass through.
+  check(!dialog.handle_event(key_down(SDLK_t)) && !dialog.handle_event(key_down(SDLK_g)) && !dialog.handle_event(key_down(SDLK_SPACE)), "other keys reach the player");
+  check(dialog.is_popover_open(), "other keys keep it open");
+
+  // A click on the header or between rows does nothing but is consumed.
+  check(dialog.handle_event(mouse_down(pop.x + 30, pop.y + 10)) && dialog.take_changes().empty() && dialog.is_popover_open(), "a click on the title is swallowed");
+  dialog.handle_event(mouse_up(pop.x + 30, pop.y + 10));
+
+  // Escape closes it.
+  check(dialog.handle_event(key_down(SDLK_ESCAPE)) && !dialog.is_popover_open() && !dialog.wants_events(), "Escape closes the popover");
+
+  // A left click outside closes it, is consumed, and so is the release; the next press is a normal one.
+  dialog.open_popover(gear);
+  check(dialog.handle_event(mouse_down(100, 100)), "a left click outside is consumed");
+  check(!dialog.is_popover_open() && dialog.wants_events(), "the popover closed, its release is still wanted");
+  check(dialog.handle_event(mouse_up(100, 100)), "the release of the closing click is consumed");
+  check(!dialog.wants_events() && !dialog.handle_event(mouse_up(100, 100)), "later releases pass through");
+  // A lost release never eats the release of a later press.
+  dialog.open_popover(gear);
+  dialog.handle_event(mouse_down(100, 100));
+  check(!dialog.handle_event(mouse_down(200, 200)), "a new press is not consumed once closed");
+  check(!dialog.handle_event(mouse_up(200, 200)) && !dialog.wants_events(), "and its release is not either");
+
+  // A right click outside closes it and passes through.
+  dialog.open_popover(gear);
+  check(!dialog.handle_event(mouse_down(100, 100, SDL_BUTTON_RIGHT)) && !dialog.is_popover_open() && !dialog.wants_events(), "a right click outside closes it and reaches the video");
+
+  // A click on the gear while it is open closes it (the click is consumed, so the gear button does not reopen it).
+  dialog.open_popover(gear);
+  check(dialog.handle_event(mouse_down(gear.x + gear.w / 2, gear.y + gear.h / 2)) && !dialog.is_popover_open(), "a click on the gear closes the popover and is consumed");
+  dialog.handle_event(mouse_up(gear.x + gear.w / 2, gear.y + gear.h / 2));
+
+  // "All settings..."
+  dialog.open_popover(gear);
+  const SDL_Rect link = dialog.popover_link_rect();
+  check(rect_inside(link, dialog.popover_rect()), "the link is inside the popover");
+  dialog.handle_event(mouse_down(link.x + link.w / 2, link.y + link.h / 2));
+  check(!dialog.is_popover_open() && dialog.take_all_settings_request() && !dialog.take_all_settings_request(), "All settings... closes the popover and asks for the dialog once");
+  dialog.handle_event(mouse_up(link.x + link.w / 2, link.y + link.h / 2));
+
+  // The dialog and the popover exclude each other.
+  dialog.open_popover(gear);
+  dialog.open();
+  check(dialog.is_open() && !dialog.is_popover_open(), "opening the dialog closes the popover");
+  check(dialog.dialog_rect().w > 400 && dialog.handle_event(mouse_move(5, 5)), "the dialog is modal again");
+  dialog.close();
+  check(dialog.open_popover(gear) && !dialog.is_open(), "opening the popover closes the dialog");
+  dialog.close_popover();
+
+  // The popover does not dim the video: a pixel far from it keeps its colour.
+  {
+    paint_player_background(canvas, 1.0F);
+    Uint32 before = 0;
+    Uint32 after = 0;
+    const SDL_Rect probe{40, 60, 1, 1};
+    SDL_RenderReadPixels(canvas.renderer, &probe, SDL_PIXELFORMAT_ARGB8888, &before, 4);
+    dialog.set_snapshot(popover_snapshot(false));
+    dialog.open_popover(gear);
+    dialog.render(popover_snapshot(false));
+    SDL_RenderReadPixels(canvas.renderer, &probe, SDL_PIXELFORMAT_ARGB8888, &after, 4);
+    check(before == after, "the popover does not dim the video");
+    dialog.close_popover();
+  }
+
+  // Too small a window: the popover refuses to open (the caller opens the dialog), and it stays closed.
+  {
+    Canvas tiny(320, 240);
+    SettingsDialog small(tiny.renderer, bundled_font());
+    small.set_scale(1.0F);
+    small.set_snapshot(popover_snapshot(false));
+    check(!small.open_popover(gear_anchor(320, 240, 1.0F)) && !small.is_popover_open() && !small.wants_events(), "a 320x240 window gets no popover");
+    check(!small.handle_event(mouse_down(10, 10)), "a refused popover takes no events");
+  }
+}
+
+// The Explorer footer: texts, buttons and the action changes (never the registry: Display does that, and it is not in this test).
+void test_popover_footer() {
+  Canvas canvas(1280, 720);
+  const SDL_Rect gear = gear_anchor(1280, 720, 1.0F);
+  SettingsDialog dialog(canvas.renderer, bundled_font());
+  dialog.set_scale(1.0F);
+
+  struct Case {
+    const char* state;
+    bool register_shown;
+    bool unregister_shown;
+    SettingId click;
+  };
+  const Case cases[] = {{"none", true, false, SettingId::ExplorerRegister}, {"registered", false, true, SettingId::ExplorerUnregister}, {"other", true, true, SettingId::ExplorerRegister}};
+  for (const Case& c : cases) {
+    SettingsSnapshot snapshot = defaults_snapshot();
+    set_explorer_registration_snapshot(&snapshot, c.state, "D:/Other/video-compare-shell.exe");
+    dialog.set_snapshot(snapshot);
+    check(dialog.open_popover(gear), std::string("opens with the Explorer state ") + c.state);
+    SDL_Rect reg{};
+    SDL_Rect unreg{};
+    check(dialog.control_rect(SettingId::ExplorerRegister, 0, &reg) == c.register_shown, std::string("Register button shown: ") + c.state);
+    check(dialog.control_rect(SettingId::ExplorerUnregister, 0, &unreg) == c.unregister_shown, std::string("Unregister button shown: ") + c.state);
+    SDL_Rect target = c.click == SettingId::ExplorerRegister ? reg : unreg;
+    if (target.w > 0) {
+      dialog.handle_event(mouse_down(target.x + target.w / 2, target.y + target.h / 2));
+      const std::vector<SettingChange> changes = dialog.take_changes();
+      check(changes.size() == 1 && changes[0].id == c.click && changes[0].key.empty() && changes[0].value.empty(), std::string("the button gives an action change: ") + c.state);
+      check(dialog.is_popover_open(), "the footer buttons keep the popover open");
+      dialog.handle_event(mouse_up(target.x, target.y));
+    }
+    // The footer is inside the popover and below the last row.
+    check(rect_inside(reg.w > 0 ? reg : unreg, dialog.popover_rect()), "footer buttons inside the popover");
+    dialog.close_popover();
+  }
+}
+
+// Auto-loop is greyed with the dialog's reason; a click on it does nothing, and the reason shows under the row.
+void test_popover_greyed_row() {
+  Canvas canvas(1280, 720);
+  const SDL_Rect gear = gear_anchor(1280, 720, 1.0F);
+  SettingsDialog dialog(canvas.renderer, bundled_font());
+  dialog.set_scale(1.0F);
+  SettingsSnapshot plain = defaults_snapshot();
+  dialog.set_snapshot(plain);
+  dialog.open_popover(gear);
+  const int plain_h = dialog.popover_rect().h;
+  dialog.close_popover();
+
+  SettingsSnapshot greyed = defaults_snapshot();
+  greyed.set_disabled(SettingId::AutoLoop, "Not available with 'Rebuild history on demand' (Performance tab)");
+  dialog.set_snapshot(greyed);
+  check(dialog.open_popover(gear), "the popover opens with a greyed row");
+  check(dialog.popover_rect().h > plain_h, "the reason makes the popover taller");
+  SDL_Rect r{};
+  check(dialog.control_rect(SettingId::AutoLoop, 1, &r), "the greyed row keeps its controls");
+  dialog.handle_event(mouse_down(r.x + r.w / 2, r.y + r.h / 2));
+  check(dialog.take_changes().empty(), "a click on a greyed row changes nothing");
+  check(dialog.is_popover_open(), "and keeps the popover open");
+}
+
+struct PopoverConfig {
   const char* name;
   int w;
   int h;
   float scale;
 };
 
-struct FontCase {
+// Draws the popover in every window and scale of the brief, with the three interface fonts; PNGs when png_dir is given.
+void test_popover_rendering(const std::string& png_dir) {
+  const PopoverConfig configs[] = {
+      {"1024x600_ui1.0", 1024, 600, 1.0F},
+      {"1024x600_ui2.0", 1024, 600, 2.0F},
+      {"1280x720_ui1.0", 1280, 720, 1.0F},
+      {"1920x1080_ui2.0", 1920, 1080, 2.0F},
+  };
+  std::vector<FontCase> fonts = {
+      {"scp", FontSelection{FontMode::SourceCodePro, {}}},
+      {"inter", FontSelection{FontMode::Inter, {}}},
+  };
+  if (segoe_ui_available()) {
+    fonts.insert(fonts.begin(), FontCase{"segoe", FontSelection{FontMode::SegoeUI, {}}});
+  }
+  for (const FontCase& font_case : fonts) {
+    for (const PopoverConfig& config : configs) {
+      const std::string label = std::string(font_case.name) + " " + config.name;
+      Canvas canvas(config.w, config.h);
+      SettingsDialog dialog(canvas.renderer, font_case.selection);
+      dialog.set_scale(config.scale);
+      const SDL_Rect gear = gear_anchor(config.w, config.h, config.scale);
+      // Looks: varied values with the greyed Auto-loop, defaults with no Explorer menu, registered, and registered for another copy.
+      for (int look = 0; look < 4; ++look) {
+        SettingsSnapshot snapshot = look == 0 ? varied_snapshot() : defaults_snapshot();
+        if (look == 2) {
+          set_explorer_registration_snapshot(&snapshot, "registered", "");
+        } else if (look == 3) {
+          set_explorer_registration_snapshot(&snapshot, "other", "D:/Some folder/with a long name/video-compare/video-compare-shell.exe");
+          snapshot.set(SettingId::ToneMode, "off");
+        }
+        dialog.set_snapshot(snapshot);
+        check(dialog.open_popover(gear), "the popover opens: " + label);
+        paint_player_background(canvas, config.scale);
+        dialog.render(snapshot);
+        const SDL_Rect pop = dialog.popover_rect();
+        check(pop.x >= 8 && pop.y >= 8 && pop.x + pop.w <= config.w - 8 && pop.y + pop.h <= gear.y, "the popover is inside the window and above the gear: " + label);
+        check(dialog.effective_scale() >= 0.7F, "the popover scale stays readable: " + label);
+        check(pop.w == static_cast<int>(std::lround(400 * dialog.effective_scale())), "the popover is 400 logical pixels wide: " + label);
+        // The controls of every row sit right of the label area and inside the panel.
+        for (const SettingId id : {SettingId::ToneMode, SettingId::ToneExposure, SettingId::Dither, SettingId::TextureFiltering, SettingId::DisplayMode, SettingId::SeekAccuracy, SettingId::AutoLoop}) {
+          SDL_Rect r{};
+          check(dialog.control_rect(id, 0, &r) && rect_inside(r, pop), "row control inside: " + label);
+        }
+        if (!png_dir.empty()) {
+          const char* look_names[4] = {"varied", "defaults", "registered", "other"};
+          check(write_png(canvas, png_dir + "/popover_" + font_case.name + "_" + config.name + "_" + look_names[look] + ".png"), "write popover png");
+        }
+        dialog.close_popover();
+      }
+    }
+  }
+}
+
+struct Config {
   const char* name;
-  FontSelection selection;
+  int w;
+  int h;
+  float scale;
 };
 
 // Renders every tab with one interface font. The picture names start with the font name.
@@ -1025,6 +1324,10 @@ int main(int argc, char** argv) {
   test_closing();
   test_scrolling();
   test_rendering(png_dir);
+  test_popover_behaviour();
+  test_popover_footer();
+  test_popover_greyed_row();
+  test_popover_rendering(png_dir);
   test_font_change_while_open();
 
   TTF_Quit();

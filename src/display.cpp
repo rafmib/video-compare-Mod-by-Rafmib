@@ -2308,7 +2308,7 @@ void Display::layout_transport_buttons(std::vector<TransportButton>& buttons) co
       case TransportCommand::NextRightVideo:
         return "Switch to the next right-side comparison video.";
       case TransportCommand::Settings:
-        return "Open the settings (Ctrl+,).";
+        return "Open the quick settings.\nCtrl+, opens all settings.";
       default:
         return "";
     }
@@ -2367,7 +2367,7 @@ void Display::layout_transport_buttons(std::vector<TransportButton>& buttons) co
     const int left = right - button_h;
     const int last_right = buttons.empty() ? margin_x : buttons.back().rect.x + buttons.back().rect.w;
     if (left >= last_right + gap) {
-      buttons.push_back({TransportCommand::Settings, {left, button_y, button_h, button_h}, TransportButtonIcon::Settings, "", true, command_tooltip(TransportCommand::Settings), settings_dialog_ != nullptr && settings_dialog_->is_open()});
+      buttons.push_back({TransportCommand::Settings, {left, button_y, button_h, button_h}, TransportButtonIcon::Settings, "", true, command_tooltip(TransportCommand::Settings), settings_dialog_ != nullptr && (settings_dialog_->is_open() || settings_dialog_->is_popover_open())});
     }
   }
 }
@@ -3190,7 +3190,7 @@ bool Display::handle_transport_command(const TransportCommand command) {
       }
       return true;
     case TransportCommand::Settings:
-      toggle_settings_dialog();
+      toggle_quick_settings();
       return true;
     default:
       break;
@@ -4856,7 +4856,16 @@ bool Display::possibly_refresh(const AVFrame* left_frame, const AVFrame* right_f
     render_help();
   }
 
-  if (settings_dialog_ != nullptr && settings_dialog_->is_open()) {
+  if (settings_dialog_ != nullptr && settings_dialog_->is_popover_open()) {
+    // The popover follows its gear button; without the button (transport bar hidden, window too narrow) it closes.
+    SDL_Rect gear{0, 0, 0, 0};
+    if (settings_gear_rect(&gear)) {
+      settings_dialog_->set_popover_anchor(gear);
+    } else {
+      settings_dialog_->close_popover();
+    }
+  }
+  if (settings_dialog_ != nullptr && (settings_dialog_->is_open() || settings_dialog_->is_popover_open())) {
     settings_dialog_->set_scale(std::max(1.0F, font_scale_ * ui_scale_));
     settings_dialog_->render(build_settings_snapshot());
   }
@@ -6114,6 +6123,10 @@ bool Display::is_settings_dialog_open() const {
   return settings_dialog_ != nullptr && settings_dialog_->is_open();
 }
 
+bool Display::is_quick_settings_open() const {
+  return settings_dialog_ != nullptr && settings_dialog_->is_popover_open();
+}
+
 SettingsDialog& Display::ensure_settings_dialog() {
   if (settings_dialog_ == nullptr) {
     settings_dialog_ = std::make_unique<SettingsDialog>(renderer_, font_selection_);
@@ -6128,11 +6141,60 @@ void Display::toggle_settings_dialog() {
     dialog.close();
     return;
   }
+  open_settings_dialog(SettingsTab::Display, true);
+}
+
+// Opens the full dialog (closing the popover). keep_tab: show the tab that was last open instead of tab.
+void Display::open_settings_dialog(const SettingsTab tab, const bool keep_tab) {
+  SettingsDialog& dialog = ensure_settings_dialog();
+  dialog.close_popover();
   transport_timeline_dragging_ = false;
   transport_button_pressed_ = false;
   explorer_status_valid_ = false;  // the menu may have been changed since the dialog was last open
   dialog.set_snapshot(build_settings_snapshot());
   dialog.open();
+  if (!keep_tab) {
+    dialog.select_tab(tab);
+  }
+}
+
+bool Display::settings_gear_rect(SDL_Rect* rect) const {
+  std::vector<TransportButton> buttons;
+  layout_transport_buttons(buttons);
+  for (const TransportButton& button : buttons) {
+    if (button.command == TransportCommand::Settings) {
+      if (rect != nullptr) {
+        *rect = button.rect;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+// The gear button: the quick settings popover above it (a second click on the gear, a click elsewhere or Escape closes it). When the
+// button is not shown or the window is too small for a readable popover, the full dialog opens instead.
+void Display::toggle_quick_settings() {
+  SettingsDialog& dialog = ensure_settings_dialog();
+  if (dialog.is_popover_open()) {
+    dialog.close_popover();
+    return;
+  }
+  if (dialog.is_open()) {
+    dialog.close();
+    return;
+  }
+  SDL_Rect gear{0, 0, 0, 0};
+  if (!settings_gear_rect(&gear)) {
+    open_settings_dialog(SettingsTab::Display, true);
+    return;
+  }
+  transport_timeline_dragging_ = false;
+  explorer_status_valid_ = false;
+  dialog.set_snapshot(build_settings_snapshot());
+  if (!dialog.open_popover(gear)) {
+    open_settings_dialog(SettingsTab::Display, true);
+  }
 }
 
 SettingsSnapshot Display::build_settings_snapshot() const {
@@ -6255,7 +6317,7 @@ std::vector<std::string> Display::about_lines() const {
 }
 
 bool Display::handle_settings_dialog_event(const SDL_Event& event) {
-  if (settings_dialog_ == nullptr || !settings_dialog_->is_open()) {
+  if (settings_dialog_ == nullptr || !settings_dialog_->wants_events()) {
     return false;
   }
 
@@ -6276,7 +6338,11 @@ bool Display::handle_settings_dialog_event(const SDL_Event& event) {
       break;
     case SDL_KEYDOWN:
       if ((event.key.keysym.mod & KMOD_CTRL) != 0 && (event.key.keysym.sym == SDLK_COMMA || event.key.keysym.sym == SDLK_KP_COMMA)) {
-        settings_dialog_->close();
+        if (settings_dialog_->is_popover_open()) {
+          open_settings_dialog(SettingsTab::Display, true);  // Ctrl+, from the popover: the full dialog, on the tab last used
+        } else {
+          settings_dialog_->close();
+        }
         return true;
       }
       break;
@@ -6287,6 +6353,9 @@ bool Display::handle_settings_dialog_event(const SDL_Event& event) {
   settings_dialog_->set_scale(std::max(1.0F, font_scale_ * ui_scale_));
   const bool consumed = settings_dialog_->handle_event(local);
   apply_settings_dialog_changes();
+  if (settings_dialog_->take_all_settings_request()) {
+    open_settings_dialog(SettingsTab::Display, false);  // "All settings..." of the popover
+  }
   return consumed;
 }
 
@@ -6386,7 +6455,7 @@ ExplorerRegistration Display::explorer_registration() const {
 }
 
 const ExplorerStatus& Display::current_explorer_status() const {
-  const bool tab_shown = settings_dialog_ != nullptr && settings_dialog_->is_open() && settings_dialog_->current_tab() == SettingsTab::Windows;
+  const bool tab_shown = settings_dialog_ != nullptr && ((settings_dialog_->is_open() && settings_dialog_->current_tab() == SettingsTab::Windows) || settings_dialog_->is_popover_open());
   const Uint32 now = SDL_GetTicks();
   if (!explorer_status_valid_ || (tab_shown && now - explorer_status_ticks_ >= 2000U)) {
     const ExplorerRegistration registration = explorer_registration();

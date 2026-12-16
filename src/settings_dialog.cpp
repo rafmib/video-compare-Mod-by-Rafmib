@@ -414,6 +414,7 @@ SettingsDialog::~SettingsDialog() {
 
 void SettingsDialog::open() {
   open_ = true;
+  popover_open_ = false;
   scroll_ = 0;
   reset_all_armed_ = false;
 }
@@ -766,7 +767,131 @@ bool SettingsDialog::control_rect(SettingId id, int index, SDL_Rect* rect) {
   return false;
 }
 
+// Places the controls of one row (everything right of the label): the parts of the item, right-aligned to control_right. Sets
+// *control_left to the left edge of the leftmost control.
+void SettingsDialog::place_controls(Item& item, const SettingDescriptor& d, const bool grouped, const int row_mid, const int control_right, int* control_left_out) {
+  const int control_h = px(28);
+  int control_left = *control_left_out;
+  switch (d.kind) {
+    case SettingKind::Choice: {
+      std::vector<int> widths;
+      int total = 0;
+      for (const std::string& label : item.choice_labels) {
+        const int w = std::max(px(52), text_width(Role::Control, shown_text(Role::Control, label)) + px(24));
+        widths.push_back(w);
+        total += w;
+      }
+      total -= px(1) * static_cast<int>(item.choice_labels.size() > 0 ? item.choice_labels.size() - 1 : 0);
+      int right_edge = control_right;
+      if (item.companion != nullptr) {
+        const int companion_w = std::max(px(52), text_width(Role::Control, item.companion->button_label) + px(24));
+        item.companion_part = {control_right - companion_w, row_mid - control_h / 2, companion_w, control_h};
+        right_edge = item.companion_part.x - px(10);
+      }
+      int x = right_edge - total;
+      control_left = x;
+      for (const int w : widths) {
+        item.parts.push_back({x, row_mid - control_h / 2, w, control_h});
+        x += w - px(1);
+      }
+      break;
+    }
+    case SettingKind::IconChoice: {
+      const int box = px(36);
+      const int gap = px(6);
+      const int total = static_cast<int>(d.choices.size()) * box + static_cast<int>(d.choices.size() - 1) * gap;
+      int x = control_right - total;
+      control_left = x;
+      for (size_t i = 0; i < d.choices.size(); ++i) {
+        item.parts.push_back({x, row_mid - box / 2, box, box});
+        x += box + gap;
+      }
+      break;
+    }
+    case SettingKind::Toggle: {
+      if (grouped) {
+        std::vector<int> widths;
+        int total = 0;
+        for (const SettingDescriptor* member : item.members) {
+          const int w = std::max(px(52), text_width(Role::Control, member->button_label) + px(24));
+          widths.push_back(w);
+          total += w;
+        }
+        total -= px(1) * static_cast<int>(item.members.size() - 1);
+        int x = control_right - total;
+        control_left = x;
+        for (const int w : widths) {
+          item.parts.push_back({x, row_mid - control_h / 2, w, control_h});
+          x += w - px(1);
+        }
+      } else {
+        const int w = px(38);
+        const int h = px(22);
+        item.parts.push_back({control_right - w, row_mid - h / 2, w, h});
+        control_left = control_right - w;
+      }
+      break;
+    }
+    case SettingKind::Stepper: {
+      const int button = px(28);
+      const int value_w = std::max(text_width(Role::Control, format_stepper_value(d, d.min_value) + d.unit), text_width(Role::Control, format_stepper_value(d, d.max_value) + d.unit)) + px(20);
+      int stepper_right = control_right;
+      if (!d.auto_button.empty()) {
+        // An extra button after the stepper (UI scale: Auto); the companion part is its rectangle.
+        const int auto_w = std::max(px(52), text_width(Role::Control, d.auto_button) + px(24));
+        item.has_auto_button = true;
+        item.companion_part = {control_right - auto_w, row_mid - control_h / 2, auto_w, control_h};
+        stepper_right = item.companion_part.x - px(10);
+      }
+      const int plus_x = stepper_right - button;
+      const int value_x = plus_x - value_w + px(1);
+      const int minus_x = value_x - button + px(1);
+      item.parts.push_back({minus_x, row_mid - control_h / 2, button, control_h});
+      item.parts.push_back({value_x, row_mid - control_h / 2, value_w, control_h});
+      item.parts.push_back({plus_x, row_mid - control_h / 2, button, control_h});
+      control_left = minus_x;
+      break;
+    }
+    case SettingKind::Button: {
+      if (grouped) {
+        // Separate buttons of one row (Register, Unregister), right-aligned; a button with no text is hidden (an empty part).
+        std::vector<int> widths;
+        int total = 0;
+        for (const SettingDescriptor* member : item.members) {
+          const std::string text = button_text(*member);
+          const int w = text.empty() ? 0 : text_width(Role::Control, shown_text(Role::Control, text)) + px(28);
+          widths.push_back(w);
+          total += w > 0 ? w + px(10) : 0;
+        }
+        int x = control_right - std::max(0, total - px(10));
+        control_left = x;
+        for (const int w : widths) {
+          item.parts.push_back(w > 0 ? SDL_Rect{x, row_mid - control_h / 2, w, control_h} : SDL_Rect{0, 0, 0, 0});
+          x += w > 0 ? w + px(10) : 0;
+        }
+        break;
+      }
+      if (!button_text(d).empty()) {
+        // The Reset all button grows to hold its confirming text.
+        int w = text_width(Role::Control, shown_text(Role::Control, button_text(d)));
+        if (d.id == SettingId::AboutResetAll) {
+          w = std::max(w, text_width(Role::Control, "Click again to confirm"));
+        }
+        w += px(28);
+        item.parts.push_back({control_right - w, row_mid - control_h / 2, w, control_h});
+        control_left = control_right - w;
+      }
+      break;
+    }
+  }
+  *control_left_out = control_left;
+}
+
 void SettingsDialog::compute_layout() {
+  if (popover_open_) {
+    compute_popover_layout();
+    return;
+  }
   int window_w = 0;
   int window_h = 0;
   SDL_GetRendererOutputSize(renderer_, &window_w, &window_h);
@@ -891,7 +1016,6 @@ void SettingsDialog::compute_layout() {
     item.rect = {x0, y, x1 - x0, px(ROW_H) + std::max(0, extra_lines) * (hint_h + px(1))};
     y += item.rect.h;
 
-    const int control_h = px(28);
     const int row_mid = item.rect.y + item.rect.h / 2;
     const bool has_badge = d.kind != SettingKind::Button && !d.no_badge;
     if (has_badge) {
@@ -900,118 +1024,8 @@ void SettingsDialog::compute_layout() {
     const int control_right = has_badge ? item.badge.x - px(14) : x1;
     int control_left = control_right;
 
-    switch (d.kind) {
-      case SettingKind::Choice: {
-        std::vector<int> widths;
-        int total = 0;
-        for (const std::string& label : d.choices) {
-          const int w = std::max(px(52), text_width(Role::Control, shown_text(Role::Control, label)) + px(24));
-          widths.push_back(w);
-          total += w;
-        }
-        total -= px(1) * static_cast<int>(d.choices.size() > 0 ? d.choices.size() - 1 : 0);
-        int right_edge = control_right;
-        if (item.companion != nullptr) {
-          const int companion_w = std::max(px(52), text_width(Role::Control, item.companion->button_label) + px(24));
-          item.companion_part = {control_right - companion_w, row_mid - control_h / 2, companion_w, control_h};
-          right_edge = item.companion_part.x - px(10);
-        }
-        int x = right_edge - total;
-        control_left = x;
-        for (const int w : widths) {
-          item.parts.push_back({x, row_mid - control_h / 2, w, control_h});
-          x += w - px(1);
-        }
-        break;
-      }
-      case SettingKind::IconChoice: {
-        const int box = px(36);
-        const int gap = px(6);
-        const int total = static_cast<int>(d.choices.size()) * box + static_cast<int>(d.choices.size() - 1) * gap;
-        int x = control_right - total;
-        control_left = x;
-        for (size_t i = 0; i < d.choices.size(); ++i) {
-          item.parts.push_back({x, row_mid - box / 2, box, box});
-          x += box + gap;
-        }
-        break;
-      }
-      case SettingKind::Toggle: {
-        if (grouped) {
-          std::vector<int> widths;
-          int total = 0;
-          for (const SettingDescriptor* member : item.members) {
-            const int w = std::max(px(52), text_width(Role::Control, member->button_label) + px(24));
-            widths.push_back(w);
-            total += w;
-          }
-          total -= px(1) * static_cast<int>(item.members.size() - 1);
-          int x = control_right - total;
-          control_left = x;
-          for (const int w : widths) {
-            item.parts.push_back({x, row_mid - control_h / 2, w, control_h});
-            x += w - px(1);
-          }
-        } else {
-          const int w = px(38);
-          const int h = px(22);
-          item.parts.push_back({control_right - w, row_mid - h / 2, w, h});
-          control_left = control_right - w;
-        }
-        break;
-      }
-      case SettingKind::Stepper: {
-        const int button = px(28);
-        const int value_w = std::max(text_width(Role::Control, format_stepper_value(d, d.min_value) + d.unit), text_width(Role::Control, format_stepper_value(d, d.max_value) + d.unit)) + px(20);
-        int stepper_right = control_right;
-        if (!d.auto_button.empty()) {
-          // An extra button after the stepper (UI scale: Auto); the companion part is its rectangle.
-          const int auto_w = std::max(px(52), text_width(Role::Control, d.auto_button) + px(24));
-          item.has_auto_button = true;
-          item.companion_part = {control_right - auto_w, row_mid - control_h / 2, auto_w, control_h};
-          stepper_right = item.companion_part.x - px(10);
-        }
-        const int plus_x = stepper_right - button;
-        const int value_x = plus_x - value_w + px(1);
-        const int minus_x = value_x - button + px(1);
-        item.parts.push_back({minus_x, row_mid - control_h / 2, button, control_h});
-        item.parts.push_back({value_x, row_mid - control_h / 2, value_w, control_h});
-        item.parts.push_back({plus_x, row_mid - control_h / 2, button, control_h});
-        control_left = minus_x;
-        break;
-      }
-      case SettingKind::Button: {
-        if (grouped) {
-          // Separate buttons of one row (Register, Unregister), right-aligned; a button with no text is hidden (an empty part).
-          std::vector<int> widths;
-          int total = 0;
-          for (const SettingDescriptor* member : item.members) {
-            const std::string text = button_text(*member);
-            const int w = text.empty() ? 0 : text_width(Role::Control, shown_text(Role::Control, text)) + px(28);
-            widths.push_back(w);
-            total += w > 0 ? w + px(10) : 0;
-          }
-          int x = control_right - std::max(0, total - px(10));
-          control_left = x;
-          for (const int w : widths) {
-            item.parts.push_back(w > 0 ? SDL_Rect{x, row_mid - control_h / 2, w, control_h} : SDL_Rect{0, 0, 0, 0});
-            x += w > 0 ? w + px(10) : 0;
-          }
-          break;
-        }
-        if (!button_text(d).empty()) {
-          // The Reset all button grows to hold its confirming text.
-          int w = text_width(Role::Control, shown_text(Role::Control, button_text(d)));
-          if (d.id == SettingId::AboutResetAll) {
-            w = std::max(w, text_width(Role::Control, "Click again to confirm"));
-          }
-          w += px(28);
-          item.parts.push_back({control_right - w, row_mid - control_h / 2, w, control_h});
-          control_left = control_right - w;
-        }
-        break;
-      }
-    }
+    item.choice_labels = d.choices;
+    place_controls(item, d, grouped, row_mid, control_right, &control_left);
     if (d.control_column != 0) {
       // The control sits next to its label (a fixed column, or right after the text) instead of at the right edge.
       int target = x0 + px(WINDOWS_CONTROL_COLUMN);
@@ -1122,9 +1136,14 @@ void SettingsDialog::draw_item(const Item& item) {
   const int label_h = TTF_FontHeight(font(Role::Label));
   const int hint_h = TTF_FontHeight(font(Role::Hint));
   const int lines = static_cast<int>(item.hint_lines.size());
-  const int text_block = label_h + px(3) + lines * hint_h + std::max(0, lines - 1) * px(1);
-  const int text_y = item.rect.y + (item.rect.h - text_block) / 2;
-  draw_text(Role::Label, shown_text(Role::Label, item.label), item.label_area.x, text_y, disabled ? DISABLED_TEXT_COLOR : LABEL_COLOR, item.label_area.w);
+  const int text_block = label_h + (lines > 0 ? px(3) + lines * hint_h + (lines - 1) * px(1) : 0);
+  const int text_y = item.rect.y + ((item.main_h > 0 ? item.main_h : item.rect.h) - text_block) / 2;
+  // A popover row draws its keyboard shortcut after the label, so the label may use only the room left of it.
+  const int shortcut_room = item.shortcut.empty() ? 0 : text_width(Role::Tiny, item.shortcut) + px(8) + px(14);
+  const int label_drawn = draw_text(Role::Label, shown_text(Role::Label, item.label), item.label_area.x, text_y, disabled ? DISABLED_TEXT_COLOR : LABEL_COLOR, item.label_area.w - shortcut_room);
+  if (!item.shortcut.empty()) {
+    draw_shortcut_chip(item, item.label_area.x + label_drawn + px(8), text_y + label_h / 2);
+  }
   if (item.dot.w > 0) {
     // Status dot: green when registered for this copy, amber for another copy, grey otherwise.
     const auto status = snapshot_.status.find(d.id);
@@ -1146,6 +1165,10 @@ void SettingsDialog::draw_item(const Item& item) {
     draw_text(Role::Hint, item.hint_lines[static_cast<size_t>(i)], item.label_area.x, text_y + label_h + px(3) + i * (hint_h + px(1)), disabled ? DISABLED_TEXT_COLOR : HINT_COLOR, item.label_area.w, d.hint_is_path);
   }
 
+  for (size_t i = 0; i < item.note_lines.size(); ++i) {
+    draw_text(Role::Hint, item.note_lines[i], item.label_area.x, item.rect.y + item.main_h + static_cast<int>(i) * (hint_h + px(1)), DISABLED_TEXT_COLOR, item.rect.w);
+  }
+
   const SDL_Color idle_text = disabled ? DISABLED_TEXT_COLOR : CHOICE_TEXT_COLOR;
   switch (d.kind) {
     case SettingKind::Choice: {
@@ -1157,12 +1180,12 @@ void SettingsDialog::draw_item(const Item& item) {
           // Greyed, but the current choice stays readable.
           fill(r, current ? TAB_SELECTED_COLOR : CHOICE_BG_COLOR);
           outline(r, CHOICE_BORDER_COLOR);
-          draw_text_centered(Role::Control, shown_text(Role::Control, d.choices[i]), r, current ? HINT_COLOR : DISABLED_TEXT_COLOR);
+          draw_text_centered(Role::Control, shown_text(Role::Control, item.choice_labels[i]), r, current ? HINT_COLOR : DISABLED_TEXT_COLOR);
           continue;
         }
         fill(r, current ? CURRENT_BG_COLOR : (hovered ? CHOICE_HOVER_COLOR : CHOICE_BG_COLOR));
         outline(r, current ? CURRENT_BORDER_COLOR : CHOICE_BORDER_COLOR);
-        draw_text_centered(Role::Control, shown_text(Role::Control, d.choices[i]), r, current ? AMBER_TEXT_COLOR : CHOICE_TEXT_COLOR);
+        draw_text_centered(Role::Control, shown_text(Role::Control, item.choice_labels[i]), r, current ? AMBER_TEXT_COLOR : CHOICE_TEXT_COLOR);
       }
       if (item.companion != nullptr) {
         // The toggle button at the end of the row: amber when on, like a current choice.
@@ -1277,12 +1300,15 @@ void SettingsDialog::draw_item(const Item& item) {
       break;
     }
   }
-  if (d.kind != SettingKind::Button && !d.no_badge) {
+  if (d.kind != SettingKind::Button && !d.no_badge && item.badge.w > 0) {
     draw_badge(item.badge, d.live);
   }
 }
 
 std::string SettingsDialog::button_text(const SettingDescriptor& descriptor) const {
+  if (popover_open_ && descriptor.id == SettingId::ExplorerRegister && snapshot_.status.count(descriptor.id) != 0 && snapshot_.status.at(descriptor.id) == "ok") {
+    return std::string();  // the popover offers only Unregister for a copy that is registered (Re-register is in the Windows integration tab)
+  }
   const auto it = snapshot_.buttons.find(descriptor.id);
   return it != snapshot_.buttons.end() ? it->second : descriptor.button_label;
 }
@@ -1359,6 +1385,10 @@ void SettingsDialog::draw_explorer_preview(const SDL_Rect& rect) {
 
 void SettingsDialog::render(const SettingsSnapshot& snapshot) {
   snapshot_ = snapshot;
+  if (popover_open_ && renderer_ != nullptr) {
+    render_popover();
+    return;
+  }
   if (!open_ || renderer_ == nullptr) {
     return;
   }
@@ -1610,7 +1640,20 @@ bool SettingsDialog::handle_click(int x, int y) {
 }
 
 bool SettingsDialog::handle_event(const SDL_Event& event) {
+  if (popover_open_) {
+    return handle_popover_event(event);
+  }
   if (!open_) {
+    if (swallow_release_) {
+      // The release of a left click the popover consumed. A new press first forgets it, so a lost release can never eat a later one.
+      if (event.type == SDL_MOUSEBUTTONUP && event.button.button == SDL_BUTTON_LEFT) {
+        swallow_release_ = false;
+        return true;
+      }
+      if (event.type == SDL_MOUSEBUTTONDOWN) {
+        swallow_release_ = false;
+      }
+    }
     return false;
   }
   switch (event.type) {
@@ -1662,6 +1705,455 @@ bool SettingsDialog::handle_event(const SDL_Event& event) {
       }
       return true;
     }
+    default:
+      return false;
+  }
+}
+
+// ---- Quick settings popover ----
+
+namespace {
+
+constexpr int POP_W = 400;
+constexpr int POP_PAD = 16;
+constexpr int POP_HEADER_H = 42;
+constexpr int POP_SECTION_H = 26;
+constexpr int POP_ROW_H = 36;
+constexpr int POP_FOOTER_H = 60;
+constexpr int POP_POINTER_H = 9;  // the pointer is a triangle this high and twice as wide
+constexpr int POP_GAP = 5;        // between the tip of the pointer and the gear button
+constexpr int POP_MARGIN = 8;     // from the window edges, pixels, not scaled
+constexpr float POP_MIN_SCALE = 0.7F;
+constexpr size_t POP_NOTE_MAX_LINES = 2;
+
+// The rows of the popover, in order. The shortcuts are the keys of the keyboard handler of Display (checked against src/controls.cpp).
+struct PopoverRowSpec {
+  const char* section;
+  SettingId id;
+  const char* label;
+  const char* shortcut;
+  std::vector<std::string> choices;  // the shown options when they differ from the descriptor's (shorter)
+};
+
+const std::vector<PopoverRowSpec>& popover_rows() {
+  static const std::vector<PopoverRowSpec> rows = {
+      {"PICTURE", SettingId::ToneMode, "Tone", "Ctrl+T", {"Mobius", "BT.2390", "Off"}},
+      {"PICTURE", SettingId::ToneExposure, "Exposure", "Ctrl+B", {}},
+      {"PICTURE", SettingId::Dither, "8-bit dither", "G", {}},
+      {"PICTURE", SettingId::TextureFiltering, "Texture", "T", {}},
+      {"PICTURE", SettingId::DisplayMode, "Layout", "Shift+M", {}},
+      {"NAVIGATION", SettingId::SeekAccuracy, "Seek accuracy", "F4", {}},
+      {"NAVIGATION", SettingId::AutoLoop, "Auto-loop", "", {}},
+  };
+  return rows;
+}
+
+SDL_Color status_dot_color(const std::string& state) {
+  return state == "ok" ? SDL_Color{108, 200, 130, 255} : (state == "warn" ? SDL_Color{240, 189, 102, 255} : SDL_Color{110, 119, 128, 255});
+}
+
+void shift_rect(SDL_Rect* rect, const int dx, const int dy) {
+  rect->x += dx;
+  rect->y += dy;
+}
+
+}  // namespace
+
+bool SettingsDialog::open_popover(const SDL_Rect& anchor) {
+  popover_anchor_ = anchor;
+  open_ = false;
+  reset_all_armed_ = false;
+  swallow_release_ = false;
+  all_settings_requested_ = false;
+  popover_open_ = true;
+  compute_layout();
+  if (!layout_.popover_fits) {
+    popover_open_ = false;
+    return false;
+  }
+  return true;
+}
+
+void SettingsDialog::close_popover() {
+  popover_open_ = false;
+}
+
+bool SettingsDialog::take_all_settings_request() {
+  const bool requested = all_settings_requested_;
+  all_settings_requested_ = false;
+  return requested;
+}
+
+SDL_Rect SettingsDialog::popover_rect() {
+  if (!popover_open_) {
+    return SDL_Rect{0, 0, 0, 0};
+  }
+  compute_layout();
+  return layout_.dialog;
+}
+
+SDL_Rect SettingsDialog::popover_link_rect() {
+  if (!popover_open_) {
+    return SDL_Rect{0, 0, 0, 0};
+  }
+  compute_layout();
+  return layout_.popover_link;
+}
+
+// Greedy word wrap on spaces; what does not fit in max_lines ends with "...".
+std::vector<std::string> SettingsDialog::wrap_text(Role role, const std::string& text, int max_width, size_t max_lines) {
+  std::vector<std::string> lines;
+  std::string line;
+  size_t pos = 0;
+  while (pos < text.size()) {
+    size_t end = text.find(' ', pos);
+    if (end == std::string::npos) {
+      end = text.size();
+    }
+    const std::string word = text.substr(pos, end - pos);
+    const std::string candidate = line.empty() ? word : line + " " + word;
+    if (!line.empty() && text_width(role, candidate) > max_width && lines.size() + 1 < max_lines) {
+      lines.push_back(line);
+      line = word;
+    } else {
+      line = candidate;
+    }
+    pos = end + 1;
+  }
+  if (!line.empty()) {
+    lines.push_back(line);
+  }
+  for (std::string& l : lines) {
+    l = fit_text(role, l, max_width);
+  }
+  return lines;
+}
+
+void SettingsDialog::compute_popover_layout() {
+  int window_w = 0;
+  int window_h = 0;
+  SDL_GetRendererOutputSize(renderer_, &window_w, &window_h);
+  window_w = std::max(window_w, 1);
+  window_h = std::max(window_h, 1);
+
+  Layout& L = layout_;
+  L.window_w = window_w;
+  L.window_h = window_h;
+  L.items.clear();
+
+  const float fit_w = static_cast<float>(window_w - 2 * POP_MARGIN) / static_cast<float>(POP_W);
+  const int space_above = std::max(1, popover_anchor_.y - POP_MARGIN);
+  float scale = std::max(0.5F, std::min(scale_, fit_w));
+  // The scale that fitted last time for the same window, anchor and rows starts the search, so a steady popover does not reopen fonts.
+  const unsigned long long key = (static_cast<unsigned long long>(window_w) << 40) ^ (static_cast<unsigned long long>(window_h) << 24) ^ (static_cast<unsigned long long>(popover_anchor_.y) << 8) ^
+                                 static_cast<unsigned long long>(scale_ * 100.0F) ^ (static_cast<unsigned long long>(snapshot_.disabled.size()) << 4) ^ (static_cast<unsigned long long>(popover_anchor_.x) << 52);
+  if (popover_scale_ > 0.0F && key == popover_scale_key_) {
+    scale = std::min(scale, popover_scale_);
+  }
+
+  int total_h = 0;  // panel plus pointer plus gap, at the current scale
+  int panel_h = 0;
+  for (int attempt = 0; attempt < 6; ++attempt) {
+    L.scale = scale;
+    rebuild_fonts(scale);
+    L.items.clear();
+
+    const int pw = px(POP_W);
+    const int x0 = px(POP_PAD);
+    const int x1 = pw - px(POP_PAD);
+    const int hint_h = font(Role::Hint) != nullptr ? TTF_FontHeight(font(Role::Hint)) : px(14);
+    int y = 0;
+
+    L.popover_header = {0, 0, pw, px(POP_HEADER_H)};
+    {
+      const int link_w = text_width(Role::Control, shown_text(Role::Control, "All settings" "…")) + px(16);
+      const int link_h = px(26);
+      L.popover_link = {x1 - link_w + px(8), (px(POP_HEADER_H) - link_h) / 2, link_w, link_h};
+    }
+    y = px(POP_HEADER_H);
+
+    std::string last_section;
+    for (const PopoverRowSpec& spec : popover_rows()) {
+      const SettingDescriptor* descriptor = find_setting_descriptor(spec.id);
+      if (descriptor == nullptr) {
+        continue;
+      }
+      if (last_section != spec.section) {
+        Item section;
+        section.type = Item::Type::Section;
+        section.text = spec.section;
+        section.rect = {x0, y, x1 - x0, px(POP_SECTION_H)};
+        y += px(POP_SECTION_H);
+        L.items.push_back(section);
+        last_section = spec.section;
+      }
+      Item item;
+      item.type = Item::Type::Row;
+      item.descriptor = descriptor;
+      item.label = spec.label;
+      item.shortcut = spec.shortcut;
+      item.choice_labels = spec.choices.empty() ? descriptor->choices : spec.choices;
+      const auto disabled_it = snapshot_.disabled.find(descriptor->id);
+      item.disabled = disabled_it != snapshot_.disabled.end();
+      if (item.disabled) {
+        item.note_lines = wrap_text(Role::Hint, disabled_it->second, x1 - x0, POP_NOTE_MAX_LINES);
+      }
+      const int note_h = item.note_lines.empty() ? 0 : static_cast<int>(item.note_lines.size()) * hint_h + (static_cast<int>(item.note_lines.size()) - 1) * px(1) + px(5);
+      item.main_h = px(POP_ROW_H);
+      item.rect = {x0, y, x1 - x0, item.main_h + note_h};
+      y += item.rect.h;
+
+      const int row_mid = item.rect.y + item.main_h / 2;
+      int control_left = x1;
+      place_controls(item, *descriptor, false, row_mid, x1, &control_left);
+      item.label_area = {x0, item.rect.y, std::max(px(40), control_left - px(12) - x0), item.main_h};
+      L.items.push_back(item);
+    }
+
+    // Footer: the Explorer menu status on the left, Register or Unregister on the right.
+    {
+      const SettingDescriptor* reg = find_setting_descriptor(SettingId::ExplorerRegister);
+      const SettingDescriptor* unreg = find_setting_descriptor(SettingId::ExplorerUnregister);
+      L.popover_footer = {0, y, pw, px(POP_FOOTER_H)};
+      if (reg != nullptr && unreg != nullptr) {
+        Item footer;
+        footer.type = Item::Type::Row;
+        footer.descriptor = reg;
+        footer.members = {reg, unreg};
+        footer.rect = L.popover_footer;
+        footer.main_h = footer.rect.h;
+        const int row_mid = footer.rect.y + footer.rect.h / 2;
+        int control_left = x1;
+        place_controls(footer, *reg, true, row_mid, x1, &control_left);
+        footer.label_area = {x0, footer.rect.y, std::max(px(40), control_left - px(12) - x0), footer.rect.h};
+        L.items.push_back(footer);
+      }
+      y += px(POP_FOOTER_H);
+    }
+    panel_h = y;
+    total_h = panel_h + px(POP_POINTER_H) + px(POP_GAP);
+    if (total_h <= space_above || scale <= 0.5F + 0.001F) {
+      break;
+    }
+    scale = std::max(0.5F, scale * static_cast<float>(space_above) / static_cast<float>(total_h) * 0.995F);
+  }
+  L.popover_fits = total_h <= space_above && L.scale >= POP_MIN_SCALE;
+  popover_scale_ = L.scale;
+  popover_scale_key_ = key;
+  L.pointer_h = px(POP_POINTER_H);
+
+  // Position: above the gear, the pointer at the centre of the gear, inside the window.
+  const int pw = px(POP_W);
+  const int anchor_cx = popover_anchor_.x + popover_anchor_.w / 2;
+  int x = anchor_cx - pw + px(40);
+  x = std::max(POP_MARGIN, std::min(x, window_w - POP_MARGIN - pw));
+  int y = popover_anchor_.y - px(POP_GAP) - px(POP_POINTER_H) - panel_h;
+  y = std::max(POP_MARGIN, y);
+  L.dialog = {x, y, pw, panel_h};
+  L.content = L.dialog;
+  L.content_height = panel_h;
+  L.pointer_x = std::max(x + px(18), std::min(anchor_cx, x + pw - px(18)));
+  for (Item& item : L.items) {
+    shift_rect(&item.rect, x, y);
+    shift_rect(&item.label_area, x, y);
+    for (SDL_Rect& part : item.parts) {
+      if (part.w > 0) {
+        shift_rect(&part, x, y);
+      }
+    }
+    if (item.companion_part.w > 0) {
+      shift_rect(&item.companion_part, x, y);
+    }
+  }
+  shift_rect(&L.popover_header, x, y);
+  shift_rect(&L.popover_link, x, y);
+  shift_rect(&L.popover_footer, x, y);
+}
+
+void SettingsDialog::draw_shortcut_chip(const Item& item, const int x, const int center_y) {
+  const int text_w = text_width(Role::Tiny, item.shortcut);
+  const int text_h = TTF_FontHeight(font(Role::Tiny));
+  const int pad_x = px(5);
+  const SDL_Rect chip{x, center_y - (text_h + px(2)) / 2, text_w + 2 * pad_x, text_h + px(2)};
+  if (chip.x + chip.w > item.label_area.x + item.label_area.w) {
+    return;  // no room: the row keeps its label and controls
+  }
+  fill(chip, FOOTER_COLOR);
+  outline(chip, item.disabled ? SEPARATOR_COLOR : CHOICE_BORDER_COLOR);
+  draw_text(Role::Tiny, item.shortcut, chip.x + pad_x, chip.y + px(1), item.disabled ? DISABLED_TEXT_COLOR : HINT_COLOR);
+}
+
+void SettingsDialog::draw_popover_footer(const Item& item) {
+  const SDL_Rect& r = item.rect;
+  fill(r, FOOTER_COLOR);
+  fill({r.x, r.y, r.w, 1}, PANEL_BORDER_COLOR);
+  const std::string state = snapshot_.status.count(SettingId::ExplorerRegister) != 0 ? snapshot_.status.at(SettingId::ExplorerRegister) : std::string();
+  const auto label_it = snapshot_.labels.find(SettingId::ExplorerRegister);
+  const std::string status_text = label_it != snapshot_.labels.end() ? label_it->second : std::string("Not registered");
+  const int label_h = TTF_FontHeight(font(Role::Label));
+  const int hint_h = TTF_FontHeight(font(Role::Hint));
+  // A long status ("Registered for another copy") wraps onto a second line beside the buttons.
+  const int dot_w = 2 * px(5) + px(7);
+  const std::vector<std::string> status_lines = wrap_text(Role::Hint, status_text, std::max(px(20), item.label_area.w - dot_w), 2);
+  const int block = label_h + px(3) + std::max<int>(1, static_cast<int>(status_lines.size())) * hint_h;
+  const int y = r.y + (r.h - block) / 2;
+  draw_text(Role::Label, "Explorer menu", item.label_area.x, y, LABEL_COLOR, item.label_area.w);
+  const int radius = px(5);
+  const SDL_Color dot = status_dot_color(state);
+  const int cx = item.label_area.x + radius;
+  const int cy = y + label_h + px(3) + hint_h / 2;
+  SDL_SetRenderDrawColor(renderer_, dot.r, dot.g, dot.b, 255);
+  for (int dy = -radius; dy <= radius; ++dy) {
+    for (int dx = -radius; dx <= radius; ++dx) {
+      if (dx * dx + dy * dy <= radius * radius + radius / 2) {
+        SDL_RenderDrawPoint(renderer_, cx + dx, cy + dy);
+      }
+    }
+  }
+  for (size_t i = 0; i < status_lines.size(); ++i) {
+    draw_text(Role::Hint, status_lines[i], item.label_area.x + dot_w, y + label_h + px(3) + static_cast<int>(i) * hint_h, HINT_COLOR, item.label_area.w - dot_w);
+  }
+  for (size_t i = 0; i < item.parts.size() && i < item.members.size(); ++i) {
+    const SDL_Rect& b = item.parts[i];
+    if (b.w == 0) {
+      continue;
+    }
+    const bool hovered = inside(b, mouse_x_, mouse_y_);
+    fill(b, hovered ? CHOICE_HOVER_COLOR : CHOICE_BG_COLOR);
+    outline(b, CHOICE_BORDER_COLOR);
+    draw_text_centered(Role::Control, shown_text(Role::Control, button_text(*item.members[i])), b, CHOICE_TEXT_COLOR);
+  }
+}
+
+void SettingsDialog::render_popover() {
+  compute_layout();
+  const Layout& L = layout_;
+
+  SDL_BlendMode previous_blend = SDL_BLENDMODE_NONE;
+  SDL_GetRenderDrawBlendMode(renderer_, &previous_blend);
+  const SDL_bool had_clip = SDL_RenderIsClipEnabled(renderer_);
+  SDL_Rect previous_clip{0, 0, 0, 0};
+  if (had_clip == SDL_TRUE) {
+    SDL_RenderGetClipRect(renderer_, &previous_clip);
+  }
+  SDL_RenderSetClipRect(renderer_, nullptr);
+  SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
+
+  const SDL_Rect pop = L.dialog;
+  // A soft shadow (the video behind stays visible and undimmed).
+  for (int i = 1; i <= 4; ++i) {
+    fill({pop.x - px(i), pop.y - px(i) + px(3), pop.w + 2 * px(i), pop.h + 2 * px(i)}, SDL_Color{0, 0, 0, 22});
+  }
+  fill(pop, PANEL_COLOR);
+
+  // header: title and the link to the dialog
+  const SDL_Rect header{pop.x, pop.y, pop.w, px(POP_HEADER_H)};
+  fill(header, HEADER_COLOR);
+  fill({header.x, header.y + header.h - 1, header.w, 1}, PANEL_BORDER_COLOR);
+  {
+    const int h = TTF_FontHeight(font(Role::Title));
+    draw_text(Role::Title, "Quick settings", header.x + px(POP_PAD), header.y + (header.h - h) / 2, LABEL_COLOR, std::max(px(40), L.popover_link.x - header.x - px(POP_PAD) - px(8)));
+    const SDL_Rect link = L.popover_link;
+    const bool hovered = inside(link, mouse_x_, mouse_y_);
+    if (hovered) {
+      fill(link, CHOICE_HOVER_COLOR);
+    }
+    const std::string text = shown_text(Role::Control, "All settings" "…");
+    const int tw = text_width(Role::Control, text);
+    const int th = TTF_FontHeight(font(Role::Control));
+    const int tx = link.x + (link.w - tw) / 2;
+    const int ty = link.y + (link.h - th) / 2;
+    draw_text(Role::Control, text, tx, ty, AMBER_TEXT_COLOR);
+    fill({tx, ty + th - px(1), tw, 1}, hovered ? AMBER_TEXT_COLOR : with_alpha(AMBER_TEXT_COLOR, 90));
+  }
+
+  SDL_RenderSetClipRect(renderer_, &pop);
+  for (const Item& item : L.items) {
+    if (item.type == Item::Type::Row && item.descriptor != nullptr && item.descriptor->id == SettingId::ExplorerRegister) {
+      draw_popover_footer(item);
+    } else {
+      draw_item(item);
+    }
+  }
+  SDL_RenderSetClipRect(renderer_, nullptr);
+
+  outline(pop, PANEL_BORDER_COLOR);
+
+  // The pointer: a triangle below the footer, its tip at the gear.
+  {
+    const int h = L.pointer_h;
+    const int tip_x = L.pointer_x;
+    const int top = pop.y + pop.h;
+    for (int row = 0; row < h; ++row) {
+      const int half = h - row - 1;  // half width of the triangle on this line: widest at the panel edge
+      fill({tip_x - half, top + row, 2 * half + 1, 1}, FOOTER_COLOR);
+    }
+    SDL_SetRenderDrawColor(renderer_, PANEL_BORDER_COLOR.r, PANEL_BORDER_COLOR.g, PANEL_BORDER_COLOR.b, 255);
+    SDL_RenderDrawLine(renderer_, tip_x - h, top - 1, tip_x, top + h - 1);
+    SDL_RenderDrawLine(renderer_, tip_x + h, top - 1, tip_x, top + h - 1);
+    // open the border where the pointer meets the panel
+    fill({tip_x - h + 1, top - 1, 2 * h - 1, 1}, FOOTER_COLOR);
+  }
+
+  if (had_clip == SDL_TRUE) {
+    SDL_RenderSetClipRect(renderer_, &previous_clip);
+  }
+  SDL_SetRenderDrawBlendMode(renderer_, previous_blend);
+}
+
+bool SettingsDialog::handle_popover_event(const SDL_Event& event) {
+  switch (event.type) {
+    case SDL_MOUSEMOTION: {
+      mouse_x_ = event.motion.x;
+      mouse_y_ = event.motion.y;
+      compute_layout();
+      return inside(layout_.dialog, mouse_x_, mouse_y_);
+    }
+    case SDL_MOUSEBUTTONDOWN: {
+      mouse_x_ = event.button.x;
+      mouse_y_ = event.button.y;
+      compute_layout();
+      const bool in_popover = inside(layout_.dialog, mouse_x_, mouse_y_);
+      if (event.button.button != SDL_BUTTON_LEFT) {
+        if (!in_popover) {
+          close_popover();  // a right or middle click elsewhere still pans or zooms the video
+          return false;
+        }
+        return true;
+      }
+      swallow_release_ = true;
+      if (!in_popover) {
+        close_popover();
+        return true;
+      }
+      if (inside(layout_.popover_link, mouse_x_, mouse_y_)) {
+        all_settings_requested_ = true;
+        close_popover();
+        return true;
+      }
+      for (const Item& item : layout_.items) {
+        if (click_item(item, mouse_x_, mouse_y_, false)) {
+          break;
+        }
+      }
+      return true;
+    }
+    case SDL_MOUSEBUTTONUP:
+      if (event.button.button == SDL_BUTTON_LEFT && swallow_release_) {
+        swallow_release_ = false;
+        return true;
+      }
+      compute_layout();
+      return inside(layout_.dialog, event.button.x, event.button.y);
+    case SDL_MOUSEWHEEL:
+      compute_layout();
+      return inside(layout_.dialog, mouse_x_, mouse_y_);
+    case SDL_KEYDOWN:
+      if (event.key.keysym.sym == SDLK_ESCAPE) {
+        close_popover();
+        return true;
+      }
+      return false;
     default:
       return false;
   }

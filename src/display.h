@@ -501,7 +501,10 @@ class Display {
   bool apply_interface_font_change(SettingChange& change);
   std::string saved_setting_value(const SettingDescriptor& descriptor) const;
   std::vector<std::string> about_lines() const;
-  void toggle_settings_dialog();
+  void toggle_settings_dialog();  // Ctrl+, : the full dialog (closes the quick settings popover first)
+  void toggle_quick_settings();   // the gear button: the popover above it, or the full dialog when the window is too small for it
+  void open_settings_dialog(SettingsTab tab, bool keep_tab);
+  bool settings_gear_rect(SDL_Rect* rect) const;  // the gear button in drawable pixels; false when the transport bar or the button is hidden
 
   SDL_Event event_;
   int mouse_x_{0};
@@ -755,6 +758,7 @@ class Display {
   // Changes made in the dialog to settings owned by VideoCompare; moved out and cleared.
   std::vector<SettingChange> take_pending_setting_changes();
   bool is_settings_dialog_open() const;
+  bool is_quick_settings_open() const;
 
   // Reinitialize size-dependent rendering resources while preserving the SDL window.
   void reinitialize_video_dimensions(unsigned width, unsigned height);

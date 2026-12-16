@@ -175,6 +175,23 @@ class SettingsDialog {
   void close();
   bool is_open() const { return open_; }
 
+  // Quick settings popover: a second layout of this class. It shows a handful of the descriptors of the dialog (Tone, Exposure,
+  // 8-bit dither, Texture, Layout, Seek accuracy, Auto-loop) with their keyboard shortcuts, the Explorer menu status with its
+  // Register / Unregister buttons, and a link to the full dialog. It does not dim anything and never takes the keyboard except Escape.
+  // anchor: the gear button, in renderer output pixels; the popover opens above it with a pointer at its centre and stays inside the
+  // window. open_popover() returns false (and stays closed) when the window is too small for a readable popover; the caller then
+  // opens the full dialog. Set the snapshot first: a greyed row changes the height. Opening the popover closes the dialog and the reverse.
+  bool open_popover(const SDL_Rect& anchor);
+  void close_popover();
+  bool is_popover_open() const { return popover_open_; }
+  void set_popover_anchor(const SDL_Rect& anchor) { popover_anchor_ = anchor; }
+  // True once after the "All settings..." link was clicked (the popover is closed by then); the caller opens the dialog on the Display tab.
+  bool take_all_settings_request();
+  // True while handle_event() wants to see events: the dialog or the popover is open, or the release of a click it consumed is still to come.
+  bool wants_events() const { return open_ || popover_open_ || swallow_release_; }
+  SDL_Rect popover_rect();
+  SDL_Rect popover_link_rect();
+
   // font_scale * ui_scale of the window (1.0 and up). The dialog is drawn at this scale, or smaller when the window is too small.
   void set_scale(float scale);
 
@@ -186,6 +203,9 @@ class SettingsDialog {
 
   // Mouse coordinates of the event must be in renderer output pixels. Returns true when the event was consumed.
   // Mouse motion, button presses, the wheel and key presses are consumed while the dialog is open; button releases and key releases are not.
+  // With the popover open: motion, the wheel and releases are consumed over the popover only; a left click inside is consumed; a left
+  // click outside closes it and is consumed too (it does not reach the video controls, nor the gear button, which would reopen it), and the
+  // release that follows is consumed; a right or middle click outside closes it and passes through; Escape closes it; other keys pass through.
   bool handle_event(const SDL_Event& event);
 
   std::vector<SettingChange> take_changes();
@@ -234,7 +254,11 @@ class SettingsDialog {
     SDL_Rect companion_part{0, 0, 0, 0};
     bool has_auto_button{false};  // a Stepper row with an auto button at its end (its rectangle is companion_part)
     std::string label;
+    std::vector<std::string> choice_labels;  // Choice: the shown text of each option (the popover shortens some)
+    std::string shortcut;                    // popover rows: the keyboard shortcut drawn after the label
     std::vector<std::string> hint_lines;
+    int main_h{0};                           // popover rows: height of the label and control part; the note lines (the reason of a greyed row) follow it. 0: the whole rectangle
+    std::vector<std::string> note_lines;
     bool disabled{false};
     SDL_Rect dot{0, 0, 0, 0};  // status dot of a registration row; empty when the row has none
   };
@@ -255,6 +279,13 @@ class SettingsDialog {
     SDL_Rect reset_button{0, 0, 0, 0};
     SDL_Rect close_button{0, 0, 0, 0};
     int content_height{0};
+    // Popover layout (dialog = the popover panel, content = the same rectangle, items = rows and the registration footer)
+    SDL_Rect popover_header{0, 0, 0, 0};
+    SDL_Rect popover_link{0, 0, 0, 0};
+    SDL_Rect popover_footer{0, 0, 0, 0};
+    int pointer_x{0};  // x of the pointer tip, at the bottom edge of the panel plus the pointer height
+    int pointer_h{0};
+    bool popover_fits{true};  // the panel needs no shrinking below the readable limit
     std::vector<Item> items;
   };
 
@@ -265,6 +296,13 @@ class SettingsDialog {
   };
 
   void compute_layout();
+  void compute_popover_layout();
+  void place_controls(Item& item, const SettingDescriptor& d, bool grouped, int row_mid, int control_right, int* control_left);
+  bool handle_popover_event(const SDL_Event& event);
+  void render_popover();
+  void draw_popover_footer(const Item& item);
+  void draw_shortcut_chip(const Item& item, int x, int center_y);
+  std::vector<std::string> wrap_text(Role role, const std::string& text, int max_width, size_t max_lines);
   int px(double logical) const;
   void rebuild_fonts(float scale);
   TTF_Font* font(Role role) const { return fonts_[static_cast<size_t>(role)]; }
@@ -298,6 +336,12 @@ class SettingsDialog {
   float font_scale_built_{0.0F};
   float scale_{1.0F};
   bool open_{false};
+  bool popover_open_{false};
+  SDL_Rect popover_anchor_{0, 0, 0, 0};
+  bool all_settings_requested_{false};
+  float popover_scale_{0.0F};  // the scale the popover layout settled at, and the window/anchor it was for
+  unsigned long long popover_scale_key_{0};
+  bool swallow_release_{false};  // the left press was consumed: its release is too
   bool reset_all_armed_{false};
   SettingsTab tab_{SettingsTab::Display};
   int scroll_{0};
