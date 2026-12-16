@@ -1738,8 +1738,9 @@ VideoCompare::VideoCompare(const VideoCompareConfig& config, playback_keyframe::
   perf.sample_memory("constructor_before_display");
   display_ = std::make_unique<Display>(config_.display_number, config_.display_mode, config_.verbose, config_.fit_window_to_usable_bounds, config_.high_dpi_allowed, config_.ui_scale, config_.font_selection, config_.aspect_lock_mode,
                                        config_.aspect_view_mode, use_10_bpc_, use_fast_input_alignment(config_), config_.bilinear_texture_filtering, config_.conversion_fit, config_.window_size, canvas_width_, canvas_height_,
-                                       common_source_start_pts_ * AV_TIME_TO_SEC, shortest_duration_, config_.wheel_sensitivity, config_.start_in_subtraction_mode, config_.start_in_fullscreen, config_.app_icon, config_.left.file_name, right_file_name);
+                                       common_source_start_pts_ * AV_TIME_TO_SEC, shortest_duration_, config_.wheel_sensitivity, config_.start_in_subtraction_mode, config_.start_in_fullscreen, config_.app_icon, config_.window_size_from_settings, config_.left.file_name, right_file_name);
   display_->set_settings_store(config_.settings_store);
+  display_->set_remember_window_size(config_.remember_window_size);
   display_->set_fps_pinned(config_.show_rates);
   if (config_.verbose) {
     const ToneSettings tone = config_.tone;
@@ -1782,7 +1783,7 @@ VideoCompare::VideoCompare(const VideoCompareConfig& config, playback_keyframe::
     }
   }
 
-  scope_manager_ = std::make_unique<ScopeManager>(config.scopes, use_10_bpc_, config.display_number);
+  scope_manager_ = std::make_unique<ScopeManager>(config.scopes, use_10_bpc_, display_->display_number());  // the display the main window opened on
 
   // Move focus to main window if any scope windows are enabled
   if (config.scopes.histogram || config.scopes.vectorscope || config.scopes.waveform) {
@@ -1846,6 +1847,11 @@ void VideoCompare::operator()() {
   }
 
   compare();
+
+  // A normal quit (window closed or Q): keep the window size for the next start when the settings ask for it.
+  if (display_->get_quit() && !exception_holder_.has_exception()) {
+    display_->remember_window_size_for_next_start();
+  }
 
   for (auto& stage : stages_) {
     stage.join();

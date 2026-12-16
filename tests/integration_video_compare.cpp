@@ -1467,6 +1467,7 @@ void run_event_script(const Scenario scenario, std::atomic<bool>& finished, cons
 
 VideoCompareConfig make_config(const std::vector<std::string>& files) {
   VideoCompareConfig config;
+  config.high_dpi_allowed = false;  // the scenarios assume window units equal drawable pixels; the high-dpi-input one turns it on
   config.window_size = std::make_tuple(320, 180);
   config.left.file_name = files[0];
 

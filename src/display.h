@@ -15,6 +15,7 @@
 #include "app_icon.h"
 #include "conversion_geometry.h"
 #include "core_types.h"
+#include "display_scale.h"
 #include "explorer_menu.h"
 #include "font_selection.h"
 #include "hud_text_cache.h"
@@ -188,11 +189,13 @@ class Display {
   }
 
  private:
-  const int display_number_;
+  int display_number_;  // the display the window opens on: resolved in the constructor (-n, or the display under the mouse cursor)
+  bool display_chosen_by_cursor_{false};  // no -n was given: display_number_ is the display that held the mouse cursor
   Mode mode_;
   const bool fit_window_to_usable_bounds_;
   const bool high_dpi_allowed_;
-  float ui_scale_;
+  float ui_scale_;  // the effective multiplier: while ui_scale_auto_ it is the DPI scale of the display the window is on
+  bool ui_scale_auto_;
   FontSelection font_selection_;
   AspectLockMode aspect_lock_mode_;
   AspectViewMode aspect_view_mode_;
@@ -247,6 +250,7 @@ class Display {
   std::array<int, 2> startup_window_size_{{-1, -1}};
   // User-saved window size snapshot (save: Ctrl+Shift+W, restore: Shift+W).
   std::array<int, 2> saved_window_size_{{-1, -1}};
+  bool remember_window_size_{false};
   // Windowed size to restore when exiting fullscreen.
   std::array<int, 2> windowed_size_before_fullscreen_{{-1, -1}};
 
@@ -546,6 +550,8 @@ class Display {
   bool detect_fullscreen_like_state() const;
   void query_render_output_size(int& drawable_w, int& drawable_h) const;
   float compute_ui_density_scale() const;
+  float window_dpi_scale() const;
+  float compute_auto_ui_scale() const;
   float compute_content_aspect_ratio() const;
   float compute_active_content_aspect_ratio() const;
   float compute_aspect_lock_content_aspect_ratio() const;
@@ -692,12 +698,12 @@ class Display {
   void update_playback_speed(const float playback_speed_level_delta);
 
  public:
-  Display(const int display_number,
+  Display(const int requested_display_number,
           const Mode mode,
           const bool verbose,
           const bool fit_window_to_usable_bounds,
           const bool high_dpi_allowed,
-          const float ui_scale,
+          const display_scale::UiScaleSetting& ui_scale,
           const FontSelection& font_selection,
           const AspectLockMode aspect_lock_mode,
           const AspectViewMode aspect_view_mode,
@@ -714,6 +720,7 @@ class Display {
           const bool start_in_subtraction_mode,
           const bool start_in_fullscreen,
           const AppIcon app_icon,
+          const bool clamp_window_size_to_display,
           const std::string& left_file_name,
           const std::string& right_file_name);
   ~Display();
@@ -726,7 +733,11 @@ class Display {
   void set_bilinear_texture_filtering(const bool enabled);
   void set_fast_input_alignment(const bool enabled);
   void set_aspect_lock_mode(const AspectLockMode mode);
-  void set_ui_scale(const float ui_scale);
+  void set_ui_scale(const float ui_scale);  // a fixed value: leaves automatic mode
+  void set_ui_scale_auto();                 // follow the DPI scale of the display the window is on
+  bool ui_scale_is_auto() const { return ui_scale_auto_; }
+  float ui_scale() const { return ui_scale_; }
+  int display_number() const { return display_number_; }
   // Applies a new interface font at once (fonts, text caches and the layout are rebuilt like for set_ui_scale). Returns false and
   // keeps the current font, after a notification, when the font cannot be opened.
   bool set_font_selection(const FontSelection& selection);
@@ -734,6 +745,11 @@ class Display {
   void set_fps_pinned(const bool pinned);
   // The settings file the dialog saves to (kept even when the run used --no-settings-file).
   void set_settings_store(std::shared_ptr<SettingsStore> store);
+  // "Last size" at start: the window size is saved when the program quits, if the saved choice is Last and this run allows it.
+  void set_remember_window_size(const bool remember) { remember_window_size_ = remember; }
+  // Saves the size of the main window (in the units of --window-size) as the last window size in the settings file. Nothing is written
+  // when the choice is not Last, the window is fullscreen, maximised or minimised (the previous size stays), or the size is unchanged.
+  void remember_window_size_for_next_start();
   // Values of the settings owned by VideoCompare (tone, dither, seek, auto-loop), refreshed once per loop for the dialog to show.
   void set_settings_snapshot(const SettingsSnapshot& snapshot);
   // Changes made in the dialog to settings owned by VideoCompare; moved out and cleared.

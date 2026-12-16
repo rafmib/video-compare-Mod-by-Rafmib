@@ -6,6 +6,7 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include "display_scale.h"
 #include "settings_store.h"
 #include "string_utils.h"
 
@@ -273,7 +274,7 @@ int main() {
     const char* expected_keys[] = {"display-mode", "aspect-lock", "ui-scale", "app-icon", "bilinear-texture", "fast-alignment", "tone-map-mode", "tone-exposure",
                                    "tone-peak-nits", "tone-look", "dither", "seek-mode", "seek-accuracy", "auto-loop-mode", "wheel-sensitivity",
                                    "window-fit-display", "fullscreen", "font", "10-bpc", "auto-crop", "frame-buffer-size", "frame-buffer-on-demand", "hwaccel",
-                                   "histogram-window", "vectorscope-window", "waveform-window"};
+                                   "histogram-window", "vectorscope-window", "waveform-window", "high-dpi"};
     for (const char* key : expected_keys) {
       check(seen.count(key) == 1, std::string("table has ") + key);
     }
@@ -401,6 +402,127 @@ int main() {
     check_equal(store.folder(), nested + SEP + "folder_test", "folder() of the store");
     check(store.ensure_folder() && file_exists(store.folder()), "ensure_folder creates the folder");
     remove_directory(store.folder());
+  }
+
+  // The window size at start: window-size-at-start, the old window-fit-display flag, and the saved last size.
+  {
+    SettingsStore store;
+    check(store.window_size_mode() == WindowSizeMode::Default && tokens_of(store).empty(), "no key: default window size, no tokens");
+
+    store.set("window-fit-display", "on");  // a file written by an older build
+    check(store.window_size_mode() == WindowSizeMode::Fit, "the old window-fit-display flag still reads as fit");
+    check_equal(join(tokens_of(store)), join({"--window-fit-display"}), "the old flag still gives --window-fit-display");
+
+    store.set("window-size-at-start", "default");
+    check(store.window_size_mode() == WindowSizeMode::Default, "window-size-at-start wins over the old flag");
+    check(tokens_of(store).empty(), "default with the old flag still on gives no token");
+    store.set("window-size-at-start", "fit");
+    check_equal(join(tokens_of(store)), join({"--window-fit-display"}), "fit gives --window-fit-display (once)");
+
+    store.set("window-size-at-start", "Last");  // any case
+    check(store.window_size_mode() == WindowSizeMode::Last, "last, in any case");
+    check(tokens_of(store).empty() && !store.last_window_size_applies(), "last with no saved size gives no token");
+    store.set("last-window-size", "garbage");
+    int w = 0;
+    int h = 0;
+    check(!store.last_window_size(&w, &h) && tokens_of(store).empty() && !store.last_window_size_applies(), "an invalid saved size is ignored");
+    store.set("last-window-size", "1280x720");
+    check(store.last_window_size(&w, &h) && w == 1280 && h == 720, "a valid saved size is read");
+    check_equal(join(tokens_of(store)), join({"--window-size", "1280x720"}), "last gives --window-size WxH");
+    check(store.last_window_size_applies(), "the last size applies");
+    check(!store.last_window_size_applies({"window-size-at-start"}) && tokens_of(store, {"window-size-at-start"}).empty(), "skipping window-size-at-start drops the last size");
+    check_equal(join(tokens_of(store, {"window-fit-display"})), join({"--window-size", "1280x720"}), "skipping the old flag leaves the last size");
+    check(join(store.to_options_file_text().empty() ? std::vector<std::string>() : tokenize_command_line_options(store.to_options_file_text())).find("1280x720") != std::string::npos, "the last size is exported when Last size is chosen");
+
+    store.set("window-size-at-start", "fit");
+    check(join(tokens_of(store)).find("1280x720") == std::string::npos && store.to_options_file_text().find("1280x720") == std::string::npos, "the last size is not exported when another choice is made");
+    store.set("window-size-at-start", "nonsense");
+    check(store.window_size_mode() == WindowSizeMode::Fit, "an unknown value falls back to the old flag (still on)");
+    check_equal(join(tokens_of(store)), join({"--window-fit-display"}), "an unknown value gives the old flag's tokens");
+    store.erase("window-size-at-start");
+    store.erase("window-fit-display");
+    check(store.window_size_mode() == WindowSizeMode::Default && tokens_of(store).empty(), "erasing both keys gives the default");
+
+    // set_last_window_size reports a change only when the value is new, so the caller saves only then.
+    SettingsStore remembered;
+    check(remembered.set_last_window_size(1600, 900, false), "a new size is a change");
+    check(!remembered.set_last_window_size(1600, 900, false), "the same size is not a change");
+    check(remembered.set_last_window_size(1601, 900, false), "another size is a change");
+    check(remembered.last_window_size(&w, &h) && w == 1601 && h == 900, "the stored size reads back");
+    std::string text;
+    check(remembered.get("last-window-size", &text) && text == "1601x900", "the key holds <W>x<H>");
+    check(std::string(window_size_mode_text(WindowSizeMode::Default)) == "default" && std::string(window_size_mode_text(WindowSizeMode::Fit)) == "fit" && std::string(window_size_mode_text(WindowSizeMode::Last)) == "last", "mode names");
+  }
+
+  // High DPI mode and the units of the saved size: high-dpi is stored only when it differs from the platform default; the last size is
+  // tagged with the units it was counted in.
+  {
+    SettingsStore store;
+    check(store.high_dpi_enabled() == display_scale::kHighDpiByDefault, "high DPI mode follows the platform default when nothing is saved");
+    check(tokens_of(store).empty(), "no saved high-dpi gives no token");
+#ifdef _WIN32
+    store.set("high-dpi", "off");
+    check(!store.high_dpi_enabled(), "high-dpi = off turns high DPI mode off");
+    check_equal(join(tokens_of(store)), join({"--no-high-dpi"}), "high-dpi = off gives --no-high-dpi");
+    store.set("high-dpi", "on");
+    check(store.high_dpi_enabled() && tokens_of(store).empty(), "high-dpi = on writes nothing");
+    check(tokens_of(store, {"high-dpi"}).empty(), "skipping high-dpi writes nothing");
+    store.set("high-dpi", "off");
+    check(tokens_of(store, {"high-dpi"}).empty(), "skipping high-dpi drops --no-high-dpi (an explicit -d wins)");
+#else
+    store.set("high-dpi", "on");
+    check(store.high_dpi_enabled(), "high-dpi = on turns high DPI mode on");
+    check_equal(join(tokens_of(store)), join({"--high-dpi"}), "high-dpi = on gives --high-dpi");
+    store.set("high-dpi", "off");
+    check(!store.high_dpi_enabled() && tokens_of(store).empty(), "high-dpi = off writes nothing");
+#endif
+    store.set("high-dpi", "garbage");
+    check(store.high_dpi_enabled() == display_scale::kHighDpiByDefault, "an unknown high-dpi value falls back to the default");
+
+    // ui-scale: auto and numbers both pass straight to --ui-scale; a number written by an older build keeps working.
+    SettingsStore scale;
+    scale.set("ui-scale", "auto");
+    check_equal(join(tokens_of(scale)), join({"--ui-scale", "auto"}), "ui-scale = auto gives --ui-scale auto");
+    scale.set("ui-scale", "1.5");
+    check_equal(join(tokens_of(scale)), join({"--ui-scale", "1.5"}), "ui-scale = 1.5 (older builds) gives --ui-scale 1.5");
+
+    SettingsStore sized;
+    int w = 0;
+    int h = 0;
+    check(!sized.last_window_size_high_dpi(), "a size with no tag counts as window units");
+    sized.set("last-window-size", "1280x720");
+    check(!sized.last_window_size_high_dpi(), "an untagged saved size is not high-DPI");
+    check(sized.set_last_window_size(1280, 720, false), "the tag is written even for the same size");
+    check(!sized.set_last_window_size(1280, 720, false), "same size and units is not a change");
+    check(sized.set_last_window_size(1280, 720, true) && sized.last_window_size_high_dpi(), "the same size in other units is a change");
+    check(!sized.set_last_window_size(1280, 720, true), "same size and units again is not a change");
+    std::string tag;
+    check(sized.get("last-window-size-high-dpi", &tag) && tag == "on", "the units are stored as last-window-size-high-dpi = on");
+    check(sized.set_last_window_size(1281, 720, true) && sized.last_window_size(&w, &h) && w == 1281 && sized.last_window_size_high_dpi(), "another size keeps the units");
+    sized.set_last_window_size(1280, 720, false);
+    check(!sized.last_window_size_high_dpi() && sized.get("last-window-size-high-dpi", &tag) && tag == "off", "window units are stored as off");
+    sized.clear_settings();
+    check(!sized.get("last-window-size-high-dpi", &tag), "Reset all removes the units tag");
+  }
+
+  // The file on disk is rewritten only when the size changes: the modification time and the bytes stay the same otherwise.
+  {
+    const std::string size_path = nested + SEP + "size_test.ini";
+    {
+      SettingsStore writer;
+      writer.load(size_path);
+      writer.set("window-size-at-start", "last");
+      writer.set_last_window_size(1280, 720, false);
+      check(writer.save(), "the size file is written");
+    }
+    SettingsStore reader;
+    reader.load(size_path);
+    const std::string before = read_all(size_path);
+    check(!reader.set_last_window_size(1280, 720, false), "the saved size is not a change after a reload");
+    check_equal(read_all(size_path), before, "the file is untouched when the size did not change");
+    check(reader.set_last_window_size(1920, 1080, false) && reader.save(), "a new size is saved");
+    check(read_all(size_path).find("last-window-size = 1920x1080") != std::string::npos && read_all(size_path).find("window-size-at-start = last") != std::string::npos, "the file holds the new size and keeps the other keys");
+    remove_file(size_path);
   }
 
   // A failed save keeps the previous file and reports an error; a save with no path fails cleanly.

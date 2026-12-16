@@ -6,6 +6,7 @@
 #include "app_icon.h"
 #include "core_types.h"
 #include "display.h"
+#include "display_scale.h"
 #include "conversion_geometry.h"
 #include "scope_color.h"
 #include "settings_store.h"
@@ -70,8 +71,8 @@ struct InputVideo {
 struct VideoCompareConfig {
   bool verbose{false};
   bool fit_window_to_usable_bounds{false};
-  bool high_dpi_allowed{false};
-  float ui_scale{1.0F};
+  bool high_dpi_allowed{display_scale::kHighDpiByDefault};  // on by default on Windows (-d keeps working, --no-high-dpi turns it off)
+  display_scale::UiScaleSetting ui_scale{};  // automatic by default: the DPI scale of the display the window is on
   AppIcon app_icon{AppIcon::Split};
   FontSelection font_selection{};
   bool use_10_bpc{false};
@@ -88,7 +89,7 @@ struct VideoCompareConfig {
   ConversionSize conversion_size;
   ConversionFit conversion_fit{ConversionFit::Stretch};
 
-  int display_number{0};
+  int display_number{-1};  // -1: the display under the mouse cursor (the primary display when unknown); -n gives an explicit number
   std::tuple<int, int> window_size{-1, -1};
 
   Display::Mode display_mode{Display::Mode::Split};
@@ -113,4 +114,6 @@ struct VideoCompareConfig {
   // The saved settings (settings.ini), kept alive for the settings dialog to save to. Null only in code that builds a config by hand.
   std::shared_ptr<SettingsStore> settings_store;
   bool settings_file_applied{false};  // false with --no-settings-file: the store is loaded but its values were not used for this run
+  bool window_size_from_settings{false};  // window_size comes from the saved "last window size": a size larger than the display is shrunk to fit it
+  bool remember_window_size{false};       // save the window size when the program quits (the "last" window size choice; never with --no-settings-file or an explicit size option)
 };

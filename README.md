@@ -24,7 +24,8 @@ This is a fork of [pixop/video-compare](https://github.com/pixop/video-compare) 
 - static blue-noise dithering of 10-bit and HDR sources to 8-bit output (`--no-dither`, `G`);
 - a bottom transport bar, source-aware and asynchronous seeking, automatic video sync and 1:1 pixel zoom (`4`);
 - a settings dialog (the gear button of the transport bar, or Ctrl+comma) with display, tone, playback and interface font
-  settings that apply at once ("Live"), start-up settings that apply at the next launch ("Restart": window at start,
+  settings that apply at once ("Live"), start-up settings that apply at the next launch ("Restart": window at start
+  (default size, fit to display, or the last window size; and fullscreen),
   10 bits per component, automatic crop, frame buffer size and on-demand history, hardware decoding, scope windows),
   and an About tab with the version, a copy button, the settings folder, an export of the saved settings as an options
   file and a "Reset all". Everything is saved to a settings file that is read at start (`--no-settings-file` ignores it);
@@ -97,15 +98,25 @@ Vertically stacked mode:
 
 ## Usage
 
-By default, video-compare follows the operating system's display scaling. This is useful for
-viewing HD 1080p videos on high-DPI displays:
+Three defaults depend on the display, so that the window looks right on a scaled 4K monitor without any option:
+
+- **High DPI mode is on by default on Windows.** The window is sharp (no bitmap stretching by the system) and video
+  pixels are shown "1-to-1" where possible; `-w` and the saved last window size then count drawable pixels. Use
+  `--no-high-dpi` to turn it off (the settings dialog has a **High DPI rendering** switch on the Display tab, a restart
+  setting). `-d` / `--high-dpi` is still accepted, and is how to turn the mode on on other systems, where it is off by
+  default (for example to display UHD 4K video on a Retina 5K display).
+- **The UI scale is automatic.** `--ui-scale auto` (the default) uses the DPI scale of the display the window is on
+  (1.5 at 150 % scaling) and follows the window when it is moved to a display with another scaling. Give a number such
+  as `--ui-scale 1.25` for a fixed scale. In the settings dialog the UI scale row has an **Auto** button next to the
+  stepper (the stepper shows the value in use); pressing - or + switches to a fixed value. A `ui-scale = 1.25` line
+  written by an older version keeps working. Without high-DPI mode Windows already stretches the window itself, so
+  the automatic scale is 1.0.
+- **The window opens on the display under the mouse cursor** (the primary display when the cursor position is not
+  known). `-n` / `--display-number` opens it on a given display instead. Fit to display, the last window size (shrunk
+  to fit that display) and fullscreen use the same display.
 
     video-compare video1.mp4 video2.mp4
-
-Enable high-DPI mode to display video pixels "1-to-1" where possible. Useful for e.g.
-displaying UHD 4K video on a Retina 5K display:
-
-    video-compare -d video1.mp4 video2.mp4
+    video-compare --no-high-dpi --ui-scale 1.25 -n 1 video1.mp4 video2.mp4
 
 When a stream carries no color matrix tag, one is assumed by resolution: BT.2020 NCL for HDR (PQ/HLG), BT.601
 (`smpte170m`) for SD content up to 576 lines high, and BT.709 otherwise (range defaults to limited). Use
@@ -139,6 +150,17 @@ for elements like taskbars or OS menus. Ideal for maximizing the viewing area wh
 proportional to the screen:
 
     video-compare -W video1.mp4 video2.mp4
+
+In the settings dialog, **Window at start** (Display tab) chooses how the window is sized at the next launch: **Default**
+(from the video dimensions), **Fit to display** (like `-W`) or **Last size**, which reopens the window at the size it had
+when you last quit the program (the size is saved only when the program quits normally, and not while it is fullscreen,
+maximised or minimised; a saved size larger than the display is shrunk to fit it). **Fullscreen** is a separate switch.
+The size is saved in `settings.ini` as `last-window-size = <width>x<height>`, counted like `-w` (drawable pixels with
+high-DPI mode, window units without it); `last-window-size-high-dpi` records which, and a size saved in the other units
+than the next run uses (for example after switching **High DPI rendering**) is not applied once.
+An explicit `-w`, `-W` or `-u` in `video-compare.opt`, `--options-file` or on the command line wins over
+the saved choice for that run (and `-w` or `-W` runs do not change the saved size), and `--no-settings-file` neither
+uses nor saves the size.
 
 Interactive window resizing keeps the opened comparison content aspect ratio by default, including the bottom
 transport bar height. Explicit startup/scripted window sizes and crop/filter-driven relayouts are still
@@ -455,7 +477,7 @@ Note that root privileges are required to perform this operation in most environ
 
 ### Explorer context menu (Windows)
 
-`video-compare` can add a **video-compare** submenu to the right-click menu of video files, for the current user only and
+`video-compare` can add a **Video-compare** submenu to the right-click menu of video files, for the current user only and
 without administrator rights. Open the settings (gear button or **Ctrl+,**), go to **Windows integration** and click
 **Register**. **Unregister** removes it again; **Re-register** after moving `video-compare.exe` or changing the options.
 
@@ -467,7 +489,7 @@ The entries of the submenu:
   right-click a video in another folder to compare it with that reference.
 - **Compare with...**: right-click a video, then choose the left video in a file dialog.
 
-The tab also chooses whether the entries sit in the submenu or directly in the menu, which entries and which file types
+The switches sit next to their labels, with a small preview of the menu on the right. The tab also chooses whether the entries sit in the submenu or directly in the menu, which entries and which file types
 (`.mkv`, `.mp4`, `.m2ts`, `.ts`, `.mov`, `.webm`, `.hevc`, and optionally `.avi`, `.h264`, `.y4m`) get them, and follows
 the application icon you choose. The menu entries start `video-compare-shell.exe`, a small program shipped next to
 `video-compare.exe`. It has no console window and does the work of the menu itself: it gathers the files of a

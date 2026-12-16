@@ -155,7 +155,7 @@ void test_submenu_registration() {
     const std::string key = shell_key(extension, EXPLORER_KEY_PREFIX);
     check(exists(key), "parent key exists for " + extension);
     check_equal(value_of(key, ""), "", "default value of the parent key for " + extension);
-    check_equal(value_of(key, "MUIVerb"), "video-compare", "MUIVerb of the parent key for " + extension);
+    check_equal(value_of(key, "MUIVerb"), "Video-compare", "MUIVerb of the parent key for " + extension);
     check_equal(value_of(key, "Icon"), icon, "Icon of the parent key for " + extension);
     check_equal(value_of(key, "ExtendedSubCommandsKey"), "VideoCompareMod.Menu", "ExtendedSubCommandsKey for " + extension);
     check_equal(value_of(key, "MultiSelectModel"), "Player", "MultiSelectModel of the parent key for " + extension);

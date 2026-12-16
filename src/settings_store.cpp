@@ -1,4 +1,6 @@
 #include "settings_store.h"
+#include "display_scale.h"
+#include "window_size_setting.h"
 #include <cctype>
 #include <cerrno>
 #include <cstdio>
@@ -26,11 +28,16 @@ const std::vector<SettingsKeySpec> SETTINGS_KEYS = {
     // Display tab
     {"display-mode", "--mode", SettingsKeyKind::Value, nullptr},               // split, vstack, hstack
     {"aspect-lock", "--aspect-lock", SettingsKeyKind::Value, nullptr},         // content, window, off
-    {"ui-scale", "--ui-scale", SettingsKeyKind::Value, nullptr},               // 0.5 to 3.0
+    {"ui-scale", "--ui-scale", SettingsKeyKind::Value, nullptr},               // auto (follows the display DPI) or 0.5 to 3.0
+#ifdef _WIN32
+    {"high-dpi", "--no-high-dpi", SettingsKeyKind::NegativeFlag, nullptr},      // restart needed; on by default, stored as "high-dpi = off"
+#else
+    {"high-dpi", "--high-dpi", SettingsKeyKind::Flag, nullptr},                // restart needed; off by default
+#endif
     {"app-icon", "--app-icon", SettingsKeyKind::Value, nullptr},               // split, loupe, pixels, diagonal
     {"bilinear-texture", "--bilinear-texture", SettingsKeyKind::Flag, nullptr},
     {"fast-alignment", "--fast-alignment", SettingsKeyKind::Flag, nullptr},
-    {"window-fit-display", "--window-fit-display", SettingsKeyKind::Flag, nullptr},  // restart needed
+    {"window-fit-display", "--window-fit-display", SettingsKeyKind::Flag, nullptr},  // restart needed; also the window size tokens (see option_groups)
     {"fullscreen", "--fullscreen", SettingsKeyKind::Flag, nullptr},                  // restart needed
     {"font", "--font", SettingsKeyKind::Value, nullptr},                             // live: auto, segoe, inter, scp or the path of a font file
 
@@ -220,6 +227,18 @@ std::string quote_options_file_token(const std::string& token) {
   return quoted;
 }
 
+const char* window_size_mode_text(const WindowSizeMode mode) {
+  switch (mode) {
+    case WindowSizeMode::Fit:
+      return "fit";
+    case WindowSizeMode::Last:
+      return "last";
+    case WindowSizeMode::Default:
+      break;
+  }
+  return "default";
+}
+
 std::string SettingsStore::default_path() {
 #ifdef _WIN32
   std::string folder;
@@ -379,6 +398,60 @@ void SettingsStore::clear_settings() {
   }
 }
 
+WindowSizeMode SettingsStore::window_size_mode() const {
+  std::string value;
+  if (get("window-size-at-start", &value)) {
+    value = to_lower(trim(value));
+    if (value == "default") {
+      return WindowSizeMode::Default;
+    }
+    if (value == "fit") {
+      return WindowSizeMode::Fit;
+    }
+    if (value == "last") {
+      return WindowSizeMode::Last;
+    }
+  }
+  return get("window-fit-display", &value) && parse_switch(value) == 1 ? WindowSizeMode::Fit : WindowSizeMode::Default;
+}
+
+bool SettingsStore::last_window_size(int* width, int* height) const {
+  std::string value;
+  return get("last-window-size", &value) && window_size_setting::parse(value, width, height);
+}
+
+bool SettingsStore::last_window_size_applies(const std::set<std::string>& skip_keys) const {
+  return skip_keys.count("window-size-at-start") == 0 && window_size_mode() == WindowSizeMode::Last && last_window_size(nullptr, nullptr);
+}
+
+bool SettingsStore::high_dpi_enabled() const {
+  std::string value;
+  if (get("high-dpi", &value)) {
+    const int parsed = parse_switch(value);
+    if (parsed >= 0) {
+      return parsed == 1;
+    }
+  }
+  return display_scale::kHighDpiByDefault;
+}
+
+bool SettingsStore::last_window_size_high_dpi() const {
+  std::string value;
+  return get("last-window-size-high-dpi", &value) && parse_switch(value) == 1;
+}
+
+bool SettingsStore::set_last_window_size(const int width, const int height, const bool high_dpi) {
+  const std::string text = window_size_setting::format(width, height);
+  std::string current;
+  const bool same_size = get("last-window-size", &current) && trim(current) == text;
+  if (same_size && last_window_size_high_dpi() == high_dpi && get("last-window-size-high-dpi", &current)) {
+    return false;
+  }
+  set("last-window-size", text);
+  set("last-window-size-high-dpi", high_dpi ? "on" : "off");
+  return true;
+}
+
 std::string settings_parent_folder(const std::string& path) {
   return parent_directory(path);
 }
@@ -447,6 +520,24 @@ std::vector<std::vector<std::string>> SettingsStore::option_groups(const std::se
   }
 
   for (const SettingsKeySpec& spec : SETTINGS_KEYS) {
+    if (std::string(spec.key) == "window-fit-display") {
+      // The window size: window-size-at-start, when it holds a known value, replaces the old window-fit-display flag.
+      std::string mode_text;
+      const bool new_key = get("window-size-at-start", &mode_text) && (to_lower(trim(mode_text)) == "default" || to_lower(trim(mode_text)) == "fit" || to_lower(trim(mode_text)) == "last");
+      if (new_key) {
+        if (skip_keys.count("window-size-at-start") == 0) {
+          const WindowSizeMode mode = window_size_mode();
+          int width = 0;
+          int height = 0;
+          if (mode == WindowSizeMode::Fit) {
+            groups.push_back({spec.option});
+          } else if (mode == WindowSizeMode::Last && last_window_size(&width, &height)) {
+            groups.push_back({"--window-size", window_size_setting::format(width, height)});
+          }
+        }
+        continue;
+      }
+    }
     if (skip_keys.count(spec.key) != 0 || (drop_auto_loop && std::string(spec.key) == "auto-loop-mode")) {
       continue;
     }

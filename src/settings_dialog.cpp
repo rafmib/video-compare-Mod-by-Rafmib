@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include "display_scale.h"
 #include "font_selection.h"
 #include "tone_map.h"
 
@@ -50,9 +51,13 @@ constexpr int HEADER_H = 48;
 constexpr int TAB_COLUMN_W = 180;
 constexpr int FOOTER_H = 52;
 constexpr int SCREEN_MARGIN = 24;  // pixels, not scaled
-constexpr int ROW_H = 50;
+constexpr int ROW_H = 46;
 constexpr int SECTION_H = 28;
 constexpr int NOTE_H = 36;
+// Windows integration tab: the controls start in one column next to the labels, and the menu preview sits right of the entry switches.
+constexpr int WINDOWS_CONTROL_COLUMN = 280;
+constexpr int PREVIEW_GAP = 24;
+constexpr int PREVIEW_MIN_W = 150;
 
 SDL_Color with_alpha(SDL_Color color, Uint8 alpha) {
   color.a = alpha;
@@ -151,9 +156,16 @@ std::vector<SettingDescriptor> build_descriptors() {
   // Display tab
   choice(SettingId::DisplayMode, SettingsTab::Display, "LAYOUT", "Display mode", "Split line, or the videos stacked", "display-mode", {"Split", "V-stack", "H-stack"}, {"split", "vstack", "hstack"}, "split");
   choice(SettingId::AspectLock, SettingsTab::Display, "LAYOUT", "Aspect lock while resizing", "What keeps its ratio when you resize", "aspect-lock", {"Content", "Window", "Off"}, {"content", "window", "off"}, "content");
-  group_toggle(SettingId::WindowFitDisplay, SettingsTab::Display, "LAYOUT", "window-at-start", "Window at start", "Applies at the next launch", "Fit to display", "window-fit-display", false);
-  group_toggle(SettingId::StartFullscreen, SettingsTab::Display, "LAYOUT", "window-at-start", "Window at start", "Applies at the next launch", "Fullscreen", "fullscreen", false);
-  stepper(SettingId::UiScale, SettingsTab::Display, "INTERFACE", "UI scale", "Size of text and buttons", "ui-scale", 0.25, 0.5, 3.0, 2, "x", false, "1.00");
+  choice(SettingId::WindowSizeAtStart, SettingsTab::Display, "LAYOUT", "Window at start", "At the next launch", "window-size-at-start", {"Default", "Fit to display", "Last size"}, {"default", "fit", "last"}, "default");
+  list.back().live = false;
+  toggle(SettingId::StartFullscreen, SettingsTab::Display, "LAYOUT", "Fullscreen at start", "", "fullscreen", "off");
+  list.back().live = false;
+  list.back().joins_previous_row = true;
+  list.back().button_label = "Fullscreen";
+  toggle(SettingId::HighDpi, SettingsTab::Display, "INTERFACE", "High DPI rendering", "Sharp text on scaled displays", "high-dpi", display_scale::kHighDpiByDefault ? "on" : "off");
+  list.back().live = false;
+  stepper(SettingId::UiScale, SettingsTab::Display, "INTERFACE", "UI scale", "Auto follows the display scaling", "ui-scale", 0.25, 0.5, 3.0, 2, "x", false, "auto");
+  list.back().auto_button = "Auto";
   {
     // Segoe UI is offered only where its files exist (Windows); the picker button comes last.
     const bool segoe = segoe_ui_available();
@@ -236,6 +248,7 @@ std::vector<SettingDescriptor> build_descriptors() {
       d.group_label = "Not registered";
       d.group_hint = registration_hint;
       d.button_label = label;
+      d.control_column = -1;
       list.push_back(d);
     };
     registration_button(SettingId::ExplorerRegister, "Register");
@@ -244,14 +257,15 @@ std::vector<SettingDescriptor> build_descriptors() {
     auto entry_toggle = [&](SettingId id, const char* label, const char* hint) {
       toggle(id, SettingsTab::Windows, "MENU ENTRIES", label, hint, "", "on");
       list.back().no_badge = true;
-      list.back().label_max_width = 262;
+      list.back().control_column = WINDOWS_CONTROL_COLUMN;
     };
     entry_toggle(SettingId::ExplorerEntryCompare, "Compare selected videos", "Two or more videos in one window");
-    entry_toggle(SettingId::ExplorerEntryLeftRef, "Left reference", "Set as left reference, compare with it");
+    entry_toggle(SettingId::ExplorerEntryLeftRef, "Left reference", "Set a left video, compare with it");
     entry_toggle(SettingId::ExplorerEntryCompareWith, "Compare with" "…", "Choose the left video in a dialog");
 
-    choice(SettingId::ExplorerPlacement, SettingsTab::Windows, "PLACEMENT", "Placement", "Where the entries appear", "explorer-placement", {"Top level", "video-compare submenu"}, {"top", "submenu"}, "submenu");
+    choice(SettingId::ExplorerPlacement, SettingsTab::Windows, "PLACEMENT", "Placement", "Where the entries appear", "explorer-placement", {"Top level", "Video-compare submenu"}, {"top", "submenu"}, "submenu");
     list.back().no_badge = true;
+    list.back().control_column = WINDOWS_CONTROL_COLUMN;
 
     const char* const extensions[10] = {".mkv", ".mp4", ".m2ts", ".ts", ".mov", ".webm", ".hevc", ".avi", ".h264", ".y4m"};
     for (int i = 0; i < 10; ++i) {
@@ -268,6 +282,7 @@ std::vector<SettingDescriptor> build_descriptors() {
       d.group_label = i < 7 ? "File types" : "More file types";
       d.group_hint = i < 7 ? "Videos that get the menu" : "Less common videos";
       d.button_label = extensions[i];
+      d.control_column = WINDOWS_CONTROL_COLUMN;
       list.push_back(d);
     }
   }
@@ -347,7 +362,7 @@ void set_explorer_registration_snapshot(SettingsSnapshot* snapshot, const std::s
     snapshot->set_status(SettingId::ExplorerRegister, "off");
     snapshot->set_button(SettingId::ExplorerRegister, "Register");
     snapshot->set_button(SettingId::ExplorerUnregister, "");
-    snapshot->set_hint(SettingId::ExplorerRegister, rights + "\nRegister adds video-compare to the right-click menu of videos.");
+    snapshot->set_hint(SettingId::ExplorerRegister, rights + "\nRegister adds Video-compare to the right-click menu of videos.");
   }
 }
 
@@ -636,6 +651,17 @@ std::string SettingsDialog::current_value(const SettingDescriptor& descriptor) c
   return it != snapshot_.values.end() ? it->second : descriptor.default_value;
 }
 
+// The number a stepper shows and steps from. A value that is not a number (the default "auto" of a stepper with an auto button, when the
+// snapshot gives no effective value) counts as 1.
+static double stepper_number(const SettingDescriptor& descriptor, const std::string& value) {
+  char* parse_end = nullptr;
+  const double number = std::strtod(value.c_str(), &parse_end);
+  if (value.empty() || parse_end == value.c_str()) {
+    return std::max(descriptor.min_value, std::min(descriptor.max_value, 1.0));
+  }
+  return number;
+}
+
 float SettingsDialog::effective_scale() {
   compute_layout();
   return layout_.scale;
@@ -683,6 +709,15 @@ bool SettingsDialog::control_rect(SettingId id, int index, SDL_Rect* rect) {
       continue;
     }
     int part_index = index;
+    if (item.companion != nullptr && item.companion->id == id) {
+      if (index != 0 || item.companion_part.y < layout_.content.y || item.companion_part.y + item.companion_part.h > layout_.content.y + layout_.content.h) {
+        return false;
+      }
+      if (rect != nullptr) {
+        *rect = item.companion_part;
+      }
+      return true;
+    }
     if (!item.members.empty()) {
       // A row of joined toggle buttons: the setting names its button, index must be 0.
       int found = -1;
@@ -700,6 +735,17 @@ bool SettingsDialog::control_rect(SettingId id, int index, SDL_Rect* rect) {
       part_index = found;
     } else if (item.descriptor->id != id) {
       continue;
+    }
+    if (item.has_auto_button && part_index == 3) {
+      // The auto button of a stepper row.
+      const SDL_Rect& r = item.companion_part;
+      if (r.y < layout_.content.y || r.y + r.h > layout_.content.y + layout_.content.h) {
+        return false;
+      }
+      if (rect != nullptr) {
+        *rect = r;
+      }
+      return true;
     }
     if (part_index < 0 || part_index >= static_cast<int>(item.parts.size())) {
       return false;
@@ -795,6 +841,9 @@ void SettingsDialog::compute_layout() {
     if (d.tab == SettingsTab::Windows && !NATIVE_SHELL_ACTIONS) {
       continue;  // the Explorer menu exists on Windows only; a note replaces the rows below
     }
+    if (d.joins_previous_row) {
+      continue;  // drawn at the end of the row before it
+    }
     if (d.section != last_section) {
       add_section(d.section);
       last_section = d.section;
@@ -811,6 +860,12 @@ void SettingsDialog::compute_layout() {
         ++index;
         item.members.push_back(&all[index]);
       }
+    }
+
+    // A Choice row may end with the toggle button of the descriptor that follows it (Window at start + Fullscreen).
+    if (d.kind == SettingKind::Choice && index + 1 < all.size() && all[index + 1].tab == d.tab && all[index + 1].joins_previous_row) {
+      ++index;
+      item.companion = &all[index];
     }
 
     // Label, hint lines and disabled state (the snapshot may replace the texts).
@@ -855,7 +910,13 @@ void SettingsDialog::compute_layout() {
           total += w;
         }
         total -= px(1) * static_cast<int>(d.choices.size() > 0 ? d.choices.size() - 1 : 0);
-        int x = control_right - total;
+        int right_edge = control_right;
+        if (item.companion != nullptr) {
+          const int companion_w = std::max(px(52), text_width(Role::Control, item.companion->button_label) + px(24));
+          item.companion_part = {control_right - companion_w, row_mid - control_h / 2, companion_w, control_h};
+          right_edge = item.companion_part.x - px(10);
+        }
+        int x = right_edge - total;
         control_left = x;
         for (const int w : widths) {
           item.parts.push_back({x, row_mid - control_h / 2, w, control_h});
@@ -902,7 +963,15 @@ void SettingsDialog::compute_layout() {
       case SettingKind::Stepper: {
         const int button = px(28);
         const int value_w = std::max(text_width(Role::Control, format_stepper_value(d, d.min_value) + d.unit), text_width(Role::Control, format_stepper_value(d, d.max_value) + d.unit)) + px(20);
-        const int plus_x = control_right - button;
+        int stepper_right = control_right;
+        if (!d.auto_button.empty()) {
+          // An extra button after the stepper (UI scale: Auto); the companion part is its rectangle.
+          const int auto_w = std::max(px(52), text_width(Role::Control, d.auto_button) + px(24));
+          item.has_auto_button = true;
+          item.companion_part = {control_right - auto_w, row_mid - control_h / 2, auto_w, control_h};
+          stepper_right = item.companion_part.x - px(10);
+        }
+        const int plus_x = stepper_right - button;
         const int value_x = plus_x - value_w + px(1);
         const int minus_x = value_x - button + px(1);
         item.parts.push_back({minus_x, row_mid - control_h / 2, button, control_h});
@@ -943,6 +1012,26 @@ void SettingsDialog::compute_layout() {
         break;
       }
     }
+    if (d.control_column != 0) {
+      // The control sits next to its label (a fixed column, or right after the text) instead of at the right edge.
+      int target = x0 + px(WINDOWS_CONTROL_COLUMN);
+      if (d.control_column > 0) {
+        target = x0 + px(d.control_column);
+      } else {
+        int text_w = text_width(Role::Label, shown_text(Role::Label, item.label));
+        for (const std::string& line : item.hint_lines) {
+          text_w = std::max(text_w, text_width(Role::Hint, line));
+        }
+        target = std::max(target, x0 + (d.id == SettingId::ExplorerRegister ? px(18) : 0) + text_w + px(24));
+      }
+      target = std::max(x0 + px(40), std::min(target, control_left));
+      const int shift = target - control_left;
+      for (SDL_Rect& part : item.parts) {
+        part.x += part.w > 0 ? shift : 0;
+      }
+      item.companion_part.x += item.companion_part.w > 0 ? shift : 0;
+      control_left = target;
+    }
     item.label_area = {x0, item.rect.y, std::max(px(40), control_left - px(16) - x0), item.rect.h};
     if (d.label_max_width > 0) {
       item.label_area.w = std::min(item.label_area.w, px(d.label_max_width));
@@ -963,10 +1052,11 @@ void SettingsDialog::compute_layout() {
     if (d.id == SettingId::ExplorerEntryCompareWith) {
       Item preview;
       preview.type = Item::Type::Preview;
-      const int left = x0 + px(274);
-      const int right = x1 - px(38) - px(24);
-      preview.rect = {left, preview_top + px(6), std::max(px(40), right - left), item.rect.y + item.rect.h - preview_top - px(12)};
-      L.items.push_back(preview);
+      const int left = (item.parts.empty() ? x0 + px(WINDOWS_CONTROL_COLUMN) : item.parts[0].x + item.parts[0].w) + px(PREVIEW_GAP);
+      preview.rect = {left, preview_top + px(6), x1 - left, item.rect.y + item.rect.h - preview_top - px(12)};
+      if (preview.rect.w >= px(PREVIEW_MIN_W)) {  // a very small dialog hides the picture
+        L.items.push_back(preview);
+      }
     }
   }
 
@@ -974,7 +1064,7 @@ void SettingsDialog::compute_layout() {
     add_section("EXPLORER MENU");
     add_note("Only available on Windows");
   }
-  y += px(12);
+  y += px(10);
   L.content_height = y;
 
   clamp_scroll();
@@ -986,6 +1076,7 @@ void SettingsDialog::compute_layout() {
     for (SDL_Rect& part : item.parts) {
       part.y += dy;
     }
+    item.companion_part.y += dy;
   }
 }
 
@@ -1073,6 +1164,15 @@ void SettingsDialog::draw_item(const Item& item) {
         outline(r, current ? CURRENT_BORDER_COLOR : CHOICE_BORDER_COLOR);
         draw_text_centered(Role::Control, shown_text(Role::Control, d.choices[i]), r, current ? AMBER_TEXT_COLOR : CHOICE_TEXT_COLOR);
       }
+      if (item.companion != nullptr) {
+        // The toggle button at the end of the row: amber when on, like a current choice.
+        const SDL_Rect& r = item.companion_part;
+        const bool on = current_value(*item.companion) == "on";
+        const bool hovered = !disabled && inside(r, mouse_x_, mouse_y_);
+        fill(r, on ? CURRENT_BG_COLOR : (hovered ? CHOICE_HOVER_COLOR : CHOICE_BG_COLOR));
+        outline(r, on ? CURRENT_BORDER_COLOR : CHOICE_BORDER_COLOR);
+        draw_text_centered(Role::Control, item.companion->button_label, r, on ? AMBER_TEXT_COLOR : CHOICE_TEXT_COLOR);
+      }
       break;
     }
     case SettingKind::IconChoice: {
@@ -1125,7 +1225,7 @@ void SettingsDialog::draw_item(const Item& item) {
       break;
     }
     case SettingKind::Stepper: {
-      const double number = std::strtod(value.c_str(), nullptr);
+      const double number = stepper_number(d, value);
       const bool at_min = number <= d.min_value + 1e-9;
       const bool at_max = number >= d.max_value - 1e-9;
       const SDL_Rect& minus = item.parts[0];
@@ -1140,6 +1240,15 @@ void SettingsDialog::draw_item(const Item& item) {
       fill(plus, !at_max && inside(plus, mouse_x_, mouse_y_) ? CHOICE_HOVER_COLOR : CHOICE_BG_COLOR);
       outline(plus, CHOICE_BORDER_COLOR);
       draw_text_centered(Role::Label, "+", plus, at_max ? DISABLED_TEXT_COLOR : CHOICE_TEXT_COLOR);
+      if (item.has_auto_button) {
+        // Amber while the value is automatic, like a current choice.
+        const SDL_Rect& r = item.companion_part;
+        const bool automatic = snapshot_.is_automatic(d.id);
+        const bool hovered = !disabled && inside(r, mouse_x_, mouse_y_);
+        fill(r, automatic ? CURRENT_BG_COLOR : (hovered ? CHOICE_HOVER_COLOR : CHOICE_BG_COLOR));
+        outline(r, automatic ? CURRENT_BORDER_COLOR : CHOICE_BORDER_COLOR);
+        draw_text_centered(Role::Control, d.auto_button, r, automatic ? AMBER_TEXT_COLOR : CHOICE_TEXT_COLOR);
+      }
       break;
     }
     case SettingKind::Button: {
@@ -1178,7 +1287,7 @@ std::string SettingsDialog::button_text(const SettingDescriptor& descriptor) con
   return it != snapshot_.buttons.end() ? it->second : descriptor.button_label;
 }
 
-// A small picture of the right-click menu the current choices register: a submenu next to a "video-compare" item, or the entries
+// A small picture of the right-click menu the current choices register: a submenu next to a "Video-compare" item, or the entries
 // directly in the menu. It only reads the snapshot (placement and the three entry switches).
 void SettingsDialog::draw_explorer_preview(const SDL_Rect& rect) {
   fill(rect, FOOTER_COLOR);
@@ -1241,7 +1350,7 @@ void SettingsDialog::draw_explorer_preview(const SDL_Rect& rect) {
     draw_box(x, y, std::min(rect.w - px(20), px(190)), rows, 1, false, true, 1, static_cast<int>(entries.size()));
   } else {
     const int left_w = px(116);
-    const SDL_Rect left = draw_box(x, y, left_w, {"Open", "video-compare", "Properties"}, 1, true, true, 1, 1);
+    const SDL_Rect left = draw_box(x, y, left_w, {"Open", "Video-compare", "Properties"}, 1, true, true, 1, 1);
     const int sub_x = left.x + left.w - px(2);
     draw_box(sub_x, y + row_h, std::min(rect.x + rect.w - px(10) - sub_x, px(196)), entries, -1, false, false, 0, 0);
   }
@@ -1380,6 +1489,10 @@ bool SettingsDialog::click_item(const Item& item, int x, int y, bool reset_all_w
   switch (d.kind) {
     case SettingKind::Choice:
     case SettingKind::IconChoice:
+      if (item.companion != nullptr && inside(item.companion_part, x, y)) {
+        emit(*item.companion, current_value(*item.companion) == "on" ? "off" : "on");
+        return true;
+      }
       for (size_t i = 0; i < item.parts.size(); ++i) {
         if (inside(item.parts[i], x, y)) {
           if (d.choice_values[i] != value || d.choice_values[i] == d.reselect_value) {
@@ -1412,6 +1525,12 @@ bool SettingsDialog::click_item(const Item& item, int x, int y, bool reset_all_w
       return false;
     }
     case SettingKind::Stepper: {
+      if (item.has_auto_button && inside(item.companion_part, x, y)) {
+        if (!snapshot_.is_automatic(d.id)) {
+          emit(d, "auto");
+        }
+        return true;
+      }
       int direction = 0;
       if (inside(item.parts[0], x, y)) {
         direction = -1;
@@ -1420,7 +1539,7 @@ bool SettingsDialog::click_item(const Item& item, int x, int y, bool reset_all_w
       } else {
         return false;
       }
-      const double current = std::strtod(value.c_str(), nullptr);
+      const double current = stepper_number(d, value);
       double next = current + direction * d.step;
       if (d.skip_zero && std::abs(next) < d.step / 2.0) {
         next = direction * d.step;

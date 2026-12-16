@@ -691,9 +691,10 @@ int main(int argc, char** argv) {
          {"verbose", {"-v", "--verbose"}, "enable verbose output, including information such as library versions and rendering details", 0},
          {"options-file", {"-o", "--options-file"}, "read additional command-line options from a file (contents are inserted before other arguments)", 1},
          {"fullscreen", {"-u", "--fullscreen"}, "start in fullscreen mode (desktop fullscreen without changing display mode/refresh rate)", 0},
-         {"high-dpi", {"-d", "--high-dpi"}, "allow high DPI mode for e.g. displaying UHD content on Retina displays", 0},
+         {"high-dpi", {"-d", "--high-dpi"}, "high DPI mode: sharp text and 1-to-1 video pixels on scaled displays (e.g. 4K at 150 %) and Retina displays; on by default on Windows, so this only matters elsewhere", 0},
+         {"no-high-dpi", {"--no-high-dpi"}, "turn high DPI mode off (on Windows the system then bitmap-stretches the window on scaled displays); saved by the settings dialog", 0},
          {"font", {"-g", "--font"}, "interface font: 'auto' (default: Segoe UI on Windows when installed, otherwise Source Code Pro), 'segoe' (Windows only), 'inter' or 'scp' (Source Code Pro), otherwise load a font file from the specified path and use it for all text (needed for filenames with CJK or other characters Source Code Pro cannot draw)", 1},
-         {"ui-scale", {"-U", "--ui-scale"}, "UI scale multiplier for on-screen text (e.g. 1.25), default is 1.0", 1},
+         {"ui-scale", {"-U", "--ui-scale"}, "UI scale: 'auto' (default) uses the DPI scale of the display the window is on (1.5 at 150 %) and follows the window to another display, or a fixed multiplier for on-screen text (e.g. 1.25)", 1},
          {"app-icon", {"--app-icon"}, "application icon: 'split' (default), 'loupe', 'pixels' or 'diagonal'", 1},
          {"show-rates", {"--show-rates"}, "keep the frame and UI rates message shown (as if the X key were held); saved by the settings dialog", 0},
          {"10-bpc", {"-b", "--10-bpc"}, "use 10 bits per color component instead of 8", 0},
@@ -701,7 +702,7 @@ int main(int argc, char** argv) {
          {"fast-alignment", {"-F", "--fast-alignment"}, "toggle fast bilinear scaling for aligning input source resolutions, replacing high-quality bicubic and chroma-accurate interpolation", 0},
          {"bilinear-texture", {"-I", "--bilinear-texture"}, "toggle bilinear video texture interpolation, replacing nearest-neighbor filtering", 0},
          {"subtraction-mode", {"-S", "--subtraction-mode"}, "start in subtraction (difference) view", 0},
-         {"display-number", {"-n", "--display-number"}, "open main window on specific display (e.g. 0, 1 or 2), default is 0", 1},
+         {"display-number", {"-n", "--display-number"}, "open main window on specific display (e.g. 0, 1 or 2); by default the display under the mouse cursor (the primary display when it is unknown)", 1},
          {"display-mode", {"-m", "--mode"}, "display mode (layout), 'split' for split screen (default), 'vstack' for vertical stack, 'hstack' for horizontal stack", 1},
          {"window-size", {"-w", "--window-size"}, "override window size, specified as [width]x[height] (e.g. 800x600, 1280x or x480)", 1},
          {"window-fit-display", {"-W", "--window-fit-display"}, "calculate the window size to fit within the usable display bounds while maintaining the video aspect ratio", 0},
@@ -793,6 +794,9 @@ int main(int argc, char** argv) {
     // given elsewhere is dropped instead of making the run fail.
     std::shared_ptr<SettingsStore> settings_store = std::make_shared<SettingsStore>();
     bool settings_file_applied = false;
+    bool window_size_from_settings = false;
+    bool settings_readable = false;  // the settings file was read, or does not exist yet: it may be written
+    bool remember_window_size = false;
     std::string settings_file_note;
     std::vector<std::string> settings_args;
     {
@@ -804,7 +808,7 @@ int main(int argc, char** argv) {
       const std::string settings_path = SettingsStore::default_path();
       if (settings_path.empty()) {
         settings_file_note = "no settings folder available";
-      } else if (!settings_store->load(settings_path)) {
+      } else if (!(settings_readable = settings_store->load(settings_path))) {
         std::cerr << "Warning: " << settings_store->last_error() << " (settings ignored)" << std::endl;
         settings_file_note = settings_path + " (cannot be read, ignored)";
       } else if (probe["no-settings-file"]) {
@@ -815,6 +819,16 @@ int main(int argc, char** argv) {
         std::set<std::string> skip_keys;
         if (probe["window-size"]) {
           skip_keys.insert("window-fit-display");  // the two options cannot be used together
+          skip_keys.insert("window-size-at-start");
+        }
+        if (probe["window-fit-display"]) {
+          skip_keys.insert("window-size-at-start");  // an explicit choice of the window size wins over the saved one
+        }
+        if (probe["fullscreen"] && settings_store->window_size_mode() == WindowSizeMode::Last) {
+          skip_keys.insert("window-size-at-start");  // an explicit fullscreen start wins over the last size
+        }
+        if (probe["high-dpi"] || probe["no-high-dpi"]) {
+          skip_keys.insert("high-dpi");  // an explicit choice on the command line wins over the saved one
         }
         if (probe["frame-buffer-on-demand"]) {
           skip_keys.insert("auto-loop-mode");  // on-demand history cannot be combined with auto-loop
@@ -823,13 +837,32 @@ int main(int argc, char** argv) {
           skip_keys.insert("frame-buffer-on-demand");
         }
 
+        {
+          // The last size is counted in drawable pixels with high-DPI mode and in window units without it: a size saved in the other
+          // units than this run uses is not applied (the next quit saves the size of this run in its own units).
+          const bool run_high_dpi = probe["no-high-dpi"] ? false : (probe["high-dpi"] ? true : settings_store->high_dpi_enabled());
+          if (settings_store->window_size_mode() == WindowSizeMode::Last && settings_store->last_window_size_high_dpi() != run_high_dpi) {
+            skip_keys.insert("window-size-at-start");
+          }
+        }
         settings_args = settings_store->to_command_line_tokens(skip_keys);
         settings_file_applied = true;
+        window_size_from_settings = settings_store->last_window_size_applies(skip_keys);
         if (!settings_args.empty()) {
           settings_error_hint = " (saved settings were applied from " + settings_path + "; --no-settings-file skips them)";
         }
         settings_file_note = settings_path + " (found, " + std::to_string(settings_args.size()) + " token(s) applied)";
       }
+    }
+
+    // The window size is saved at exit (when the choice is Last size) in every run that uses the settings file, even the first one, before
+    // the file exists. Not with --no-settings-file, and not with an explicit -w or -W: the size of such a run is not the user's saved choice.
+    {
+      std::vector<std::string> probe_args;
+      probe_args.emplace_back(argv_decoded[0]);
+      probe_args.insert(probe_args.end(), other_args.begin(), other_args.end());
+      const argagg::parser_results probe = parse_arguments(argparser, probe_args);
+      remember_window_size = settings_readable && !probe["no-settings-file"] && !probe["window-size"] && !probe["window-fit-display"];
     }
 
     std::vector<std::string> merged_args;
@@ -884,8 +917,13 @@ int main(int argc, char** argv) {
       config.verbose = args["verbose"];
       config.settings_store = settings_store;
       config.settings_file_applied = settings_file_applied;
+      config.window_size_from_settings = window_size_from_settings;
+      config.remember_window_size = remember_window_size;
       config.fit_window_to_usable_bounds = args["window-fit-display"];
-      config.high_dpi_allowed = args["high-dpi"];
+      if (args["high-dpi"] && args["no-high-dpi"]) {
+        throw std::logic_error{"--high-dpi and --no-high-dpi cannot be used together"};
+      }
+      config.high_dpi_allowed = args["no-high-dpi"] ? false : (args["high-dpi"] ? true : display_scale::kHighDpiByDefault);
       if (args["font"]) {
         config.font_selection = parse_font_selection(static_cast<const std::string&>(args["font"]));
         if (config.font_selection.mode == FontMode::SegoeUI && !segoe_ui_available()) {
@@ -897,13 +935,8 @@ int main(int argc, char** argv) {
       }
       if (args["ui-scale"]) {
         const std::string ui_scale_arg = args["ui-scale"];
-        if (!std::regex_match(ui_scale_arg, POSITIVE_NUMBER_RE)) {
-          throw std::logic_error{"Cannot parse UI scale argument; must be a positive number, e.g. 1.0 or 1.25"};
-        }
-
-        config.ui_scale = parse_strict_double(ui_scale_arg);
-        if (config.ui_scale <= 0.0F) {
-          throw std::logic_error{"UI scale must be greater than 0"};
+        if (!display_scale::parse_ui_scale(ui_scale_arg, &config.ui_scale)) {
+          throw std::logic_error{"Cannot parse UI scale argument; must be 'auto' or a number from 0.1 to 10, e.g. 1.0 or 1.25"};
         }
       }
       if (args["aspect-lock"]) {

@@ -27,6 +27,13 @@ std::string quote_options_file_token(const std::string& token);
 // The folder that holds a settings file path (its text up to the last separator); empty when the path has no folder part.
 std::string settings_parent_folder(const std::string& path);
 
+// How the window size is chosen at start. Keys: "window-size-at-start" (default, fit or last); a file written by an older build has
+// only the flag "window-fit-display", which still reads as fit. "last-window-size" ("<W>x<H>", the units of --window-size) holds the
+// size saved when the program quit, and is used only in the last mode. "last-window-size-high-dpi" (on or off) says which units that
+// size is in: drawable pixels with high-DPI mode, window units without it. A size saved without the tag (an older build) counts as off.
+enum class WindowSizeMode { Default, Fit, Last };
+const char* window_size_mode_text(WindowSizeMode mode);  // "default", "fit" or "last"
+
 // The settings file: a list of "key = value" lines; blank lines and lines starting with '#' are ignored when reading.
 // The store keeps every line it read, so saving preserves comments and unknown keys.
 class SettingsStore {
@@ -47,11 +54,26 @@ class SettingsStore {
   // with "explorer-" stay: they describe the Explorer menu registration, which "reset all settings" must not touch.
   void clear_settings();
 
+  // The window size choice: window-size-at-start when it holds a known value, else the old window-fit-display flag, else Default.
+  WindowSizeMode window_size_mode() const;
+  // The saved last-window-size; false when the key is missing or is not a valid "<W>x<H>".
+  bool last_window_size(int* width, int* height) const;
+  // True when to_command_line_tokens(skip_keys) will write --window-size from the saved last size (Last mode, valid size, not skipped).
+  bool last_window_size_applies(const std::set<std::string>& skip_keys = {}) const;
+  // True when the saved last-window-size was counted in drawable pixels (saved by a run with high-DPI mode); false when it was counted in
+  // window units, or has no tag.
+  bool last_window_size_high_dpi() const;
+  // Whether the saved high-dpi setting (or the built-in default) turns high-DPI mode on for a run without -d or --no-high-dpi.
+  bool high_dpi_enabled() const;
+  // Stores the size and its units in memory; false (and nothing changed) when both are already the saved values. The caller saves the file.
+  bool set_last_window_size(int width, int height, bool high_dpi);
+
   // Creates the folder, writes <path>.tmp, then replaces <path> with it. The previous file stays intact when anything fails.
   bool save() const;
 
   // Tokens for the merged argument list, in settings_keys() order. Keys named in skip_keys write nothing
-  // (the caller uses it to drop a setting that would conflict with an option given elsewhere).
+  // (the caller uses it to drop a setting that would conflict with an option given elsewhere). "window-size-at-start" in skip_keys drops
+  // the fit and last window size tokens of that key; "window-fit-display" drops the old flag.
   std::vector<std::string> to_command_line_tokens(const std::set<std::string>& skip_keys = {}) const;
 
   // The same options as to_command_line_tokens(), one option per line, quoted for --options-file.

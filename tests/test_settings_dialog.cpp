@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <string>
 #include <vector>
+#include "display_scale.h"
 #include "font_selection.h"
 #include "settings_dialog.h"
 #include "stb_image_write.h"
@@ -139,6 +140,9 @@ SettingsSnapshot defaults_snapshot() {
   for (const SettingDescriptor& d : settings_descriptors()) {
     snapshot.set(d.id, d.default_value);
   }
+  // Display gives the effective UI scale and says that it is automatic.
+  snapshot.set(SettingId::UiScale, "1.00");
+  snapshot.set_automatic(SettingId::UiScale, true);
   add_about_texts(snapshot);
   set_explorer_registration_snapshot(&snapshot, "none", "");
   return snapshot;
@@ -150,6 +154,8 @@ SettingsSnapshot varied_snapshot() {
   snapshot.set(SettingId::DisplayMode, "vstack");
   snapshot.set(SettingId::AspectLock, "window");
   snapshot.set(SettingId::UiScale, "1.25");
+  snapshot.set(SettingId::HighDpi, "off");
+  snapshot.set_automatic(SettingId::UiScale, true);
   snapshot.set(SettingId::InterfaceFont, "inter");
   snapshot.set(SettingId::AppIcon, "split");
   snapshot.set(SettingId::TextureFiltering, "on");
@@ -164,7 +170,7 @@ SettingsSnapshot varied_snapshot() {
   snapshot.set(SettingId::AutoLoop, "pp");
   snapshot.set(SettingId::WheelSensitivity, "-1.0");
   snapshot.set(SettingId::ShowRates, "on");
-  snapshot.set(SettingId::WindowFitDisplay, "on");
+  snapshot.set(SettingId::WindowSizeAtStart, "fit");
   snapshot.set(SettingId::StartFullscreen, "off");
   snapshot.set(SettingId::TenBpc, "on");
   snapshot.set(SettingId::AutoCrop, "dimension");
@@ -290,6 +296,53 @@ void test_hit_testing() {
     dialog.set_snapshot(defaults_snapshot());
   }
 
+  // UI scale: Auto is the default, shown as an extra button after the stepper.
+  {
+    const SettingDescriptor* ui = find_setting_descriptor(SettingId::UiScale);
+    check(ui != nullptr && ui->default_value == "auto" && ui->auto_button == "Auto" && ui->live, "UI scale defaults to auto and has an Auto button");
+    SDL_Rect auto_rect{};
+    SDL_Rect plus_rect{};
+    check(dialog.control_rect(SettingId::UiScale, 3, &auto_rect) && dialog.control_rect(SettingId::UiScale, 2, &plus_rect), "the Auto button and the plus button are shown");
+    check(auto_rect.x >= plus_rect.x + plus_rect.w && auto_rect.w > 0, "the Auto button sits after the stepper");
+    click(dialog, auto_rect);
+    check(dialog.take_changes().empty(), "Auto does nothing while the value is already automatic");
+
+    SettingsSnapshot fixed = defaults_snapshot();
+    fixed.set(SettingId::UiScale, "1.50");
+    fixed.set_automatic(SettingId::UiScale, false);
+    dialog.set_snapshot(fixed);
+    dialog.control_rect(SettingId::UiScale, 3, &auto_rect);
+    click(dialog, auto_rect);
+    changes = dialog.take_changes();
+    check(changes.size() == 1 && changes[0].id == SettingId::UiScale && changes[0].key == "ui-scale" && changes[0].value == "auto" && !changes[0].reset, "Auto gives ui-scale = auto");
+
+    // Pressing plus or minus while automatic switches to a fixed value stepped from the effective one.
+    SettingsSnapshot automatic = defaults_snapshot();
+    automatic.set(SettingId::UiScale, "1.50");
+    dialog.set_snapshot(automatic);
+    dialog.control_rect(SettingId::UiScale, 2, &plus_rect);
+    click(dialog, plus_rect);
+    changes = dialog.take_changes();
+    check(changes.size() == 1 && changes[0].key == "ui-scale" && changes[0].value == "1.75", "plus while automatic at 1.50 gives the fixed value 1.75");
+    dialog.control_rect(SettingId::UiScale, 0, &plus_rect);
+    click(dialog, plus_rect);
+    changes = dialog.take_changes();
+    check(changes.size() == 1 && changes[0].value == "1.25", "minus while automatic at 1.50 gives the fixed value 1.25");
+    dialog.set_snapshot(defaults_snapshot());
+  }
+
+  // High DPI rendering: a Restart toggle, on by default on Windows, its key stored only when it differs from the default.
+  {
+    const SettingDescriptor* hd = find_setting_descriptor(SettingId::HighDpi);
+    check(hd != nullptr && !hd->live && hd->key == "high-dpi" && hd->tab == SettingsTab::Display && hd->kind == SettingKind::Toggle, "High DPI rendering is a Restart toggle of the Display tab");
+    check(hd != nullptr && hd->default_value == (display_scale::kHighDpiByDefault ? "on" : "off"), "High DPI rendering defaults to the platform default");
+    SDL_Rect hd_rect{};
+    check(dialog.control_rect(SettingId::HighDpi, 0, &hd_rect), "the High DPI switch is shown");
+    click(dialog, hd_rect);
+    changes = dialog.take_changes();
+    check(changes.size() == 1 && changes[0].key == "high-dpi" && changes[0].value == (display_scale::kHighDpiByDefault ? "off" : "on") && !changes[0].reset, "clicking High DPI rendering flips it");
+  }
+
   // Controls of other tabs are not hit while this tab is shown.
   check(!dialog.control_rect(SettingId::ToneMode, 0, &rect), "tone mode is not shown on the Display tab");
 
@@ -383,7 +436,8 @@ void test_restart_settings_and_about() {
     SettingsTab tab;
   };
   const Expected restart[] = {
-      {SettingId::WindowFitDisplay, "window-fit-display", SettingsTab::Display},
+      {SettingId::HighDpi, "high-dpi", SettingsTab::Display},
+      {SettingId::WindowSizeAtStart, "window-size-at-start", SettingsTab::Display},
       {SettingId::StartFullscreen, "fullscreen", SettingsTab::Display},
       {SettingId::TenBpc, "10-bpc", SettingsTab::ToneColor},
       {SettingId::AutoCrop, "auto-crop", SettingsTab::Playback},
@@ -402,16 +456,38 @@ void test_restart_settings_and_about() {
   for (const SettingDescriptor& d : settings_descriptors()) {
     restart_count += (!d.live && d.kind != SettingKind::Button) ? 1 : 0;
   }
-  check(restart_count == 10, "ten Restart settings");
+  check(restart_count == 11, "eleven Restart settings");
 
   SDL_Rect rect{};
-  // Window at start: two joined toggle buttons, each switching its own key.
-  check(dialog.control_rect(SettingId::WindowFitDisplay, 0, &rect), "the Fit to display button is shown");
-  click(dialog, rect);
+  // Window at start: a choice (Default, Fit to display, Last size) with the Fullscreen toggle at the end of the same row.
+  const char* const size_values[3] = {"default", "fit", "last"};
+  SDL_Rect size_rects[3];
+  for (int i = 0; i < 3; ++i) {
+    check(dialog.control_rect(SettingId::WindowSizeAtStart, i, &size_rects[i]), "a window size choice is shown");
+  }
+  check(!dialog.control_rect(SettingId::WindowSizeAtStart, 3, &rect), "only three window size choices");
+  check(size_rects[0].x < size_rects[1].x && size_rects[1].x < size_rects[2].x, "the window size choices are in order");
+  // The snapshot says default: clicking Last size gives window-size-at-start = last, clicking Default (current) gives nothing.
+  click(dialog, size_rects[2]);
   std::vector<SettingChange> changes = dialog.take_changes();
-  check(changes.size() == 1 && changes[0].key == "window-fit-display" && changes[0].value == "on" && !changes[0].reset, "clicking Fit to display gives window-fit-display = on");
+  check(changes.size() == 1 && changes[0].id == SettingId::WindowSizeAtStart && changes[0].key == "window-size-at-start" && changes[0].value == size_values[2] && !changes[0].reset, "clicking Last size gives window-size-at-start = last");
+  click(dialog, size_rects[0]);
+  check(dialog.take_changes().empty(), "clicking the current window size choice changes nothing");
+  click(dialog, size_rects[1]);
+  changes = dialog.take_changes();
+  check(changes.size() == 1 && changes[0].value == size_values[1], "clicking Fit to display gives window-size-at-start = fit");
+  {
+    SettingsSnapshot snapshot = defaults_snapshot();
+    snapshot.set(SettingId::WindowSizeAtStart, "last");
+    dialog.set_snapshot(snapshot);
+    click(dialog, size_rects[0]);
+    changes = dialog.take_changes();
+    check(changes.size() == 1 && changes[0].value == "default", "clicking Default gives window-size-at-start = default");
+    dialog.set_snapshot(defaults_snapshot());
+  }
+  rect = size_rects[1];
   SDL_Rect fullscreen_rect{};
-  check(dialog.control_rect(SettingId::StartFullscreen, 0, &fullscreen_rect) && fullscreen_rect.x > rect.x && fullscreen_rect.y == rect.y, "the Fullscreen button follows Fit to display on the same row");
+  check(dialog.control_rect(SettingId::StartFullscreen, 0, &fullscreen_rect) && fullscreen_rect.x > size_rects[2].x + size_rects[2].w && fullscreen_rect.y == size_rects[2].y, "the Fullscreen button follows the size choices on the same row, with a gap");
   click(dialog, fullscreen_rect);
   changes = dialog.take_changes();
   check(changes.size() == 1 && changes[0].key == "fullscreen" && changes[0].value == "on", "clicking Fullscreen gives fullscreen = on");
@@ -627,6 +703,22 @@ void test_windows_tab() {
   click(dialog, rect);
   changes = dialog.take_changes();
   check(changes.size() == 1 && changes[0].id == SettingId::ExplorerEntryLeftRef && changes[0].value == "on", "clicking the left reference switch (off) gives on");
+
+  // The controls sit next to their labels, in one column, not at the right edge of the tab.
+  {
+    SDL_Rect compare_rect{};
+    SDL_Rect left_rect{};
+    SDL_Rect with_rect{};
+    SDL_Rect placement_rect{};
+    SDL_Rect mkv_rect{};
+    check(dialog.control_rect(SettingId::ExplorerEntryCompare, 0, &compare_rect) && dialog.control_rect(SettingId::ExplorerEntryLeftRef, 0, &left_rect) && dialog.control_rect(SettingId::ExplorerEntryCompareWith, 0, &with_rect) &&
+              dialog.control_rect(SettingId::ExplorerPlacement, 0, &placement_rect) && dialog.control_rect(SettingId::ExplorerExtMkv, 0, &mkv_rect),
+          "the controls of the Windows integration tab are shown");
+    check(compare_rect.x == left_rect.x && left_rect.x == with_rect.x && placement_rect.x == with_rect.x && mkv_rect.x == with_rect.x, "the switches, the placement and the file types start in one column");
+    const SDL_Rect content = dialog.content_rect();
+    check(with_rect.x - content.x < content.w / 2, "the entry switches sit in the left half of the tab, next to their labels");
+    check(with_rect.x + with_rect.w + 8 < content.x + content.w - content.w / 4, "there is room for the menu preview right of the switches");
+  }
 
   check(dialog.control_rect(SettingId::ExplorerPlacement, 0, &rect), "Top level is shown");
   click(dialog, rect);

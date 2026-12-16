@@ -17,7 +17,7 @@ constexpr const char* EXPLORER_SUBMENU_KEY = "VideoCompareMod.Menu";
 // The classes root of the program (below HKEY_CURRENT_USER).
 constexpr const char* EXPLORER_CLASSES_ROOT = "Software\\Classes";
 // Title of the submenu entry.
-constexpr const char* EXPLORER_MENU_TITLE = "video-compare";
+constexpr const char* EXPLORER_MENU_TITLE = "Video-compare";
 
 enum class ExplorerEntry { Compare, SetLeft, CompareWithLeft, CompareWith };
 constexpr int EXPLORER_ENTRY_COUNT = 4;
@@ -32,7 +32,7 @@ const char* explorer_entry_option(ExplorerEntry entry);    // command-line optio
 // The user's choices, as stored in the settings file (explorer-extensions, explorer-placement, explorer-entries).
 struct ExplorerMenuSettings {
   std::vector<std::string> extensions;  // ticked extensions
-  bool top_level{false};                // placement: entries directly in the menu instead of a "video-compare" submenu
+  bool top_level{false};                // placement: entries directly in the menu instead of a "Video-compare" submenu
   bool entries[EXPLORER_ENTRY_COUNT]{true, true, true, true};
   ExplorerMenuSettings();
   bool entry(ExplorerEntry e) const { return entries[static_cast<int>(e)]; }

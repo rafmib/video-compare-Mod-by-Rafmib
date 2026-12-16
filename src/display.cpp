@@ -32,6 +32,7 @@
 #include "SDL_syswm.h"
 #endif
 #include "window_fit.h"
+#include "window_size_setting.h"
 #include "zoom_transform.h"
 extern "C" {
 #include <libavfilter/avfilter.h>
@@ -177,22 +178,59 @@ inline T clamp_range(T v, T lo, T hi) {
   return (v < lo) ? lo : (v > hi) ? hi : v;
 }
 
-static float estimate_high_dpi_drawable_scale(const int display_number) {
-#ifdef _WIN32
+// The effective DPI of a display as SDL reports it; 0 when unknown.
+static float display_dpi(const int display_number) {
   float ddpi = 0.0F;
   float hdpi = 0.0F;
   float vdpi = 0.0F;
   if (SDL_GetDisplayDPI(display_number, &ddpi, &hdpi, &vdpi) == 0) {
-    float dpi = 0.0F;
-    if (hdpi > 0.0F && vdpi > 0.0F) {
-      dpi = (hdpi + vdpi) * 0.5F;
-    } else if (ddpi > 0.0F) {
-      dpi = ddpi;
-    }
+    return display_scale::effective_dpi(hdpi, vdpi, ddpi);
+  }
+  return 0.0F;
+}
 
-    if (dpi > 0.0F) {
-      return clamp_range(dpi / 96.0F, 1.0F, 4.0F);
+// True when the automatic UI scale must follow the display DPI itself. Not on Windows (see below) nor macOS (apps work in points).
+static bool ui_scale_follows_display_dpi(const bool high_dpi_allowed) {
+#if defined(_WIN32)
+  // With high-DPI mode the UI density (font_scale_) already follows the monitor scaling; multiplying it again by the DPI scale made the
+  // UI 2.25 times its base size at 150 %. Without high-DPI mode Windows stretches the window itself. Either way, auto stays 1.0.
+  (void)high_dpi_allowed;
+  return false;
+#elif defined(__APPLE__)
+  (void)high_dpi_allowed;
+  return false;
+#else
+  (void)high_dpi_allowed;
+  return true;
+#endif
+}
+
+// The display the main window opens on: the number given with -n, or the display that holds the mouse cursor (the primary display when
+// the cursor position is unknown). Needs SDL's video subsystem.
+static int resolve_display_number(const int requested_display_number) {
+  if (requested_display_number >= 0) {
+    return requested_display_number;
+  }
+  std::vector<display_scale::DisplayRect> displays;
+  const int display_count = SDL_GetNumVideoDisplays();
+  for (int i = 0; i < display_count; ++i) {
+    SDL_Rect bounds{0, 0, 0, 0};
+    if (SDL_GetDisplayBounds(i, &bounds) != 0) {
+      bounds = SDL_Rect{0, 0, 0, 0};
     }
+    displays.push_back({bounds.x, bounds.y, bounds.w, bounds.h});
+  }
+  int cursor_x = 0;
+  int cursor_y = 0;
+  SDL_GetGlobalMouseState(&cursor_x, &cursor_y);
+  return display_scale::choose_display_number(requested_display_number, displays, display_count > 0, cursor_x, cursor_y);
+}
+
+static float estimate_high_dpi_drawable_scale(const int display_number) {
+#ifdef _WIN32
+  const float dpi = display_dpi(display_number);
+  if (dpi > 0.0F) {
+    return clamp_range(dpi / 96.0F, 1.0F, 4.0F);
   }
 #else
   (void)display_number;
@@ -419,12 +457,12 @@ SDL::~SDL() {
   SDL_Quit();
 }
 
-Display::Display(const int display_number,
+Display::Display(const int requested_display_number,
                  const Mode mode,
                  const bool verbose,
                  const bool fit_window_to_usable_bounds,
                  const bool high_dpi_allowed,
-                 const float ui_scale,
+                 const display_scale::UiScaleSetting& ui_scale,
                  const FontSelection& font_selection,
                  const AspectLockMode aspect_lock_mode,
                  const AspectViewMode aspect_view_mode,
@@ -441,13 +479,15 @@ Display::Display(const int display_number,
                  const bool start_in_subtraction_mode,
                  const bool start_in_fullscreen,
                  const AppIcon app_icon,
+                 const bool clamp_window_size_to_display,
                  const std::string& left_file_name,
                  const std::string& right_file_name)
-    : display_number_{display_number},
+    : display_number_{requested_display_number},
       mode_{mode},
       fit_window_to_usable_bounds_{fit_window_to_usable_bounds},
       high_dpi_allowed_{high_dpi_allowed},
-      ui_scale_{ui_scale},
+      ui_scale_{ui_scale.value},
+      ui_scale_auto_{ui_scale.automatic},
       font_selection_{font_selection},
       aspect_lock_mode_{aspect_lock_mode},
       aspect_view_mode_{aspect_view_mode},
@@ -473,6 +513,14 @@ Display::Display(const int display_number,
     PerfMetrics::instance().add_metadata("display.text_texture_cache", disable_text_texture_cache_ ? "disabled" : "enabled");
     PerfMetrics::instance().add_metadata("display.perf_auto_right_switch_ms", std::to_string(perf_auto_right_switch_interval_ms_));
     PerfMetrics::instance().add_metadata("display.perf_auto_sync_after_ms", std::to_string(perf_auto_video_sync_after_ms_));
+  }
+
+  // SDL's video subsystem is up (sdl_): the display under the mouse cursor is known now.
+  const int display_number = resolve_display_number(requested_display_number);
+  display_number_ = display_number;
+  display_chosen_by_cursor_ = requested_display_number < 0;
+  if (ui_scale_auto_) {
+    ui_scale_ = display_scale::auto_ui_scale(ui_scale_follows_display_dpi(high_dpi_allowed_), display_dpi(display_number));
   }
 
   const int auto_width = mode == Mode::HStack ? width * 2 : width;
@@ -516,6 +564,25 @@ Display::Display(const int display_number,
     window_x = SDL_WINDOWPOS_UNDEFINED_DISPLAY(display_number);
     window_y = SDL_WINDOWPOS_UNDEFINED_DISPLAY(display_number);
 
+    // A size taken from the saved "last size" may not fit this display (another monitor, another scaling): shrink it, keeping its ratio.
+    bool window_size_clamped = false;
+    if (clamp_window_size_to_display && std::get<0>(window_size) >= 0 && std::get<1>(window_size) >= 0) {
+      // The window size is counted in drawable pixels with high-DPI mode; the display bounds are in window units. On Windows both are
+      // physical pixels (SDL runs without SDL_WINDOWS_DPI_SCALING), so the bounds limit the size as they are; elsewhere (Retina) the
+      // window units are points and the drawable is larger by the estimated scale.
+#ifdef _WIN32
+      const float unit_scale = 1.0F;
+#else
+      const float unit_scale = high_dpi_allowed_ ? estimated_drawable_scale : 1.0F;
+#endif
+      const int max_width = static_cast<int>(std::lround(static_cast<float>(std::max(bounds.w - border_width, MIN_WINDOW_WIDTH)) * unit_scale));
+      const int max_height = static_cast<int>(std::lround(static_cast<float>(std::max(bounds.h - border_height, MIN_WINDOW_HEIGHT)) * unit_scale));
+      window_size_clamped = window_size_setting::clamp_to_bounds(&window_width, &window_height, max_width, max_height, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
+      if (window_size_clamped && verbose) {
+        std::cout << "Saved window size does not fit this display; using " << window_width << "x" << window_height << std::endl;
+      }
+    }
+
     if (auto_size_for_video_pixels) {
       window_height += estimate_transport_panel_height_window(estimated_drawable_scale, ui_scale_);
     }
@@ -529,6 +596,12 @@ Display::Display(const int display_number,
     if (high_dpi_allowed_) {
       window_width = window_size_for_drawable_size(window_width, estimated_drawable_scale, MIN_WINDOW_WIDTH);
       window_height = window_size_for_drawable_size(requested_drawable_height, estimated_drawable_scale, MIN_WINDOW_HEIGHT);
+    }
+
+    if (window_size_clamped) {
+      const window_fit::WindowPosition origin = window_fit::centered_window_position({bounds.x, bounds.y, bounds.w, bounds.h}, window_width, window_height, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
+      window_x = origin.x;
+      window_y = origin.y;
     }
   } else {
     const int usable_width = std::max(bounds.w - border_width, MIN_WINDOW_WIDTH);
@@ -569,6 +642,11 @@ Display::Display(const int display_number,
       SDL_CreateWindow(format_window_title(left_file_name, right_file_name).c_str(), window_x, window_y, initial_width, initial_height, high_dpi_allowed_ ? create_window_flags | SDL_WINDOW_ALLOW_HIGHDPI : create_window_flags), "window");
 
   set_app_icon(app_icon);
+
+  if (ui_scale_auto_) {
+    // The window now exists on its display: the monitor DPI it reports is the authority for the automatic UI scale.
+    ui_scale_ = compute_auto_ui_scale();
+  }
 
   renderer_ = check_sdl(SDL_CreateRenderer(window_, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC), "renderer");
   // Use native drawable pixels. Setting SDL's logical size would also remap
@@ -938,8 +1016,8 @@ void Display::query_render_output_size(int& drawable_w, int& drawable_h) const {
   SDL_GL_GetDrawableSize(window_, &drawable_w, &drawable_h);
 }
 
-float Display::compute_ui_density_scale() const {
-  const float drawable_scale = (drawable_to_window_width_factor_ + drawable_to_window_height_factor_) / 2.0F;
+// The DPI scale of the monitor the window is on (Windows, per-monitor DPI aware: 1.5 at 150 %); 0 when unknown or not DPI aware.
+float Display::window_dpi_scale() const {
   float dpi_scale = 0.0F;
 
 #ifdef _WIN32
@@ -964,6 +1042,29 @@ float Display::compute_ui_density_scale() const {
     }
   }
 #endif
+
+  return dpi_scale;
+}
+
+// What the automatic UI scale is for the display the window is on now (see display_scale::auto_ui_scale).
+float Display::compute_auto_ui_scale() const {
+  const bool follows_dpi = ui_scale_follows_display_dpi(high_dpi_allowed_);
+  float dpi = 0.0F;
+  const float window_scale = window_dpi_scale();
+  if (window_scale > 0.0F) {
+    dpi = window_scale * display_scale::kReferenceDpi;
+  } else if (window_ != nullptr) {
+    const int display_index = SDL_GetWindowDisplayIndex(window_);
+    dpi = display_dpi(display_index >= 0 ? display_index : display_number_);
+  } else {
+    dpi = display_dpi(display_number_);
+  }
+  return display_scale::auto_ui_scale(follows_dpi, dpi);
+}
+
+float Display::compute_ui_density_scale() const {
+  const float drawable_scale = (drawable_to_window_width_factor_ + drawable_to_window_height_factor_) / 2.0F;
+  const float dpi_scale = window_dpi_scale();
 
   if (dpi_scale > 0.0F) {
     return clamp_range(dpi_scale, 1.0F, 4.0F);
@@ -1081,7 +1182,7 @@ void Display::print_verbose_info() {
   std::cout << "Fit to usable bounds:  " << std::boolalpha << fit_window_to_usable_bounds_ << std::endl;
   std::cout << "High-DPI allowed:      " << std::boolalpha << high_dpi_allowed_ << std::endl;
   std::cout << "UI font:               " << active_font_verbose_label() << std::endl;
-  std::cout << "UI scale:              " << ui_scale_ << std::endl;
+  std::cout << "UI scale:              " << ui_scale_ << (ui_scale_auto_ ? " (auto)" : "") << std::endl;
   std::cout << "Aspect lock mode:      " << aspect_lock_mode_to_string(aspect_lock_mode_) << std::endl;
   std::cout << "Aspect view mode:      " << aspect_view_mode_to_string(aspect_view_mode_) << std::endl;
   std::cout << "Use 10 bpc:            " << std::boolalpha << use_10_bpc_ << std::endl;
@@ -1102,7 +1203,7 @@ void Display::print_verbose_info() {
   std::cout << "SDL renderer:          " << info.name << std::endl;
 
   int current_display_number = SDL_GetWindowDisplayIndex(window_);
-  std::cout << "SDL display number:    " << current_display_number << std::endl;
+  std::cout << "SDL display number:    " << current_display_number << (display_chosen_by_cursor_ ? " (opened on the display under the mouse cursor)" : "") << std::endl;
 
   SDL_DisplayMode desktop_display_mode;
   SDL_GetDesktopDisplayMode(current_display_number, &desktop_display_mode);
@@ -1449,6 +1550,10 @@ void Display::handle_window_resize(const bool reset_forced_size_guard, const boo
   const bool size_changed = new_drawable_w != drawable_width_ || new_drawable_h != drawable_height_ || window_size_changed;
   const float current_ui_density_scale = compute_ui_density_scale();
   const bool ui_density_changed = std::abs(current_ui_density_scale - font_scale_) > 0.01F;
+  if (ui_density_changed && ui_scale_auto_) {
+    // The window moved to a display with another DPI: the automatic UI scale follows, before the sizes below are computed from it.
+    ui_scale_ = compute_auto_ui_scale();
+  }
 
   // Moving to a screen with another DPI keeps the client size in pixels (SDL runs
   // without SDL_WINDOWS_DPI_SCALING, so the window and drawable sizes are both
@@ -2255,16 +2360,10 @@ void Display::layout_transport_buttons(std::vector<TransportButton>& buttons) co
   add_labeled_button(TransportCommand::CycleLoop, TransportButtonIcon::Loop, loop_label, transport_loop_label_width_, command_tooltip(TransportCommand::CycleLoop));
   add_labeled_button(TransportCommand::AutoVideoSync, TransportButtonIcon::AutoSync, auto_sync_ui_label(), 0, command_tooltip(TransportCommand::AutoVideoSync));
 
-  // Settings (gear) button: square, anchored to the right just left of the time text; skipped when it would touch the
-  // last button of a very narrow window (Ctrl+, still opens the dialog).
+  // Settings (gear) button: square, anchored to the right edge of the button row (the time text sits on the row below); skipped
+  // when it would touch the last button of a very narrow window (Ctrl+, still opens the dialog).
   {
-    int time_w = 0;
-    if (duration_ > 0 && transport_font_ != nullptr) {
-      const std::string duration_text = format_position(static_cast<float>(duration_), true);
-      int time_h = 0;
-      TTF_SizeText(transport_font_, (duration_text + " / " + duration_text).c_str(), &time_w, &time_h);
-    }
-    const int right = drawable_width_ - margin_x - (time_w > 0 ? time_w + gap : 0);
+    const int right = drawable_width_ - margin_x;
     const int left = right - button_h;
     const int last_right = buttons.empty() ? margin_x : buttons.back().rect.x + buttons.back().rect.w;
     if (left >= last_right + gap) {
@@ -5889,13 +5988,26 @@ void Display::set_aspect_lock_mode(const AspectLockMode mode) {
 }
 
 void Display::set_ui_scale(const float ui_scale) {
-  const float clamped = clamp_range(ui_scale, 0.1F, 10.0F);
-  if (std::abs(clamped - ui_scale_) < 1e-4F) {
+  const float clamped = clamp_range(ui_scale, display_scale::kMinFixedUiScale, display_scale::kMaxFixedUiScale);
+  const bool was_auto = ui_scale_auto_;
+  ui_scale_auto_ = false;
+  if (!was_auto && std::abs(clamped - ui_scale_) < 1e-4F) {
     return;
   }
   ui_scale_ = clamped;
   // Fonts, text caches, transport icons and the layout all follow font_scale_ * ui_scale_: the forced refresh rebuilds them,
   // the same path as a change of the display DPI.
+  handle_window_resize(true, true);
+}
+
+void Display::set_ui_scale_auto() {
+  const bool was_auto = ui_scale_auto_;
+  ui_scale_auto_ = true;
+  const float automatic = compute_auto_ui_scale();
+  if (was_auto && std::abs(automatic - ui_scale_) < 1e-4F) {
+    return;
+  }
+  ui_scale_ = automatic;
   handle_window_resize(true, true);
 }
 
@@ -5959,6 +6071,35 @@ void Display::set_settings_store(std::shared_ptr<SettingsStore> store) {
   settings_store_ = std::move(store);
 }
 
+void Display::remember_window_size_for_next_start() {
+  if (!remember_window_size_ || settings_store_ == nullptr || window_ == nullptr || settings_store_->window_size_mode() != WindowSizeMode::Last) {
+    return;
+  }
+  const Uint32 flags = SDL_GetWindowFlags(window_);
+  if ((flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED | SDL_WINDOW_MINIMIZED)) != 0 || detect_fullscreen_like_state()) {
+    return;  // not a size the user chose: keep the previous one
+  }
+  int width = 0;
+  int height = 0;
+  SDL_GetWindowSize(window_, &width, &height);
+  if (high_dpi_allowed_) {
+    // --window-size counts drawable pixels with --high-dpi.
+    int drawable_w = 0;
+    int drawable_h = 0;
+    query_render_output_size(drawable_w, drawable_h);
+    if (drawable_w > 0 && drawable_h > 0) {
+      width = drawable_w;
+      height = drawable_h;
+    }
+  }
+  if (width < window_size_setting::kMinDimension || height < window_size_setting::kMinDimension) {
+    return;
+  }
+  if (settings_store_->set_last_window_size(width, height, high_dpi_allowed_) && !settings_store_->save()) {
+    std::cerr << "Warning: could not save the window size: " << settings_store_->last_error() << std::endl;
+  }
+}
+
 void Display::set_settings_snapshot(const SettingsSnapshot& snapshot) {
   external_settings_snapshot_ = snapshot;
 }
@@ -6000,7 +6141,8 @@ SettingsSnapshot Display::build_settings_snapshot() const {
   SettingsSnapshot snapshot = external_settings_snapshot_;
   snapshot.set(SettingId::DisplayMode, mode_to_string(mode_));
   snapshot.set(SettingId::AspectLock, aspect_lock_mode_to_string(aspect_lock_mode_));
-  snapshot.set(SettingId::UiScale, string_sprintf("%.2f", ui_scale_));
+  snapshot.set(SettingId::UiScale, string_sprintf("%.2f", ui_scale_));  // the effective value, also in automatic mode
+  snapshot.set_automatic(SettingId::UiScale, ui_scale_auto_);
   snapshot.set(SettingId::InterfaceFont, interface_font_choice_name(font_selection_));
   if (font_selection_.mode == FontMode::CustomFile) {
     snapshot.set_hint(SettingId::InterfaceFont, "Used for all text: " + get_file_name_and_extension(font_selection_.custom_file_path));
@@ -6061,6 +6203,10 @@ SettingsSnapshot Display::build_settings_snapshot() const {
 }
 
 std::string Display::saved_setting_value(const SettingDescriptor& descriptor) const {
+  if (descriptor.id == SettingId::WindowSizeAtStart) {
+    // window-size-at-start, or the window-fit-display flag of a file written by an older build
+    return settings_store_ != nullptr ? window_size_mode_text(settings_store_->window_size_mode()) : descriptor.default_value;
+  }
   std::string text;
   if (settings_store_ == nullptr || !settings_store_->get(descriptor.key, &text)) {
     return descriptor.default_value;
@@ -6368,6 +6514,9 @@ void Display::apply_setting_changes(std::vector<SettingChange>& changes, const b
       settings_store_->clear_settings();
     }
     for (const SettingChange& change : changes) {
+      if (change.id == SettingId::WindowSizeAtStart) {
+        settings_store_->erase("window-fit-display");  // the new key replaces the flag of older builds
+      }
       if (change.reset) {
         settings_store_->erase(change.key);
       } else {
@@ -6412,9 +6561,13 @@ void Display::apply_setting_changes(std::vector<SettingChange>& changes, const b
         }
         break;
       case SettingId::UiScale: {
-        const double value = std::strtod(change.value.c_str(), nullptr);
-        if (value > 0.0) {
-          set_ui_scale(static_cast<float>(value));
+        display_scale::UiScaleSetting setting;
+        if (display_scale::parse_ui_scale(change.value, &setting)) {
+          if (setting.automatic) {
+            set_ui_scale_auto();
+          } else {
+            set_ui_scale(setting.value);
+          }
         }
         break;
       }
@@ -6444,7 +6597,8 @@ void Display::apply_setting_changes(std::vector<SettingChange>& changes, const b
       case SettingId::ShowRates:
         set_fps_pinned(on);
         break;
-      case SettingId::WindowFitDisplay:
+      case SettingId::HighDpi:
+      case SettingId::WindowSizeAtStart:
       case SettingId::StartFullscreen:
       case SettingId::TenBpc:
       case SettingId::AutoCrop:

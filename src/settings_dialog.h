@@ -2,6 +2,7 @@
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_ttf.h>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 #include "app_icon.h"
@@ -32,8 +33,9 @@ enum class SettingId {
   WheelSensitivity,
   ShowRates,
   // Restart settings (saved at once, applied at the next launch)
-  WindowFitDisplay,
-  StartFullscreen,
+  HighDpi,            // Restart: high DPI rendering (key high-dpi; on by default on Windows, stored only when it differs from the default)
+  WindowSizeAtStart,  // Default, Fit to display or Last size (key window-size-at-start; the old window-fit-display flag still reads as fit)
+  StartFullscreen,    // drawn at the end of the Window at start row
   TenBpc,
   AutoCrop,
   FrameBufferSize,
@@ -88,6 +90,7 @@ struct SettingDescriptor {
   double min_value{0.0};
   double max_value{0.0};
   int decimals{0};                        // digits after the point of the shown and stored value
+  std::string auto_button;                // Stepper: the text of an extra button after the stepper that sets the value "auto" (the stepper then shows the effective value)
   std::string unit;                       // text appended to the shown stepper value, such as " EV"
   bool skip_zero{false};                  // Stepper: stepping over 0 jumps from -step to +step
   bool live{true};                        // true: "Live" badge; false: "Restart" badge
@@ -102,6 +105,13 @@ struct SettingDescriptor {
   bool hint_is_path{false};               // the hint is a file path: it is shortened in the middle, not at the end
   bool no_badge{false};                   // no Live or Restart badge (the settings of the Explorer menu apply when it is registered again)
   int label_max_width{0};                 // logical pixels; 0: the label may use all the room left of the control
+  // Where the control of the row starts, in logical pixels from the left edge of the row: > 0 a fixed column (the control sits next to
+  // its label instead of at the right edge), -1 right after the label and hint text; 0 right-aligned. A control wider than the room
+  // left is moved left to fit.
+  int control_column{0};
+  // Toggle only: the button is drawn at the end of the row of the Choice descriptor just before it (button_label names it) and has
+  // no row of its own; it keeps its own id and key.
+  bool joins_previous_row{false};
 };
 
 // Every setting the dialog can show, ordered by tab and section.
@@ -119,9 +129,18 @@ struct SettingsSnapshot {
   std::map<SettingId, std::string> disabled;  // the row is greyed and ignores clicks; the text replaces its hint and says why
   std::map<SettingId, std::string> buttons;   // replaces the text of a button; an empty text hides the button
   std::map<SettingId, std::string> status;    // the dot of a status row: "ok" (green), "warn" (amber) or anything else (grey)
+  std::set<SettingId> automatic;              // Stepper with an auto button: the value is automatic now (the value is then the effective number)
   void set(SettingId id, const std::string& value) { values[id] = value; }
   void set_button(SettingId id, const std::string& text) { buttons[id] = text; }
   void set_status(SettingId id, const std::string& state) { status[id] = state; }
+  void set_automatic(SettingId id, bool is_automatic) {
+    if (is_automatic) {
+      automatic.insert(id);
+    } else {
+      automatic.erase(id);
+    }
+  }
+  bool is_automatic(SettingId id) const { return automatic.count(id) != 0; }
   void set_hint(SettingId id, const std::string& hint) { hints[id] = hint; }
   void set_label(SettingId id, const std::string& label) { labels[id] = label; }
   void set_disabled(SettingId id, const std::string& reason) { disabled[id] = reason; }
@@ -185,7 +204,7 @@ class SettingsDialog {
 
   // Geometry of the last layout (recomputed on every call), for hit-testing in tests. Returns false when the control is not
   // shown (other tab, or scrolled out of the content area).
-  // index: Choice and IconChoice: the option; Toggle: 0; Stepper: 0 minus, 2 plus.
+  // index: Choice and IconChoice: the option; Toggle: 0; Stepper: 0 minus, 2 plus, 3 the auto button. The toggle button at the end of a Choice row has its own id.
   bool control_rect(SettingId id, int index, SDL_Rect* rect);
   SDL_Rect dialog_rect();
   SDL_Rect content_rect();
@@ -211,6 +230,9 @@ class SettingsDialog {
     SDL_Rect badge{0, 0, 0, 0};
     std::vector<SDL_Rect> parts;  // Choice/IconChoice: options; Toggle: [0] switch; Stepper: [0] minus, [1] value, [2] plus; Button: [0]; group: one per member
     std::vector<const SettingDescriptor*> members;  // a row of joined toggle buttons: the settings of its buttons, in order
+    const SettingDescriptor* companion{nullptr};    // a Choice row with a toggle button at its end (Window at start + Fullscreen)
+    SDL_Rect companion_part{0, 0, 0, 0};
+    bool has_auto_button{false};  // a Stepper row with an auto button at its end (its rectangle is companion_part)
     std::string label;
     std::vector<std::string> hint_lines;
     bool disabled{false};
