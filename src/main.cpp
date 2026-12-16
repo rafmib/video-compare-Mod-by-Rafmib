@@ -4,15 +4,19 @@
 #include <iostream>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <regex>
+#include <set>
 #include <stdexcept>
 #include <vector>
 #include "argagg.h"
 #include "controls.h"
+#include "font_selection.h"
+#include "perf_metrics.h"
 #include "runtime_notes.h"
+#include "settings_store.h"
 #include "side_aware_logger.h"
 #include "string_utils.h"
-#include "tone_mapping.h"
 #include "version.h"
 #include "video_compare.h"
 #include "vmaf_calculator.h"
@@ -101,6 +105,30 @@ std::vector<std::string> expand_options_files(const argagg::option_results& resu
   }
 
   return extra_args;
+}
+
+int64_t parse_source_start_frame_hint(const std::string& file_name) {
+  const size_t basename_pos = file_name.find_last_of("/\\");
+  std::string basename = basename_pos == std::string::npos ? file_name : file_name.substr(basename_pos + 1);
+
+  const size_t extension_pos = basename.find_last_of('.');
+  if (extension_pos != std::string::npos) {
+    basename = basename.substr(0, extension_pos);
+  }
+
+  static const std::regex frame_hint_re("(^|[^A-Za-z0-9])[Ff]([0-9]+)($|[^A-Za-z0-9])");
+
+  int64_t source_start_frame = -1;
+  for (auto it = std::sregex_iterator(basename.begin(), basename.end(), frame_hint_re); it != std::sregex_iterator(); ++it) {
+    const std::string frame_number = (*it)[2].str();
+    try {
+      source_start_frame = std::stoll(frame_number);
+    } catch (const std::exception&) {
+      throw std::logic_error{"Cannot parse source start frame hint in file name: " + file_name};
+    }
+  }
+
+  return source_start_frame;
 }
 
 void print_controls() {
@@ -396,20 +424,12 @@ Display::AspectLockMode parse_aspect_lock_mode(const std::string& mode) {
   }
 }
 
-FontSelection parse_font_selection(const std::string& value) {
-  if (value.empty()) {
-    throw std::logic_error{"--font requires a non-empty value"};
+AppIcon parse_app_icon_option(const std::string& value) {
+  AppIcon icon = AppIcon::Split;
+  if (!parse_app_icon(value, &icon)) {
+    throw std::logic_error{"Cannot parse app icon (valid options: split, loupe, pixels, diagonal)"};
   }
-  if (value == "auto") {
-    return FontSelection{FontMode::Auto, {}};
-  }
-  if (value == "scp") {
-    return FontSelection{FontMode::SourceCodePro, {}};
-  }
-  if (value == "sarasa") {
-    return FontSelection{FontMode::Sarasa, {}};
-  }
-  return FontSelection{FontMode::CustomFile, value};
+  return icon;
 }
 
 Display::AspectViewMode parse_aspect_view_mode(const std::string& mode) {
@@ -430,17 +450,105 @@ Display::AspectViewMode parse_aspect_view_mode(const std::string& mode) {
   }
 }
 
-ToneMapping parse_tone_mapping_mode(const std::string& mode) {
+AutoCropMode parse_auto_crop_mode(const std::string& mode) {
   if (mode.empty() || mode == "auto") {
-    return ToneMapping::Auto;
+    return AutoCropMode::Auto;
+  } else if (mode == "dimension") {
+    return AutoCropMode::Dimension;
   } else if (mode == "off") {
-    return ToneMapping::Off;
-  } else if (mode == "on") {
-    return ToneMapping::FullRange;
-  } else if (mode == "rel") {
-    return ToneMapping::Relative;
+    return AutoCropMode::Off;
   } else {
-    throw std::logic_error{"Cannot parse tone mapping mode (valid options: auto, off, on, rel)"};
+    throw std::logic_error{"Cannot parse auto crop mode (valid options: auto, dimension, off)"};
+  }
+}
+
+// --tone-map-mode: off | mobius | bt2390 (auto and on are silent aliases of mobius; rel maps to mobius with a warning).
+ToneMode parse_tone_map_mode_value(const std::string& value) {
+  if (value.empty()) {
+    return ToneMode::Mobius;
+  }
+  if (value == "rel") {
+    std::cerr << "Warning: tone map mode 'rel' no longer exists; using 'mobius'" << std::endl;
+    return ToneMode::Mobius;
+  }
+  ToneMode mode = ToneMode::Mobius;
+  if (!parse_tone_mode(value, &mode)) {
+    throw std::logic_error{"Cannot parse tone mapping mode (valid options: off, mobius, bt2390)"};
+  }
+  return mode;
+}
+
+// The mode is one shared value: with the old left:right syntax, the left value wins.
+ToneMode parse_tone_map_mode_spec(const std::string& spec) {
+  if (spec.find(':') != std::string::npos) {
+    const std::string left = spec.substr(0, spec.find(':'));
+    std::cerr << "Warning: --tone-map-mode is now a single value shared by all inputs; ignoring the part after ':' and using '" << left << "'" << std::endl;
+    return parse_tone_map_mode_value(left);
+  }
+  return parse_tone_map_mode_value(spec);
+}
+
+double parse_tone_exposure(const std::string& value) {
+  if (!std::regex_match(value, SIGNED_NUMBER_RE)) {
+    throw std::logic_error{"Cannot parse tone exposure; must be a number of EV between -3 and 3, e.g. 0.5 or -1"};
+  }
+  const double ev = parse_strict_double(value);
+  if (ev < TONE_EXPOSURE_MIN_EV || ev > TONE_EXPOSURE_MAX_EV) {
+    throw std::logic_error{"Tone exposure must be between -3 and 3 EV"};
+  }
+  const double snapped = std::round(ev / TONE_EXPOSURE_STEP_EV) * TONE_EXPOSURE_STEP_EV;
+  if (std::fabs(snapped - ev) > 1e-9) {
+    std::cerr << string_sprintf("Warning: tone exposure %.3f EV rounded to the nearest 0.5 EV step (%+.1f EV)", ev, snapped) << std::endl;
+  }
+  return snapped + 0.0;
+}
+
+// Options removed by the shared display transform, with the replacement to suggest.
+const std::vector<std::pair<std::string, std::string>>& removed_tone_options() {
+  static const std::vector<std::pair<std::string, std::string>> removed = {
+      {"tone-map-curve", "the shared display transform has no per-curve choice; use --tone-map-mode mobius|bt2390"},
+      {"tone-map-engine", "libplacebo/zscale tone mapping engines no longer exist; use --tone-map-mode mobius|bt2390"},
+      {"libplacebo-map", "libplacebo tone mapping no longer exists; use --tone-map-mode mobius|bt2390"},
+      {"libplacebo-peak-detect", "dynamic peak detection no longer exists (the transform is static); use --tone-peak-nits for the BT.2390 peak"},
+      {"libplacebo-dolbyvision", "Dolby Vision metadata is ignored; profile 5 sources are converted by libplacebo automatically"},
+      {"boost-tone", "use --tone-exposure (EV, -3..3)"},
+      {"tone-map-algorithm", "the shared display transform replaces upstream's FFmpeg tonemap algorithms; use --tone-map-mode mobius|bt2390"},
+      {"left-peak-nits", "use --tone-peak-nits (one shared BT.2390 source peak)"},
+      {"right-peak-nits", "use --tone-peak-nits (one shared BT.2390 source peak)"},
+      {"peak-nits", "use --tone-peak-nits (one shared BT.2390 source peak)"},
+  };
+  return removed;
+}
+
+bool parse_on_off_bool(const std::string& value, const std::string& option_name) {
+  if (value.empty() || value == "off" || value == "false" || value == "0" || value == "no") {
+    return false;
+  } else if (value == "on" || value == "true" || value == "1" || value == "yes") {
+    return true;
+  } else {
+    throw std::logic_error{"Cannot parse " + option_name + " (valid options: on, off, true, false, 1, 0)"};
+  }
+}
+
+SeekMode parse_seek_mode(const std::string& mode) {
+  if (mode.empty() || mode == "responsive") {
+    return SeekMode::Responsive;
+  } else if (mode == "legacy") {
+    return SeekMode::Legacy;
+  } else {
+    throw std::logic_error{"Cannot parse seek mode (valid options: responsive, legacy)"};
+  }
+}
+
+SeekAccuracy parse_seek_accuracy(const std::string& mode) {
+  if (mode.empty() || mode == "keyframe") {
+    return SeekAccuracy::Keyframe;
+  } else if (mode == "exact") {
+    return SeekAccuracy::Exact;
+  } else if (mode == "hybrid") {
+    return SeekAccuracy::Hybrid;
+  } else {
+    throw std::logic_error{"Cannot parse seek accuracy (valid options: exact, hybrid, keyframe)"};
   }
 }
 
@@ -459,16 +567,6 @@ unsigned parse_peak_nits(const std::string& nits_str) {
     throw std::logic_error{"Peak nits must not be more than 10000"};
   }
   return static_cast<unsigned>(nits);
-}
-
-float parse_boost_tone(const std::string& boost_str) {
-  if (boost_str.empty()) {
-    return 1.0;
-  }
-  if (!std::regex_match(boost_str, POSITIVE_NUMBER_RE)) {
-    throw std::logic_error{"Cannot parse boost tone; must be a valid number, e.g. 1.3 or 3.0"};
-  }
-  return static_cast<float>(parse_strict_double(boost_str));
 }
 
 // Parse an FFmpeg parameter spec string (format: "name[:options]" or "name:device:options" for hwaccel)
@@ -555,23 +653,30 @@ void apply_right_video_spec(InputVideo& video, const RightVideoSpec& spec, const
     video.hw_accel_spec = parse_ffmpeg_param_spec(*val, template_video.hw_accel_spec, video.hw_accel_options, "hardware acceleration", 2, false, true);
   }
 
-  if (const std::string* val = get_param("tone-map-mode")) {
-    video.tone_mapping_mode = parse_tone_mapping_mode(*val);
+  if (get_param("tone-map-mode") != nullptr) {
+    std::cerr << "Warning: the tone map mode is shared by all inputs; ignoring '::tone-map-mode' in the right video specification (use --tone-map-mode)" << std::endl;
   }
-  if (const std::string* val = get_param("tone-map-algorithm")) {
-    video.tone_map_algorithm = parse_tone_map_algorithm(*val);
+  for (const auto& removed : removed_tone_options()) {
+    if (get_param(removed.first) != nullptr) {
+      throw std::logic_error{"Option '" + removed.first + "' in the right video specification was removed: " + removed.second};
+    }
   }
-  if (const std::string* val = get_param("peak-nits")) {
-    video.peak_luminance_nits = parse_peak_nits(*val);
+}
+
+// Parses an argument list (program name first). The results point into `args`, which must outlive them.
+static argagg::parser_results parse_arguments(const argagg::parser& parser, std::vector<std::string>& args) {
+  std::vector<char*> pointers;
+  pointers.reserve(args.size());
+  for (auto& arg : args) {
+    pointers.push_back(const_cast<char*>(arg.c_str()));
   }
-  if (const std::string* val = get_param("boost-tone")) {
-    video.boost_tone = parse_boost_tone(*val);
-  }
+  return parser.parse(static_cast<int>(pointers.size()), pointers.data());
 }
 
 int main(int argc, char** argv) {
   char** argv_decoded = get_argv(&argc, argv);
   int exit_code = 0;
+  std::string settings_error_hint;  // set when settings file values were part of the run, to point at --no-settings-file on an error
 
 #if (LIBAVCODEC_VERSION_INT < AV_VERSION_INT(58, 6, 102))
   av_register_all();
@@ -587,9 +692,12 @@ int main(int argc, char** argv) {
          {"options-file", {"-o", "--options-file"}, "read additional command-line options from a file (contents are inserted before other arguments)", 1},
          {"fullscreen", {"-u", "--fullscreen"}, "start in fullscreen mode (desktop fullscreen without changing display mode/refresh rate)", 0},
          {"high-dpi", {"-d", "--high-dpi"}, "allow high DPI mode for e.g. displaying UHD content on Retina displays", 0},
-         {"font", {"-g", "--font"}, "UI font, 'auto' selects a bundled font that can display both filenames (default), 'scp' or 'sarasa' selects a bundled font, otherwise load a font file from the specified path", 1},
+         {"font", {"-g", "--font"}, "interface font: 'auto' (default: Segoe UI on Windows when installed, otherwise Source Code Pro), 'segoe' (Windows only), 'inter' or 'scp' (Source Code Pro), otherwise load a font file from the specified path and use it for all text (needed for filenames with CJK or other characters Source Code Pro cannot draw)", 1},
          {"ui-scale", {"-U", "--ui-scale"}, "UI scale multiplier for on-screen text (e.g. 1.25), default is 1.0", 1},
+         {"app-icon", {"--app-icon"}, "application icon: 'split' (default), 'loupe', 'pixels' or 'diagonal'", 1},
+         {"show-rates", {"--show-rates"}, "keep the frame and UI rates message shown (as if the X key were held); saved by the settings dialog", 0},
          {"10-bpc", {"-b", "--10-bpc"}, "use 10 bits per color component instead of 8", 0},
+         {"no-dither", {"--no-dither"}, "disable the static blue-noise dither applied when converting high-bit-depth content to the 8-bit display path (plain rounding is used instead); has no effect with --10-bpc", 0},
          {"fast-alignment", {"-F", "--fast-alignment"}, "toggle fast bilinear scaling for aligning input source resolutions, replacing high-quality bicubic and chroma-accurate interpolation", 0},
          {"bilinear-texture", {"-I", "--bilinear-texture"}, "toggle bilinear video texture interpolation, replacing nearest-neighbor filtering", 0},
          {"subtraction-mode", {"-S", "--subtraction-mode"}, "start in subtraction (difference) view", 0},
@@ -597,30 +705,40 @@ int main(int argc, char** argv) {
          {"display-mode", {"-m", "--mode"}, "display mode (layout), 'split' for split screen (default), 'vstack' for vertical stack, 'hstack' for horizontal stack", 1},
          {"window-size", {"-w", "--window-size"}, "override window size, specified as [width]x[height] (e.g. 800x600, 1280x or x480)", 1},
          {"window-fit-display", {"-W", "--window-fit-display"}, "calculate the window size to fit within the usable display bounds while maintaining the video aspect ratio", 0},
-         {"aspect-lock", {"-k", "--aspect-lock"}, "aspect lock mode during resizing: 'off' (default), 'window' for initial window ratio, 'content' for current video/content ratio", 1},
+         {"aspect-lock", {"-k", "--aspect-lock"}, "aspect lock mode during resizing: 'content' (default) for current video/content ratio, 'window' for initial window ratio, or 'off'", 1},
          {"aspect-view-mode",
           {"-x", "--aspect-view-mode"},
           "initial aspect view mode: 'stretch' (default), 'original' (shared canvas), 'dynamic' (current reference video display aspect; original left input remains the reference after visual swap), '16:9', '4:3', or '1:1'",
           1},
          {"auto-loop-mode", {"-a", "--auto-loop-mode"}, "auto-loop playback when buffer fills, 'off' for continuous streaming (default), 'on' for forward-only mode, 'pp' for ping-pong mode", 1},
+         {"seek-mode", {"--seek-mode"}, "seek behaviour: 'responsive' (default) keeps the UI event loop alive and seeks only the active comparison pair, 'legacy' uses the original full-pipeline blocking seek", 1},
+         {"seek-accuracy", {"--seek-accuracy"}, "responsive seek accuracy: 'keyframe' (default) snaps to the fastest rough preview frame, 'hybrid' previews then refines, 'exact' waits for the requested frame", 1},
          {"frame-buffer-size", {"-f", "--frame-buffer-size"}, "frame buffer size (e.g. 10, 70 or 150), default is 50", 1},
+         {"frame-buffer-on-demand", {"--frame-buffer-on-demand"}, "keep only the displayed frame in RAM and rebuild the frame buffer history by re-decoding when previous-frame stepping or in-buffer loops are requested (saves a lot of RAM with UHD videos)", 0},
          {"time-shift", {"-t", "--time-shift"}, "shift the time stamps of the right video by a user-specified time offset, optionally with a multiplier (e.g. 0.150, -0.1, x1.04+0.1, x25.025/24-1:30.5)", 1},
          {"wheel-sensitivity", {"-s", "--wheel-sensitivity"}, "mouse wheel sensitivity (e.g. 0.5, -1 or 1.7), default is 1; negative values invert the input direction", 1},
-         {"color-space", {"-C", "--color-space"}, "set the color space matrix, specified as [matrix] for the same on both sides, or [l-matrix?]:[r-matrix?] for different values (e.g. 'bt709' or 'bt2020nc:')", 1},
+         {"color-space", {"-C", "--color-space"}, "set the color space matrix, specified as [matrix] for the same on both sides, or [l-matrix?]:[r-matrix?] for different values (e.g. 'bt709' or 'bt2020nc:'); when the stream is untagged the matrix is assumed to be bt2020nc for HDR (PQ/HLG), smpte170m (BT.601) for SD (height <= 576) and bt709 otherwise", 1},
          {"color-range", {"-A", "--color-range"}, "set the color range, specified as [range] for the same on both sides, or [l-range?]:[r-range?] for different values (e.g. 'tv', ':pc' or 'pc:tv')", 1},
          {"color-primaries", {"-P", "--color-primaries"}, "set the color primaries, specified as [primaries] for the same on both sides, or [l-primaries?]:[r-primaries?] for different values (e.g. 'bt709' or 'bt2020:bt709')", 1},
          {"color-trc", {"-N", "--color-trc"}, "set the transfer characteristics (transfer curve), specified as [trc] for the same on both sides, or [l-trc?]:[r-trc?] for different values (e.g. 'bt709' or 'smpte2084:')", 1},
-         {"tone-map-mode", {"-T", "--tone-map-mode"}, "adapt tones for sRGB display: 'auto' (default) for automatic HDR, 'off' for none, 'on' for full-range mapping, 'rel' for relative comparison (e.g. 'on', 'auto:off', ':rel')", 1},
-         {"tone-map-algorithm",
-          {"-M", "--tone-map-algorithm"},
-          "HDR tone-map algorithm when -T is not off: 'clip' (default), 'mobius', 'hable', or 'reinhard'; ignored with -T off; 'rel' requires clip (e.g. 'mobius', ':hable', 'reinhard:clip')",
-          1},
-         {"left-peak-nits", {"-L", "--left-peak-nits"}, "left video peak luminance in nits (e.g. 850 or 1000), default is 100 for SDR and 500 for HDR", 1},
-         {"right-peak-nits", {"-R", "--right-peak-nits"}, "right video peak luminance in nits; see --left-peak-nits", 1},
-         {"boost-tone", {"-B", "--boost-tone"}, "adjust tone-mapping strength factor, globally or per side (e.g. '0.6', ':3' or '2:1.5'); clip accepts any positive factor, nonlinear algorithms use exposure (gain 0.125–8)", 1},
+         {"tone-map-mode", {"-T", "--tone-map-mode"}, "HDR (PQ/HLG) to SDR display transform, one value shared by all inputs: 'mobius' (default; the Mobius curve, peak 10000 nits; 'auto' and 'on' are aliases), 'bt2390' (BT.2408 203 nit white + BT.2390 roll-off up to --tone-peak-nits) or 'off' (PQ brut: no tone mapping, code values shown as SDR); HDR side data (MaxCLL, mastering display, RPU) is ignored", 1},
+         {"tone-peak-nits", {"--tone-peak-nits"}, "source peak luminance in nits for the bt2390 mode, shared by all inputs (1-10000), default is 1000", 1},
+         {"tone-exposure", {"--tone-exposure"}, "exposure in EV applied to all inputs before the tone curve (-3 to 3, in 0.5 steps), default is 0; ignored when --tone-map-mode is off", 1},
+         {"tone-look", {"--tone-look"}, "preview look in the mobius mode (a brightness/contrast/gamma/saturation tweak): off (default, bare tone map) or on", 1},
+         {"tone-map-curve", {"--tone-map-curve"}, "REMOVED: use --tone-map-mode mobius|bt2390", 1},
+         {"tone-map-engine", {"--tone-map-engine"}, "REMOVED: use --tone-map-mode mobius|bt2390", 1},
+         {"libplacebo-map", {"--libplacebo-map"}, "REMOVED: use --tone-map-mode mobius|bt2390", 1},
+         {"libplacebo-peak-detect", {"--libplacebo-peak-detect"}, "REMOVED: the transform is static; see --tone-peak-nits", 1},
+         {"libplacebo-dolbyvision", {"--libplacebo-dolbyvision"}, "REMOVED: Dolby Vision metadata is ignored", 1},
+         {"left-peak-nits", {"-L", "--left-peak-nits"}, "REMOVED: use --tone-peak-nits", 1},
+         {"right-peak-nits", {"-R", "--right-peak-nits"}, "REMOVED: use --tone-peak-nits", 1},
+         {"boost-tone", {"-B", "--boost-tone"}, "REMOVED: use --tone-exposure", 1},
+         {"tone-map-algorithm", {"-M", "--tone-map-algorithm"}, "REMOVED (upstream clip/mobius/hable/reinhard FFmpeg tonemap): use --tone-map-mode mobius|bt2390", 1},
          {"filters", {"-i", "--filters"}, "specify a comma-separated list of FFmpeg filters to be applied to both sides (e.g. scale=1920:-2,delogo=x=10:y=10:w=100:h=70)", 1},
          {"left-filters", {"-l", "--left-filters"}, "specify a comma-separated list of FFmpeg filters to be applied to the left video (e.g. format=gray,crop=iw:ih-240)", 1},
          {"right-filters", {"-r", "--right-filters"}, "specify a comma-separated list of FFmpeg filters to be applied to the right video (e.g. yadif,hqdn3d,pad=iw+320:ih:160:0)", 1},
+         {"auto-crop", {"--auto-crop"}, "set automatic crop detection mode (auto, dimension, off); default is auto", 1},
+         {"disable-auto-crop", {"--no-auto-crop"}, "disable automatic crop detection only", 0},
          {"find-filters", {"--find-filters"}, "find FFmpeg video filters that match the provided search term (e.g. 'scale', 'libvmaf' or 'dnn'; use \"\" to list all)", 1},
          {"conversion-size", {"--conversion-size"}, "shared conversion canvas size: 'max' (default, axis-wise maximum of filtered destinations) or an explicit [width]x[height] (e.g. 1920x1440)", 1},
          {"conversion-fit", {"--conversion-fit"}, "how filtered frames are placed on the conversion canvas: 'stretch' (default, scale to fill) or 'native' (1:1 centered samples with black padding)", 1},
@@ -651,6 +769,7 @@ int main(int argc, char** argv) {
          {"find-hwaccels", {"--find-hwaccels"}, "find FFmpeg video hardware acceleration types that match the provided search term (e.g. 'videotoolbox' or 'vulkan'; use \"\" to list all)", 1},
          {"libvmaf-options", {"--libvmaf-options"}, "libvmaf FFmpeg filter options (e.g. 'model=version=vmaf_4k_v0.6.1' or 'model=version=vmaf_v0.6.1\\\\:name=hd|version=vmaf_4k_v0.6.1\\\\:name=4k')", 1},
          {"disable-auto-options-file", {"--no-auto-options-file"}, string_sprintf("do not read options from '%s' automatically", AUTO_OPTIONS_FILE_NAME.c_str()), 0},
+         {"no-settings-file", {"--no-settings-file"}, "do not apply the saved settings file (settings.ini in the video-compare folder of the user's application data)", 0},
          {"disable-auto-filters", {"--no-auto-filters"}, "disable the default behaviour of automatically injecting filters for deinterlacing, DAR correction, frame rate harmonization, rotation and colorimetry", 0}}};
 
     argagg::parser_results initial_args;
@@ -659,31 +778,82 @@ int main(int argc, char** argv) {
     const bool auto_options_enabled = !initial_args["disable-auto-options-file"];
     std::vector<std::string> auto_options_args = read_auto_options_file_if_present(auto_options_enabled);
     std::vector<std::string> options_file_args = expand_options_files(initial_args["options-file"]);
-    std::vector<std::string> merged_args;
-    merged_args.reserve(static_cast<size_t>(argc) + auto_options_args.size() + options_file_args.size());
-    merged_args.emplace_back(argv_decoded[0]);
-    merged_args.insert(merged_args.end(), auto_options_args.begin(), auto_options_args.end());
-    merged_args.insert(merged_args.end(), options_file_args.begin(), options_file_args.end());
+    // Weakest to strongest: settings file, video-compare.opt, --options-file files, command line. argagg keeps the last value of a
+    // repeated option, so the settings tokens go first; a flag that appears twice just stays on.
+    std::vector<std::string> other_args;
+    other_args.reserve(static_cast<size_t>(argc) + auto_options_args.size() + options_file_args.size());
+    other_args.insert(other_args.end(), auto_options_args.begin(), auto_options_args.end());
+    other_args.insert(other_args.end(), options_file_args.begin(), options_file_args.end());
     for (int i = 1; i < argc; ++i) {
-      merged_args.emplace_back(argv_decoded[i]);
+      other_args.emplace_back(argv_decoded[i]);
     }
 
-    std::vector<char*> merged_argv;
-    merged_argv.reserve(merged_args.size());
-    for (auto& arg : merged_args) {
-      merged_argv.push_back(const_cast<char*>(arg.c_str()));
+    // The settings file is read even with --no-settings-file (the store is kept for the settings dialog to save to), but its values are
+    // only applied without that flag, which may also come from an options file. A settings value that would conflict with an option
+    // given elsewhere is dropped instead of making the run fail.
+    std::shared_ptr<SettingsStore> settings_store = std::make_shared<SettingsStore>();
+    bool settings_file_applied = false;
+    std::string settings_file_note;
+    std::vector<std::string> settings_args;
+    {
+      std::vector<std::string> probe_args;
+      probe_args.emplace_back(argv_decoded[0]);
+      probe_args.insert(probe_args.end(), other_args.begin(), other_args.end());
+      const argagg::parser_results probe = parse_arguments(argparser, probe_args);
+
+      const std::string settings_path = SettingsStore::default_path();
+      if (settings_path.empty()) {
+        settings_file_note = "no settings folder available";
+      } else if (!settings_store->load(settings_path)) {
+        std::cerr << "Warning: " << settings_store->last_error() << " (settings ignored)" << std::endl;
+        settings_file_note = settings_path + " (cannot be read, ignored)";
+      } else if (probe["no-settings-file"]) {
+        settings_file_note = settings_path + (settings_store->loaded() ? " (found, ignored: --no-settings-file)" : " (not found, ignored: --no-settings-file)");
+      } else if (!settings_store->loaded()) {
+        settings_file_note = settings_path + " (not found)";
+      } else {
+        std::set<std::string> skip_keys;
+        if (probe["window-size"]) {
+          skip_keys.insert("window-fit-display");  // the two options cannot be used together
+        }
+        if (probe["frame-buffer-on-demand"]) {
+          skip_keys.insert("auto-loop-mode");  // on-demand history cannot be combined with auto-loop
+        }
+        if (probe["auto-loop-mode"] && static_cast<const std::string&>(probe["auto-loop-mode"]) != "off") {
+          skip_keys.insert("frame-buffer-on-demand");
+        }
+
+        settings_args = settings_store->to_command_line_tokens(skip_keys);
+        settings_file_applied = true;
+        if (!settings_args.empty()) {
+          settings_error_hint = " (saved settings were applied from " + settings_path + "; --no-settings-file skips them)";
+        }
+        settings_file_note = settings_path + " (found, " + std::to_string(settings_args.size()) + " token(s) applied)";
+      }
     }
+
+    std::vector<std::string> merged_args;
+    merged_args.reserve(1 + settings_args.size() + other_args.size());
+    merged_args.emplace_back(argv_decoded[0]);
+    merged_args.insert(merged_args.end(), settings_args.begin(), settings_args.end());
+    merged_args.insert(merged_args.end(), other_args.begin(), other_args.end());
 
     argagg::parser_results args;
-    args = argparser.parse(static_cast<int>(merged_argv.size()), merged_argv.data());
+    args = parse_arguments(argparser, merged_args);
     if (args["verbose"]) {
+      std::cout << "Settings file: " << settings_file_note << std::endl;
       std::cout << "Command line: " << format_command_line_for_log(merged_args) << std::endl;
+    }
+    if (PerfMetrics::instance().enabled()) {
+      PerfMetrics::instance().add_metadata("command_line", format_command_line_for_log(merged_args));
+      PerfMetrics::instance().add_metadata("app.version", VersionInfo::version);
+      PerfMetrics::instance().sample_memory("main_after_args");
     }
 
     if (args["show-controls"]) {
       print_controls();
     } else if (args["version"]) {
-      std::cout << "video-compare " << VersionInfo::version << std::endl;
+      std::cout << "video-compare " << VersionInfo::version << " " << VersionInfo::mod << std::endl;
     } else if (args["find-filters"]) {
       find_matching_video_filters(args["find-filters"]);
     } else if (args["find-demuxers"]) {
@@ -696,7 +866,7 @@ int main(int argc, char** argv) {
       find_matching_hw_accels(args["find-hwaccels"]);
     } else if (args["help"] || args.count() == 0) {
       std::ostringstream usage;
-      usage << "video-compare " << VersionInfo::version << " " << VersionInfo::copyright << std::endl << std::endl;
+      usage << "video-compare " << VersionInfo::version << " " << VersionInfo::mod << " " << VersionInfo::copyright << std::endl << std::endl;
       usage << "Usage: " << argv[0] << " [OPTIONS]... LEFT RIGHT [RIGHT2 RIGHT3 ...]" << std::endl << std::endl;
       argagg::fmt_ostream fmt(std::cerr);
       fmt << usage.str() << argparser;
@@ -712,10 +882,18 @@ int main(int argc, char** argv) {
       InputVideo right_template{RIGHT, "Right"};
 
       config.verbose = args["verbose"];
+      config.settings_store = settings_store;
+      config.settings_file_applied = settings_file_applied;
       config.fit_window_to_usable_bounds = args["window-fit-display"];
       config.high_dpi_allowed = args["high-dpi"];
       if (args["font"]) {
         config.font_selection = parse_font_selection(static_cast<const std::string&>(args["font"]));
+        if (config.font_selection.mode == FontMode::SegoeUI && !segoe_ui_available()) {
+          std::cerr << "WARNING: --font segoe needs Segoe UI, which was not found in the Windows fonts folder; using Source Code Pro." << std::endl;
+        }
+      }
+      if (args["app-icon"]) {
+        config.app_icon = parse_app_icon_option(static_cast<const std::string&>(args["app-icon"]));
       }
       if (args["ui-scale"]) {
         const std::string ui_scale_arg = args["ui-scale"];
@@ -757,9 +935,20 @@ int main(int argc, char** argv) {
         config.conversion_fit = parse_conversion_fit(static_cast<const std::string&>(args["conversion-fit"]));
       }
       config.use_10_bpc = args["10-bpc"];
+      config.dither = !args["no-dither"];
       config.fast_input_alignment = args["fast-alignment"];
       config.bilinear_texture_filtering = args["bilinear-texture"];
+      config.show_rates = args["show-rates"];
       config.disable_auto_filters = args["disable-auto-filters"];
+      if (args["disable-auto-filters"]) {
+        config.auto_crop_mode = AutoCropMode::Off;
+      }
+      if (args["auto-crop"]) {
+        config.auto_crop_mode = parse_auto_crop_mode(static_cast<const std::string&>(args["auto-crop"]));
+      }
+      if (args["disable-auto-crop"]) {
+        config.auto_crop_mode = AutoCropMode::Off;
+      }
       config.start_in_subtraction_mode = args["subtraction-mode"];
       config.start_in_fullscreen = args["fullscreen"];
 
@@ -842,6 +1031,12 @@ int main(int argc, char** argv) {
           throw std::logic_error{"Cannot parse auto loop mode argument (valid options: off, on, pp)"};
         }
       }
+      if (args["seek-mode"]) {
+        config.seek_mode = parse_seek_mode(static_cast<const std::string&>(args["seek-mode"]));
+      }
+      if (args["seek-accuracy"]) {
+        config.seek_accuracy = parse_seek_accuracy(static_cast<const std::string&>(args["seek-accuracy"]));
+      }
       if (args["frame-buffer-size"]) {
         const std::string frame_buffer_size_arg = args["frame-buffer-size"];
         if (!std::regex_match(frame_buffer_size_arg, UNSIGNED_INTEGER_RE)) {
@@ -853,6 +1048,10 @@ int main(int argc, char** argv) {
         if (config.frame_buffer_size < 1) {
           throw std::logic_error{"Frame buffer size must be at least 1"};
         }
+      }
+      config.frame_buffer_on_demand = args["frame-buffer-on-demand"];
+      if (config.frame_buffer_on_demand && config.auto_loop_mode != Display::Loop::Off) {
+        throw std::logic_error{"Cannot combine --frame-buffer-on-demand with --auto-loop-mode"};
       }
       if (args["time-shift"]) {
         const std::string time_shift_arg = args["time-shift"];
@@ -875,19 +1074,30 @@ int main(int argc, char** argv) {
 
         config.wheel_sensitivity = parse_strict_double(wheel_sensitivity_arg);
       }
-      if (args["tone-map-mode"]) {
-        auto tone_mapping_mode_spec = static_cast<const std::string&>(args["tone-map-mode"]);
-        auto left_tone_mapping_mode = get_nth_token_or_empty(tone_mapping_mode_spec, ':', 0);
-
-        config.left.tone_mapping_mode = parse_tone_mapping_mode(left_tone_mapping_mode);
-        right_template.tone_mapping_mode = (tone_mapping_mode_spec == left_tone_mapping_mode) ? config.left.tone_mapping_mode : parse_tone_mapping_mode(get_nth_token_or_empty(tone_mapping_mode_spec, ':', 1));
+      for (const auto& removed : removed_tone_options()) {
+        if (removed.first != "peak-nits" && args[removed.first.c_str()]) {
+          throw std::logic_error{"Option --" + removed.first + " was removed: " + removed.second};
+        }
       }
-      if (args["tone-map-algorithm"]) {
-        auto tone_map_algorithm_spec = static_cast<const std::string&>(args["tone-map-algorithm"]);
-        auto left_tone_map_algorithm = get_nth_token_or_empty(tone_map_algorithm_spec, ':', 0);
-
-        config.left.tone_map_algorithm = parse_tone_map_algorithm(left_tone_map_algorithm);
-        right_template.tone_map_algorithm = (tone_map_algorithm_spec == left_tone_map_algorithm) ? config.left.tone_map_algorithm : parse_tone_map_algorithm(get_nth_token_or_empty(tone_map_algorithm_spec, ':', 1));
+      if (args["tone-map-mode"]) {
+        config.tone.mode = parse_tone_map_mode_spec(static_cast<const std::string&>(args["tone-map-mode"]));
+      }
+      if (args["tone-peak-nits"]) {
+        const unsigned peak_nits = parse_peak_nits(static_cast<const std::string&>(args["tone-peak-nits"]));
+        if (peak_nits == 0) {
+          throw std::logic_error{"Cannot parse peak nits (required format: [number], e.g. 400, 850 or 1000)"};
+        }
+        config.tone.peak_nits = static_cast<double>(peak_nits);
+      }
+      if (args["tone-exposure"]) {
+        config.tone.exposure_ev = parse_tone_exposure(static_cast<const std::string&>(args["tone-exposure"]));
+      }
+      if (args["tone-look"]) {
+        const std::string look = static_cast<const std::string&>(args["tone-look"]);
+        if (look.empty()) {
+          throw std::logic_error{"Cannot parse preview look (valid options: on, off, true, false, 1, 0)"};
+        }
+        config.tone.preview_look = parse_on_off_bool(look, "preview look");
       }
 
       // scopes
@@ -983,36 +1193,6 @@ int main(int argc, char** argv) {
       config.left.hw_accel_spec = parse_ffmpeg_param_spec(config.left.hw_accel_spec, "", config.left.hw_accel_options, "hardware acceleration", 2, false, true);
       right_template.hw_accel_spec = parse_ffmpeg_param_spec(right_template.hw_accel_spec, "", right_template.hw_accel_options, "hardware acceleration", 2, false, true);
 
-      if (args["left-peak-nits"] || args["right-peak-nits"]) {
-        std::string left_peak_nits;
-        std::string right_peak_nits;
-
-        if (args["left-peak-nits"]) {
-          left_peak_nits = static_cast<const std::string&>(args["left-peak-nits"]);
-        }
-        if (args["right-peak-nits"]) {
-          right_peak_nits = static_cast<const std::string&>(args["right-peak-nits"]);
-        }
-        resolve_mutual_placeholders(left_peak_nits, right_peak_nits, "peak (in nits)");
-
-        if (!left_peak_nits.empty()) {
-          config.left.peak_luminance_nits = parse_peak_nits(left_peak_nits);
-        }
-        if (!right_peak_nits.empty()) {
-          right_template.peak_luminance_nits = parse_peak_nits(right_peak_nits);
-        }
-      }
-      if (args["boost-tone"]) {
-        auto boost_tone_spec = static_cast<const std::string&>(args["boost-tone"]);
-        auto left_boost_tone = get_nth_token_or_empty(boost_tone_spec, ':', 0);
-
-        config.left.boost_tone = parse_boost_tone(left_boost_tone);
-        right_template.boost_tone = (boost_tone_spec == left_boost_tone) ? config.left.boost_tone : parse_boost_tone(get_nth_token_or_empty(boost_tone_spec, ':', 1));
-      }
-
-      validate_tone_mapping_for_side(config.left.side_description, config.left.tone_mapping_mode, config.left.tone_map_algorithm);
-      validate_tone_mapping_for_side(right_template.side_description, right_template.tone_mapping_mode, right_template.tone_map_algorithm);
-
       config.left.file_name = args.pos[0];
 
       // Parse multiple right videos
@@ -1021,6 +1201,7 @@ int main(int argc, char** argv) {
 
       // Resolve placeholders for first right video
       resolve_mutual_placeholders(config.left.file_name, right_template.file_name, "video file", true);
+      config.left.source_start_frame = parse_source_start_frame_hint(config.left.file_name);
 
       // Create right videos from all remaining file arguments
       for (size_t i = 1; i < args.pos.size(); ++i) {
@@ -1038,11 +1219,11 @@ int main(int argc, char** argv) {
         av_dict_copy(&right_video.hw_accel_options, right_template.hw_accel_options, 0);
 
         apply_right_video_spec(right_video, spec, right_template);
-        validate_tone_mapping_for_side(right_video.side_description, right_video.tone_mapping_mode, right_video.tone_map_algorithm);
 
         // Resolve placeholders for this right video
         std::string left_file = config.left.file_name;
         resolve_mutual_placeholders(left_file, right_video.file_name, "video file", true);
+        right_video.source_start_frame = parse_source_start_frame_hint(right_video.file_name);
 
         config.right_videos.push_back(right_video);
       }
@@ -1059,11 +1240,13 @@ int main(int argc, char** argv) {
       compare();
     }
   } catch (const std::exception& e) {
-    std::cerr << "Error: " << e.what() << std::endl;
+    std::cerr << "Error: " << e.what() << settings_error_hint << std::endl;
     exit_code = -1;
   }
 
   free_argv(argc, argv_decoded);
+  PerfMetrics::instance().sample_memory("main_before_exit");
+  PerfMetrics::instance().flush_summary();
 
   return exit_code;
 }

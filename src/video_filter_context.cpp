@@ -49,3 +49,19 @@ unsigned VideoFilterContext::get_max_peak_luminance_excluding(const Side& side) 
 
   return max_peak_luminance;
 }
+
+bool VideoFilterContext::has_dolby_vision_enhancement_layer() const {
+  for (const auto& pair : videos_) {
+    const VideoInfo& info = pair.second;
+
+    if (info.demuxer->has_dolby_vision_enhancement_layer()) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+bool VideoFilterContext::should_apply_dolby_vision_metadata() const {
+  return !has_dolby_vision_enhancement_layer();
+}

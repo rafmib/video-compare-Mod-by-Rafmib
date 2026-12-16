@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+<defs><linearGradient id="gW" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f6b650"/><stop offset="1" stop-color="#e2702f"/></linearGradient><linearGradient id="gC" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#46bccf"/><stop offset="1" stop-color="#1f5f7a"/></linearGradient><clipPath id="sq"><rect x="16" y="16" width="224" height="224" rx="52"/></clipPath><clipPath id="lc"><circle cx="110" cy="110" r="54"/></clipPath></defs>
+<g clip-path="url(#sq)"><rect x="16" y="16" width="112" height="224" fill="url(#gW)"/><rect x="128" y="16" width="112" height="224" fill="url(#gC)"/></g>
+<line x1="156" y1="156" x2="206" y2="206" stroke="#ffffff" stroke-width="36" stroke-linecap="round"/>
+<g clip-path="url(#lc)"><rect x="50" y="50" width="78" height="124" fill="#f2a33a"/><rect x="128" y="50" width="60" height="124" fill="#3fb6c9"/><rect x="122" y="50" width="12" height="124" fill="#1f2730"/></g>
+<circle cx="110" cy="110" r="62" fill="none" stroke="#ffffff" stroke-width="20"/>
+</svg>

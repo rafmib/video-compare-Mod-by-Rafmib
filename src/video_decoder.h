@@ -50,6 +50,7 @@ class VideoDecoder : public SideAware {
   int64_t next_pts() const;
 
   DynamicRange infer_dynamic_range(const std::string& trc_name) const;
+  bool has_peak_luminance_override() const;
   unsigned safe_peak_luminance_nits(const DynamicRange dynamic_range) const;
 
  private:

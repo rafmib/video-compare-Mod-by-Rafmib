@@ -32,6 +32,7 @@ tests/test_frame_metadata$(EXE): TEST_LIBS = $(LDLIBS)
 tests/test_progress_dots$(EXE): TEST_LIBS = $(LDLIBS)
 tests/test_split_texture_upload_cache$(EXE): TEST_LIBS = $(LDLIBS)
 
+tests/test_queue$(EXE): src/perf_metrics.o
 tests/test_queue$(EXE): TEST_LIBS = -pthread
 tests/test_row_workers$(EXE): TEST_LIBS = -pthread
 
@@ -54,7 +55,7 @@ tests/test_seek_decoder$(EXE): TEST_LIBS = $(LDLIBS)
 
 
 tests/test_format_converter$(EXE): \
-	src/format_converter.o src/frame_metadata.o src/ffmpeg.o src/side_aware_logger.o src/core_types.o
+	src/format_converter.o src/frame_metadata.o src/ffmpeg.o src/side_aware_logger.o src/core_types.o src/tone_map.o
 tests/test_format_converter$(EXE): TEST_LIBS = $(LDLIBS)
 
 tests/test_video_frame_buffer_pool$(EXE): TEST_LIBS = $(LDLIBS)
@@ -64,10 +65,26 @@ tests/test_font_selection$(EXE): TEST_LIBS = $(LDLIBS)
 
 tests/test_hud_text_cache$(EXE): TEST_LIBS = $(LDLIBS)
 
+tests/test_app_icon$(EXE): src/app_icon.o
+tests/test_app_icon$(EXE): TEST_LIBS = $(LDLIBS)
+
+tests/test_settings_dialog$(EXE): src/settings_dialog.o src/app_icon.o src/font_selection.o
+tests/test_settings_dialog$(EXE): TEST_LIBS = $(LDLIBS)
+
+# string_utils.o (the options-file tokenizer) pulls in most of the application objects.
+tests/test_settings_store$(EXE): $(filter-out src/main.o src/video_compare.o,$(obj))
+tests/test_settings_store$(EXE): TEST_LIBS = $(LDLIBS)
+
+tests/test_transport_button_art$(EXE): src/transport_button_art.o
+tests/test_transport_button_art$(EXE): TEST_LIBS = $(LDLIBS)
+
 tests/test_video_filterer$(EXE): TEST_LIBS = $(LDLIBS)
 
-tests/test_tone_mapping$(EXE): src/tone_mapping.o
-tests/test_tone_mapping$(EXE): TEST_LIBS = $(LDLIBS)
+# Mod by Rafmib tests: shared HDR->SDR display transform (unit mode by default), blue-noise dither, FormatConverter dithering.
+tests/test_tone_map$(EXE): src/tone_map.o
+tests/test_tone_map$(EXE): TEST_LIBS = $(LDLIBS)
+tests/test_format_converter_dither$(EXE): $(filter-out src/main.o src/video_compare.o,$(obj))
+tests/test_format_converter_dither$(EXE): TEST_LIBS = $(LDLIBS)
 
 tests/test_scope_color$(EXE): src/scope_color.o
 tests/test_scope_color$(EXE): TEST_LIBS = $(LDLIBS)

@@ -1,0 +1,14 @@
+d41d8cd98f00b204e9800998ecf8427e *sdr10_601_b10_d1.raw
+d41d8cd98f00b204e9800998ecf8427e *sdr10_601_b8_d1.raw
+af28a6c2917a5e09de77764abba5f26b *sdr10_709_b10_d0.raw
+af28a6c2917a5e09de77764abba5f26b *sdr10_709_b10_d1.raw
+60c236dd404e68d11cfa55bd7636b7e9 *sdr10_709_b8_d0.raw
+ac6ed3d0ed0d81a0b137336aa267a997 *sdr10_709_b8_d1.raw
+a70fb767b4712f16df39092c2f8e808e *sdr8_709_b10_d0.raw
+a70fb767b4712f16df39092c2f8e808e *sdr8_709_b10_d1.raw
+c1831be36c38b488b0ea848c1ed55570 *sdr8_709_b8_d0.raw
+c1831be36c38b488b0ea848c1ed55570 *sdr8_709_b8_d1.raw
+aaacd0accaabeaf5a5fd51b7608f3537 *sdr8_untagged_sd_b10_d0.raw
+aaacd0accaabeaf5a5fd51b7608f3537 *sdr8_untagged_sd_b10_d1.raw
+5cdfca8cc84074aeba65f256069b9840 *sdr8_untagged_sd_b8_d0.raw
+5cdfca8cc84074aeba65f256069b9840 *sdr8_untagged_sd_b8_d1.raw

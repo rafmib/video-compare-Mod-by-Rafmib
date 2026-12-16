@@ -1,8 +1,13 @@
 #include "video_decoder.h"
+#include <algorithm>
+#include <cstdlib>
 #include <iostream>
 #include <string>
+#include <thread>
 #include "ffmpeg.h"
 #include "string_utils.h"
+
+constexpr int DEFAULT_MAX_DECODER_THREADS = 8;
 
 constexpr unsigned DEFAULT_SDR_NITS = 100;
 constexpr unsigned DEFAULT_HDR_NITS = 500;
@@ -26,21 +31,21 @@ bool get_and_remove_bool_avdict_option(AVDictionary*& options, const char* key) 
 
 DynamicRange dynamic_range_from_trc_name(const std::string& trc_name) {
   if (trc_name == "smpte2084") {
-    return DynamicRange::PQ;
+    return DynamicRange::PQ_HDR;
   } else if (trc_name == "arib-std-b67") {
-    return DynamicRange::HLG;
+    return DynamicRange::HLG_HDR;
   }
-  return DynamicRange::Standard;
+  return DynamicRange::SDR;
 }
 
 DynamicRange dynamic_range_from_av_enum(const AVColorTransferCharacteristic color_trc) {
   switch (color_trc) {
     case AVCOL_TRC_SMPTE2084:
-      return DynamicRange::PQ;
+      return DynamicRange::PQ_HDR;
     case AVCOL_TRC_ARIB_STD_B67:
-      return DynamicRange::HLG;
+      return DynamicRange::HLG_HDR;
     default:
-      return DynamicRange::Standard;
+      return DynamicRange::SDR;
   }
 }
 
@@ -134,6 +139,25 @@ VideoDecoder::VideoDecoder(const Side& side,
   }
   if (rewrite_duration_) {
     log_info("Rewriting frame duration from inferred timing layers (history -> PTS delta -> metadata).");
+  }
+
+  if (const char* threads_env = std::getenv("VIDEO_COMPARE_DECODER_THREADS")) {
+    if (av_dict_get(decoder_options, "threads", nullptr, 0) == nullptr) {
+      av_dict_set(&decoder_options, "threads", threads_env, 0);
+    }
+  }
+  if (const char* thread_type_env = std::getenv("VIDEO_COMPARE_DECODER_THREAD_TYPE")) {
+    if (av_dict_get(decoder_options, "thread_type", nullptr, 0) == nullptr) {
+      av_dict_set(&decoder_options, "thread_type", thread_type_env, 0);
+    }
+  }
+
+  // libavcodec decodes on one thread unless asked otherwise (the ffmpeg CLI asks for "auto", an API user gets 1): a 4K 10-bit HEVC stream then tops out at
+  // 10-15 fps and caps the whole pipeline. Default for software decoders: frame + slice threads, at most half of the logical cores per decoder (two decoders run
+  // next to each other) and 8 (more only adds frame latency). An explicit "threads" option or VIDEO_COMPARE_DECODER_THREADS wins; hardware decoders are left alone.
+  if (hw_accel_spec.empty() && av_dict_get(decoder_options, "threads", nullptr, 0) == nullptr) {
+    const int hardware = static_cast<int>(std::thread::hardware_concurrency());
+    av_dict_set_int(&decoder_options, "threads", std::max(2, std::min(DEFAULT_MAX_DECODER_THREADS, hardware / 2)), 0);
   }
 
   // open codec and check all options were consumed
@@ -247,6 +271,7 @@ bool VideoDecoder::receive(AVFrame* frame, Demuxer* demuxer) {
 void VideoDecoder::flush() {
   avcodec_flush_buffers(codec_context_);
   duration_deriver_.reset();
+  first_pts_ = AV_NOPTS_VALUE;
   previous_pts_ = AV_NOPTS_VALUE;
   next_pts_ = AV_NOPTS_VALUE;
 }
@@ -327,11 +352,15 @@ DynamicRange VideoDecoder::infer_dynamic_range(const std::string& trc_name) cons
   return dynamic_range_from_av_enum(color_trc());
 }
 
+bool VideoDecoder::has_peak_luminance_override() const {
+  return peak_luminance_nits_ != UNSET_PEAK_LUMINANCE;
+}
+
 unsigned VideoDecoder::safe_peak_luminance_nits(const DynamicRange dynamic_range) const {
   if (peak_luminance_nits_ != UNSET_PEAK_LUMINANCE) {
     return peak_luminance_nits_;
   } else {
     // resolve default peak luminance
-    return (dynamic_range == DynamicRange::Standard) ? DEFAULT_SDR_NITS : DEFAULT_HDR_NITS;
+    return (dynamic_range == DynamicRange::SDR) ? DEFAULT_SDR_NITS : DEFAULT_HDR_NITS;
   }
 }

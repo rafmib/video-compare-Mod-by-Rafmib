@@ -1,0 +1,1052 @@
+#include "settings_dialog.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include "font_selection.h"
+#include "tone_map.h"
+
+namespace {
+
+// ---- Colours ----
+const SDL_Color OVERLAY_COLOR{8, 10, 12, 158};
+const SDL_Color PANEL_COLOR{32, 37, 43, 255};         // #20252b
+const SDL_Color PANEL_BORDER_COLOR{58, 66, 76, 255};  // #3a424c
+const SDL_Color HEADER_COLOR{38, 44, 51, 255};        // #262c33
+const SDL_Color TAB_COLUMN_COLOR{27, 32, 37, 255};
+const SDL_Color TAB_SELECTED_COLOR{47, 54, 62, 255};  // #2f363e
+const SDL_Color TAB_HOVER_COLOR{37, 43, 50, 255};
+const SDL_Color AMBER_TEXT_COLOR{242, 182, 90, 255};  // #f2b65a
+const SDL_Color FOOTER_COLOR{29, 34, 39, 255};        // #1d2227
+const SDL_Color LABEL_COLOR{227, 232, 237, 255};      // #e3e8ed
+const SDL_Color HINT_COLOR{154, 164, 174, 255};       // #9aa4ae
+const SDL_Color TAB_TEXT_COLOR{181, 190, 200, 255};
+const SDL_Color SEPARATOR_COLOR{43, 49, 56, 255};
+const SDL_Color LIVE_TEXT_COLOR{134, 214, 150, 255};  // #86d696
+const SDL_Color LIVE_BG_COLOR{29, 51, 36, 255};       // #1d3324
+const SDL_Color RESTART_TEXT_COLOR{240, 189, 102, 255};  // #f0bd66
+const SDL_Color RESTART_BG_COLOR{58, 46, 24, 255};       // #3a2e18
+const SDL_Color CHOICE_BG_COLOR{35, 41, 48, 255};        // #232930
+const SDL_Color CHOICE_HOVER_COLOR{46, 54, 63, 255};
+const SDL_Color CHOICE_BORDER_COLOR{74, 82, 92, 255};    // #4a525c
+const SDL_Color CHOICE_TEXT_COLOR{201, 209, 217, 255};   // #c9d1d9
+const SDL_Color CURRENT_BG_COLOR{58, 46, 24, 255};       // #3a2e18
+const SDL_Color CURRENT_BORDER_COLOR{168, 120, 46, 255}; // #a8782e
+const SDL_Color SWITCH_OFF_COLOR{58, 66, 76, 255};       // #3a424c
+const SDL_Color SWITCH_ON_COLOR{168, 120, 46, 255};      // #a8782e
+const SDL_Color KNOB_COLOR{227, 232, 237, 255};
+const SDL_Color DISABLED_TEXT_COLOR{110, 119, 128, 255};
+
+constexpr int DIALOG_W = 900;
+constexpr int DIALOG_H = 620;
+constexpr int HEADER_H = 48;
+constexpr int TAB_COLUMN_W = 180;
+constexpr int FOOTER_H = 52;
+constexpr int SCREEN_MARGIN = 24;  // pixels, not scaled
+constexpr int ROW_H = 56;
+constexpr int SECTION_H = 30;
+constexpr int NOTE_H = 36;
+
+SDL_Color with_alpha(SDL_Color color, Uint8 alpha) {
+  color.a = alpha;
+  return color;
+}
+
+SDL_Color lighten(SDL_Color color, int amount) {
+  color.r = static_cast<Uint8>(std::min(255, color.r + amount));
+  color.g = static_cast<Uint8>(std::min(255, color.g + amount));
+  color.b = static_cast<Uint8>(std::min(255, color.b + amount));
+  return color;
+}
+
+bool inside(const SDL_Rect& rect, int x, int y) {
+  return x >= rect.x && x < rect.x + rect.w && y >= rect.y && y < rect.y + rect.h;
+}
+
+std::vector<SettingDescriptor> build_descriptors() {
+  std::vector<SettingDescriptor> list;
+  auto choice = [&](SettingId id, SettingsTab tab, const char* section, const char* label, const char* hint, const char* key, std::vector<std::string> choices, std::vector<std::string> values, const char* default_value) {
+    SettingDescriptor d;
+    d.id = id;
+    d.tab = tab;
+    d.section = section;
+    d.label = label;
+    d.hint = hint;
+    d.kind = SettingKind::Choice;
+    d.key = key;
+    d.choices = std::move(choices);
+    d.choice_values = std::move(values);
+    d.default_value = default_value;
+    list.push_back(d);
+  };
+  auto toggle = [&](SettingId id, SettingsTab tab, const char* section, const char* label, const char* hint, const char* key, const char* default_value) {
+    SettingDescriptor d;
+    d.id = id;
+    d.tab = tab;
+    d.section = section;
+    d.label = label;
+    d.hint = hint;
+    d.kind = SettingKind::Toggle;
+    d.key = key;
+    d.choice_values = {"off", "on"};
+    d.default_value = default_value;
+    list.push_back(d);
+  };
+  auto stepper = [&](SettingId id, SettingsTab tab, const char* section, const char* label, const char* hint, const char* key, double step, double min_value, double max_value, int decimals, const char* unit, bool skip_zero,
+                     const char* default_value) {
+    SettingDescriptor d;
+    d.id = id;
+    d.tab = tab;
+    d.section = section;
+    d.label = label;
+    d.hint = hint;
+    d.kind = SettingKind::Stepper;
+    d.key = key;
+    d.step = step;
+    d.min_value = min_value;
+    d.max_value = max_value;
+    d.decimals = decimals;
+    d.unit = unit;
+    d.skip_zero = skip_zero;
+    d.default_value = default_value;
+    list.push_back(d);
+  };
+
+  // Display tab
+  choice(SettingId::DisplayMode, SettingsTab::Display, "LAYOUT", "Display mode", "Split line, or the videos stacked", "display-mode", {"Split", "V-stack", "H-stack"}, {"split", "vstack", "hstack"}, "split");
+  choice(SettingId::AspectLock, SettingsTab::Display, "LAYOUT", "Aspect lock while resizing", "What keeps its ratio when you resize", "aspect-lock", {"Content", "Window", "Off"}, {"content", "window", "off"}, "content");
+  stepper(SettingId::UiScale, SettingsTab::Display, "INTERFACE", "UI scale", "Size of text and buttons", "ui-scale", 0.25, 0.5, 3.0, 2, "x", false, "1.00");
+  {
+    // Segoe UI is offered only where its files exist (Windows); the picker button comes last.
+    const bool segoe = segoe_ui_available();
+    std::vector<std::string> labels;
+    std::vector<std::string> values;
+    if (segoe) {
+      labels.push_back("Segoe UI");
+      values.push_back("segoe");
+    }
+    labels.push_back("Inter");
+    values.push_back("inter");
+    labels.push_back("Source Code Pro");
+    values.push_back("scp");
+    labels.push_back("Custom file" "…");  // the ellipsis becomes three dots when the font has no glyph for it
+    values.push_back("custom");
+    choice(SettingId::InterfaceFont, SettingsTab::Display, "INTERFACE", "Interface font", "Time and rates stay monospace", "font", labels, values, segoe ? "segoe" : "scp");
+    list.back().reselect_value = "custom";
+  }
+  {
+    SettingDescriptor d;
+    d.id = SettingId::AppIcon;
+    d.tab = SettingsTab::Display;
+    d.section = "INTERFACE";
+    d.label = "Application icon";
+    d.hint = "Window and taskbar icon";
+    d.kind = SettingKind::IconChoice;
+    d.key = "app-icon";
+    d.choices = {"Split", "Loupe", "Pixels", "Diagonal"};
+    d.choice_values = {"split", "loupe", "pixels", "diagonal"};
+    d.default_value = "split";
+    list.push_back(d);
+  }
+  choice(SettingId::TextureFiltering, SettingsTab::Display, "VIDEO", "Video texture filtering", "How the video is scaled on screen", "bilinear-texture", {"Nearest", "Bilinear"}, {"off", "on"}, "off");
+  choice(SettingId::InputAlignment, SettingsTab::Display, "VIDEO", "Input alignment scaling", "Resize filter for inputs of other sizes", "fast-alignment", {"High quality", "Fast"}, {"off", "on"}, "off");
+
+  // Tone & color tab
+  choice(SettingId::ToneMode, SettingsTab::ToneColor, "HDR TO SDR", "Tone mapping", "HDR to SDR conversion for display", "tone-map-mode", {"Mobius", "BT.2390", "Off (PQ brut)"}, {"mobius", "bt2390", "off"}, "mobius");
+  stepper(SettingId::ToneExposure, SettingsTab::ToneColor, "HDR TO SDR", "Exposure", "Brightness of the SDR picture", "tone-exposure", 0.5, TONE_EXPOSURE_MIN_EV, TONE_EXPOSURE_MAX_EV, 1, " EV", false, "0.0");
+  stepper(SettingId::TonePeakNits, SettingsTab::ToneColor, "HDR TO SDR", "Source peak for BT.2390", "Peak brightness of the HDR source", "tone-peak-nits", 100.0, 100.0, 10000.0, 0, " nits", false, "1000");
+  toggle(SettingId::ToneLook, SettingsTab::ToneColor, "HDR TO SDR", "Preview look", "Brightness, contrast and saturation tweak", "tone-look", "off");
+  toggle(SettingId::Dither, SettingsTab::ToneColor, "8-BIT OUTPUT", "Blue-noise dither to 8 bits", "Hides banding when reducing to 8 bits", "dither", "on");
+
+  // Playback & seek tab
+  choice(SettingId::SeekMode, SettingsTab::Playback, "SEEKING", "Seek mode", "Responsive, or the original behaviour", "seek-mode", {"Responsive", "Legacy"}, {"responsive", "legacy"}, "responsive");
+  choice(SettingId::SeekAccuracy, SettingsTab::Playback, "SEEKING", "Seek accuracy", "Where a seek lands", "seek-accuracy", {"Keyframe", "Hybrid", "Exact"}, {"keyframe", "hybrid", "exact"}, "keyframe");
+  choice(SettingId::AutoLoop, SettingsTab::Playback, "LOOPING", "Auto-loop when buffer fills", "What happens when the buffer is full", "auto-loop-mode", {"Off", "Forward", "Ping-pong"}, {"off", "on", "pp"}, "off");
+  stepper(SettingId::WheelSensitivity, SettingsTab::Playback, "MOUSE", "Mouse wheel zoom sensitivity", "Negative values invert the wheel", "wheel-sensitivity", 0.1, -5.0, 5.0, 1, "", true, "1.0");
+
+  // Performance tab
+  toggle(SettingId::ShowRates, SettingsTab::Performance, "STATISTICS", "Show frame and UI rates", "Keeps the X key message on screen", "show-rates", "off");
+  return list;
+}
+
+const char* TAB_TITLES[SETTINGS_TAB_COUNT] = {"Display", "Tone & color", "Playback & seek", "Performance", "Windows integration", "About"};
+
+}  // namespace
+
+const std::vector<SettingDescriptor>& settings_descriptors() {
+  static const std::vector<SettingDescriptor> descriptors = build_descriptors();
+  return descriptors;
+}
+
+const SettingDescriptor* find_setting_descriptor(SettingId id) {
+  for (const SettingDescriptor& d : settings_descriptors()) {
+    if (d.id == id) {
+      return &d;
+    }
+  }
+  return nullptr;
+}
+
+const char* settings_tab_title(SettingsTab tab) {
+  return TAB_TITLES[static_cast<int>(tab)];
+}
+
+std::string format_stepper_value(const SettingDescriptor& descriptor, double value) {
+  const double scale = std::pow(10.0, descriptor.decimals);
+  double rounded = std::round(value * scale) / scale;
+  if (rounded == 0.0) {
+    rounded = 0.0;  // no "-0.0"
+  }
+  char buffer[64];
+  std::snprintf(buffer, sizeof(buffer), "%.*f", descriptor.decimals, rounded);
+  return buffer;
+}
+
+std::string SettingsSnapshot::get(SettingId id) const {
+  const auto it = values.find(id);
+  return it == values.end() ? std::string() : it->second;
+}
+
+void draw_gear_icon(SDL_Renderer* renderer, int cx, int cy, int radius, SDL_Color color) {
+  radius = std::max(radius, 4);
+  const double thickness = std::max(2.0, radius / 3.5);
+  const double ring_outer = std::max(2.5, radius * 0.62);
+  const double ring_inner = std::max(1.0, ring_outer - thickness);
+  const double pi = 3.14159265358979323846;
+  SDL_SetRenderDrawColor(renderer, color.r, color.g, color.b, color.a);
+
+  // A ring plus eight teeth (short spokes), filled pixel by pixel.
+  std::vector<SDL_Point> points;
+  points.reserve(static_cast<size_t>((2 * radius + 1) * (2 * radius + 1)) / 2);
+  for (int dy = -radius; dy <= radius; ++dy) {
+    for (int dx = -radius; dx <= radius; ++dx) {
+      const double r = std::sqrt(static_cast<double>(dx * dx + dy * dy));
+      bool on = r <= ring_outer + 0.25 && r >= ring_inner - 0.25;
+      if (!on && r > ring_outer - 1.0 && r <= radius + 0.25) {
+        const double angle = std::atan2(static_cast<double>(dy), static_cast<double>(dx));
+        const double nearest = std::round(angle / (pi / 4.0)) * (pi / 4.0);
+        on = r * std::abs(std::sin(angle - nearest)) <= thickness / 2.0;
+      }
+      if (on) {
+        points.push_back(SDL_Point{cx + dx, cy + dy});
+      }
+    }
+  }
+  if (!points.empty()) {
+    SDL_RenderDrawPoints(renderer, points.data(), static_cast<int>(points.size()));
+  }
+}
+
+SettingsDialog::SettingsDialog(SDL_Renderer* renderer, const FontSelection& font_selection) : renderer_{renderer}, font_selection_{font_selection} {
+  for (TTF_Font*& f : fonts_) {
+    f = nullptr;
+  }
+}
+
+SettingsDialog::~SettingsDialog() {
+  release_textures();
+  for (TTF_Font*& f : fonts_) {
+    if (f != nullptr) {
+      TTF_CloseFont(f);
+      f = nullptr;
+    }
+  }
+}
+
+void SettingsDialog::open() {
+  open_ = true;
+  scroll_ = 0;
+}
+
+void SettingsDialog::close() {
+  open_ = false;
+}
+
+void SettingsDialog::set_scale(float scale) {
+  scale_ = std::max(1.0F, scale);
+}
+
+void SettingsDialog::set_font_selection(const FontSelection& font_selection) {
+  font_selection_ = font_selection;
+  font_scale_built_ = 0.0F;  // rebuild_fonts() reopens every font at the next layout
+  clear_text_cache();
+}
+
+void SettingsDialog::select_tab(SettingsTab tab) {
+  if (tab != tab_) {
+    tab_ = tab;
+    scroll_ = 0;
+  }
+}
+
+std::vector<SettingChange> SettingsDialog::take_changes() {
+  std::vector<SettingChange> result;
+  result.swap(changes_);
+  return result;
+}
+
+void SettingsDialog::release_textures() {
+  clear_text_cache();
+  for (SDL_Texture*& texture : icon_textures_) {
+    if (texture != nullptr) {
+      SDL_DestroyTexture(texture);
+      texture = nullptr;
+    }
+  }
+}
+
+void SettingsDialog::clear_text_cache() {
+  for (auto& entry : text_cache_) {
+    if (entry.second.texture != nullptr) {
+      SDL_DestroyTexture(entry.second.texture);
+    }
+  }
+  text_cache_.clear();
+}
+
+int SettingsDialog::px(double logical) const {
+  return static_cast<int>(std::lround(logical * layout_.scale));
+}
+
+void SettingsDialog::rebuild_fonts(float scale) {
+  if (std::abs(scale - font_scale_built_) < 0.001F && fonts_[0] != nullptr) {
+    return;
+  }
+  const double sizes[static_cast<size_t>(Role::Count)] = {16.0, 13.0, 12.0, 11.0, 10.0};
+  const FontWeight weights[static_cast<size_t>(Role::Count)] = {FontWeight::SemiBold, FontWeight::SemiBold, FontWeight::Regular, FontWeight::Regular, FontWeight::SemiBold};
+  TTF_Font* fresh[static_cast<size_t>(Role::Count)];
+  for (size_t i = 0; i < static_cast<size_t>(Role::Count); ++i) {
+    try {
+      fresh[i] = open_interface_font_at_size(font_selection_, std::max(8, static_cast<int>(std::lround(sizes[i] * scale))), weights[i], "settings text");
+    } catch (...) {
+      for (size_t j = 0; j < i; ++j) {
+        TTF_CloseFont(fresh[j]);
+      }
+      throw;
+    }
+  }
+  clear_text_cache();
+  for (size_t i = 0; i < static_cast<size_t>(Role::Count); ++i) {
+    if (fonts_[i] != nullptr) {
+      TTF_CloseFont(fonts_[i]);
+    }
+    fonts_[i] = fresh[i];
+  }
+  font_scale_built_ = scale;
+}
+
+std::string SettingsDialog::shown_text(Role role, const std::string& text) {
+  // A custom font may lack the horizontal ellipsis: draw three dots then.
+  static const std::string ELLIPSIS = "…";
+  const size_t at = text.find(ELLIPSIS);
+  if (at == std::string::npos || (font(role) != nullptr && TTF_GlyphIsProvided32(font(role), 0x2026) != 0)) {
+    return text;
+  }
+  std::string result = text;
+  result.replace(at, ELLIPSIS.size(), "...");
+  return result;
+}
+
+int SettingsDialog::text_width(Role role, const std::string& text) {
+  int w = 0;
+  int h = 0;
+  if (font(role) != nullptr && !text.empty()) {
+    TTF_SizeUTF8(font(role), text.c_str(), &w, &h);
+  }
+  return w;
+}
+
+std::string SettingsDialog::fit_text(Role role, const std::string& text, int max_width) {
+  if (max_width <= 0 || text_width(role, text) <= max_width) {
+    return text;
+  }
+  std::string cut = text;
+  while (!cut.empty()) {
+    // drop one UTF-8 character
+    size_t last = cut.size() - 1;
+    while (last > 0 && (static_cast<unsigned char>(cut[last]) & 0xC0) == 0x80) {
+      --last;
+    }
+    cut.erase(last);
+    if (text_width(role, cut + "...") <= max_width) {
+      return cut + "...";
+    }
+  }
+  return "";
+}
+
+int SettingsDialog::draw_text(Role role, const std::string& raw_text, int x, int y, SDL_Color color, int max_width) {
+  const std::string text = fit_text(role, raw_text, max_width);
+  if (text.empty() || font(role) == nullptr) {
+    return 0;
+  }
+  char key[64];
+  std::snprintf(key, sizeof(key), "%d|%02x%02x%02x|", static_cast<int>(role), color.r, color.g, color.b);
+  const std::string cache_key = std::string(key) + text;
+  auto it = text_cache_.find(cache_key);
+  if (it == text_cache_.end()) {
+    SDL_Surface* surface = TTF_RenderUTF8_Blended(font(role), text.c_str(), color);
+    if (surface == nullptr) {
+      return 0;
+    }
+    CachedText cached;
+    cached.texture = SDL_CreateTextureFromSurface(renderer_, surface);
+    cached.w = surface->w;
+    cached.h = surface->h;
+    SDL_FreeSurface(surface);
+    if (cached.texture == nullptr) {
+      return 0;
+    }
+    SDL_SetTextureBlendMode(cached.texture, SDL_BLENDMODE_BLEND);
+    if (text_cache_.size() > 600) {
+      clear_text_cache();
+    }
+    it = text_cache_.emplace(cache_key, cached).first;
+  }
+  const SDL_Rect dst{x, y, it->second.w, it->second.h};
+  SDL_RenderCopy(renderer_, it->second.texture, nullptr, &dst);
+  return it->second.w;
+}
+
+void SettingsDialog::draw_text_centered(Role role, const std::string& text, const SDL_Rect& rect, SDL_Color color) {
+  if (font(role) == nullptr) {
+    return;
+  }
+  const int w = text_width(role, text);
+  const int h = TTF_FontHeight(font(role));
+  draw_text(role, text, rect.x + (rect.w - w) / 2, rect.y + (rect.h - h) / 2, color, rect.w);
+}
+
+SDL_Texture* SettingsDialog::icon_texture(int index) {
+  if (index < 0 || index > 3) {
+    return nullptr;
+  }
+  if (icon_textures_[index] == nullptr) {
+    SDL_Surface* surface = create_app_icon_surface(static_cast<AppIcon>(index));
+    if (surface == nullptr) {
+      return nullptr;
+    }
+    const char* previous_hint = SDL_GetHint(SDL_HINT_RENDER_SCALE_QUALITY);
+    const std::string saved_hint = previous_hint != nullptr ? previous_hint : "";
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
+    icon_textures_[index] = SDL_CreateTextureFromSurface(renderer_, surface);
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, saved_hint.empty() ? "nearest" : saved_hint.c_str());
+    SDL_FreeSurface(surface);
+    if (icon_textures_[index] != nullptr) {
+      SDL_SetTextureBlendMode(icon_textures_[index], SDL_BLENDMODE_BLEND);
+    }
+  }
+  return icon_textures_[index];
+}
+
+void SettingsDialog::fill(const SDL_Rect& rect, SDL_Color color) {
+  SDL_SetRenderDrawColor(renderer_, color.r, color.g, color.b, color.a);
+  SDL_RenderFillRect(renderer_, &rect);
+}
+
+void SettingsDialog::outline(const SDL_Rect& rect, SDL_Color color) {
+  SDL_SetRenderDrawColor(renderer_, color.r, color.g, color.b, color.a);
+  SDL_RenderDrawRect(renderer_, &rect);
+}
+
+std::string SettingsDialog::current_value(const SettingDescriptor& descriptor) const {
+  const auto it = snapshot_.values.find(descriptor.id);
+  return it != snapshot_.values.end() ? it->second : descriptor.default_value;
+}
+
+float SettingsDialog::effective_scale() {
+  compute_layout();
+  return layout_.scale;
+}
+
+SDL_Rect SettingsDialog::dialog_rect() {
+  compute_layout();
+  return layout_.dialog;
+}
+
+SDL_Rect SettingsDialog::content_rect() {
+  compute_layout();
+  return layout_.content;
+}
+
+SDL_Rect SettingsDialog::tab_rect(SettingsTab tab) {
+  compute_layout();
+  return layout_.tabs[static_cast<int>(tab)];
+}
+
+SDL_Rect SettingsDialog::close_cross_rect() {
+  compute_layout();
+  return layout_.close_cross;
+}
+
+SDL_Rect SettingsDialog::reset_button_rect() {
+  compute_layout();
+  return layout_.reset_button;
+}
+
+SDL_Rect SettingsDialog::close_button_rect() {
+  compute_layout();
+  return layout_.close_button;
+}
+
+int SettingsDialog::max_scroll() {
+  compute_layout();
+  return std::max(0, layout_.content_height - layout_.content.h);
+}
+
+bool SettingsDialog::control_rect(SettingId id, int index, SDL_Rect* rect) {
+  compute_layout();
+  for (const Item& item : layout_.items) {
+    if (item.type != Item::Type::Row || item.descriptor == nullptr || item.descriptor->id != id) {
+      continue;
+    }
+    if (index < 0 || index >= static_cast<int>(item.parts.size())) {
+      return false;
+    }
+    const SDL_Rect part = item.parts[static_cast<size_t>(index)];
+    // visible part inside the content area
+    if (part.y < layout_.content.y || part.y + part.h > layout_.content.y + layout_.content.h) {
+      return false;
+    }
+    if (rect != nullptr) {
+      *rect = part;
+    }
+    return true;
+  }
+  return false;
+}
+
+void SettingsDialog::compute_layout() {
+  int window_w = 0;
+  int window_h = 0;
+  SDL_GetRendererOutputSize(renderer_, &window_w, &window_h);
+  window_w = std::max(window_w, 1);
+  window_h = std::max(window_h, 1);
+
+  const float fit = std::min(static_cast<float>(window_w - 2 * SCREEN_MARGIN) / static_cast<float>(DIALOG_W), static_cast<float>(window_h - 2 * SCREEN_MARGIN) / static_cast<float>(DIALOG_H));
+  const float scale = std::max(0.5F, std::min(scale_, fit));
+  rebuild_fonts(scale);
+
+  Layout& L = layout_;
+  L.window_w = window_w;
+  L.window_h = window_h;
+  L.scale = scale;
+
+  const int dialog_w = std::max(120, std::min(px(DIALOG_W), window_w - 2 * SCREEN_MARGIN));
+  const int dialog_h = std::max(120, std::min(px(DIALOG_H), window_h - 2 * SCREEN_MARGIN));
+  L.dialog = {(window_w - dialog_w) / 2, (window_h - dialog_h) / 2, dialog_w, dialog_h};
+  L.header = {L.dialog.x, L.dialog.y, dialog_w, px(HEADER_H)};
+  const int cross = px(28);
+  L.close_cross = {L.dialog.x + dialog_w - px(14) - cross, L.dialog.y + (px(HEADER_H) - cross) / 2, cross, cross};
+  L.footer = {L.dialog.x, L.dialog.y + dialog_h - px(FOOTER_H), dialog_w, px(FOOTER_H)};
+  L.tab_column = {L.dialog.x, L.dialog.y + px(HEADER_H), px(TAB_COLUMN_W), dialog_h - px(HEADER_H) - px(FOOTER_H)};
+  for (int i = 0; i < SETTINGS_TAB_COUNT; ++i) {
+    L.tabs[i] = {L.tab_column.x, L.tab_column.y + px(8) + i * px(36), L.tab_column.w, px(36)};
+  }
+  L.content = {L.tab_column.x + L.tab_column.w, L.tab_column.y, dialog_w - L.tab_column.w, L.tab_column.h};
+
+  // Footer: legend on the left, buttons on the right.
+  const int badge_w = std::max(text_width(Role::Tiny, "Restart"), text_width(Role::Tiny, "Live")) + px(16);
+  const int badge_h = px(20);
+  const int footer_mid = L.footer.y + L.footer.h / 2;
+  L.legend_live = {L.dialog.x + px(20), footer_mid - badge_h / 2, badge_w, badge_h};
+  const int live_text_w = text_width(Role::Hint, "applies now");
+  L.legend_restart = {L.legend_live.x + badge_w + px(8) + live_text_w + px(24), footer_mid - badge_h / 2, badge_w, badge_h};
+  const int button_h = px(28);
+  const int close_w = text_width(Role::Control, "Close (Esc)") + px(28);
+  const int reset_w = text_width(Role::Control, "Reset this tab") + px(28);
+  L.close_button = {L.dialog.x + dialog_w - px(20) - close_w, footer_mid - button_h / 2, close_w, button_h};
+  L.reset_button = {L.close_button.x - px(10) - reset_w, footer_mid - button_h / 2, reset_w, button_h};
+
+  // Content items, first with y relative to the top of the scrolled content.
+  L.items.clear();
+  const int x0 = L.content.x + px(24);
+  const int x1 = L.content.x + L.content.w - px(24);
+  int y = px(8);
+  std::string last_section;
+  auto add_section = [&](const std::string& title) {
+    Item item;
+    item.type = Item::Type::Section;
+    item.text = title;
+    item.rect = {x0, y, x1 - x0, px(SECTION_H)};
+    y += px(SECTION_H);
+    L.items.push_back(item);
+  };
+  auto add_note = [&](const std::string& text) {
+    Item item;
+    item.type = Item::Type::Note;
+    item.text = text;
+    item.rect = {x0, y, x1 - x0, px(NOTE_H)};
+    y += px(NOTE_H);
+    L.items.push_back(item);
+  };
+
+  for (const SettingDescriptor& d : settings_descriptors()) {
+    if (d.tab != tab_) {
+      continue;
+    }
+    if (d.section != last_section) {
+      add_section(d.section);
+      last_section = d.section;
+    }
+    Item item;
+    item.type = Item::Type::Row;
+    item.descriptor = &d;
+    item.rect = {x0, y, x1 - x0, px(ROW_H)};
+    y += px(ROW_H);
+
+    const int control_h = px(28);
+    const int row_mid = item.rect.y + item.rect.h / 2;
+    item.badge = {x1 - badge_w, row_mid - badge_h / 2, badge_w, badge_h};
+    const int control_right = item.badge.x - px(14);
+    int control_left = control_right;
+
+    switch (d.kind) {
+      case SettingKind::Choice: {
+        std::vector<int> widths;
+        int total = 0;
+        for (const std::string& label : d.choices) {
+          const int w = std::max(px(52), text_width(Role::Control, shown_text(Role::Control, label)) + px(24));
+          widths.push_back(w);
+          total += w;
+        }
+        total -= px(1) * static_cast<int>(d.choices.size() > 0 ? d.choices.size() - 1 : 0);
+        int x = control_right - total;
+        control_left = x;
+        for (const int w : widths) {
+          item.parts.push_back({x, row_mid - control_h / 2, w, control_h});
+          x += w - px(1);
+        }
+        break;
+      }
+      case SettingKind::IconChoice: {
+        const int box = px(36);
+        const int gap = px(6);
+        const int total = static_cast<int>(d.choices.size()) * box + static_cast<int>(d.choices.size() - 1) * gap;
+        int x = control_right - total;
+        control_left = x;
+        for (size_t i = 0; i < d.choices.size(); ++i) {
+          item.parts.push_back({x, row_mid - box / 2, box, box});
+          x += box + gap;
+        }
+        break;
+      }
+      case SettingKind::Toggle: {
+        const int w = px(38);
+        const int h = px(22);
+        item.parts.push_back({control_right - w, row_mid - h / 2, w, h});
+        control_left = control_right - w;
+        break;
+      }
+      case SettingKind::Stepper: {
+        const int button = px(28);
+        const int value_w = std::max(text_width(Role::Control, format_stepper_value(d, d.min_value) + d.unit), text_width(Role::Control, format_stepper_value(d, d.max_value) + d.unit)) + px(20);
+        const int plus_x = control_right - button;
+        const int value_x = plus_x - value_w + px(1);
+        const int minus_x = value_x - button + px(1);
+        item.parts.push_back({minus_x, row_mid - control_h / 2, button, control_h});
+        item.parts.push_back({value_x, row_mid - control_h / 2, value_w, control_h});
+        item.parts.push_back({plus_x, row_mid - control_h / 2, button, control_h});
+        control_left = minus_x;
+        break;
+      }
+      case SettingKind::Button:
+        break;
+    }
+    item.label_area = {x0, item.rect.y, std::max(px(40), control_left - px(16) - x0), item.rect.h};
+    L.items.push_back(item);
+  }
+
+  if (tab_ == SettingsTab::Performance) {
+    add_section("FRAME BUFFER AND DECODING");
+    add_note("Coming in a later version");
+  } else if (tab_ == SettingsTab::Windows) {
+    add_section("EXPLORER MENU");
+    add_note("Coming in a later version");
+  } else if (tab_ == SettingsTab::About) {
+    add_section("ABOUT");
+    add_note("Coming in a later version");
+  }
+  y += px(12);
+  L.content_height = y;
+
+  clamp_scroll();
+  const int dy = L.content.y - scroll_;
+  for (Item& item : L.items) {
+    item.rect.y += dy;
+    item.label_area.y += dy;
+    item.badge.y += dy;
+    for (SDL_Rect& part : item.parts) {
+      part.y += dy;
+    }
+  }
+}
+
+void SettingsDialog::clamp_scroll() {
+  const int max_scroll = std::max(0, layout_.content_height - layout_.content.h);
+  scroll_ = std::max(0, std::min(scroll_, max_scroll));
+}
+
+void SettingsDialog::scroll_by(int pixels) {
+  compute_layout();
+  scroll_ += pixels;
+  clamp_scroll();
+}
+
+void SettingsDialog::draw_badge(const SDL_Rect& rect, bool live) {
+  fill(rect, live ? LIVE_BG_COLOR : RESTART_BG_COLOR);
+  draw_text_centered(Role::Tiny, live ? "Live" : "Restart", rect, live ? LIVE_TEXT_COLOR : RESTART_TEXT_COLOR);
+}
+
+void SettingsDialog::draw_item(const Item& item) {
+  if (item.type == Item::Type::Section) {
+    const int h = font(Role::Tiny) != nullptr ? TTF_FontHeight(font(Role::Tiny)) : px(10);
+    draw_text(Role::Tiny, item.text, item.rect.x, item.rect.y + item.rect.h - h - px(5), HINT_COLOR, item.rect.w);
+    return;
+  }
+  if (item.type == Item::Type::Note) {
+    const int h = TTF_FontHeight(font(Role::Hint));
+    draw_text(Role::Hint, item.text, item.rect.x, item.rect.y + (item.rect.h - h) / 2, DISABLED_TEXT_COLOR, item.rect.w);
+    return;
+  }
+
+  const SettingDescriptor& d = *item.descriptor;
+  const std::string value = current_value(d);
+
+  // separator under the row
+  fill({item.rect.x, item.rect.y + item.rect.h - 1, item.rect.w, 1}, SEPARATOR_COLOR);
+
+  const int label_h = TTF_FontHeight(font(Role::Label));
+  const int hint_h = TTF_FontHeight(font(Role::Hint));
+  const int text_block = label_h + px(3) + hint_h;
+  const int text_y = item.rect.y + (item.rect.h - text_block) / 2;
+  draw_text(Role::Label, d.label, item.label_area.x, text_y, LABEL_COLOR, item.label_area.w);
+  const auto hint_override = snapshot_.hints.find(d.id);
+  draw_text(Role::Hint, hint_override != snapshot_.hints.end() ? hint_override->second : d.hint, item.label_area.x, text_y + label_h + px(3), HINT_COLOR, item.label_area.w);
+
+  switch (d.kind) {
+    case SettingKind::Choice: {
+      for (size_t i = 0; i < item.parts.size(); ++i) {
+        const SDL_Rect& r = item.parts[i];
+        const bool current = d.choice_values[i] == value;
+        const bool hovered = inside(r, mouse_x_, mouse_y_);
+        fill(r, current ? CURRENT_BG_COLOR : (hovered ? CHOICE_HOVER_COLOR : CHOICE_BG_COLOR));
+        outline(r, current ? CURRENT_BORDER_COLOR : CHOICE_BORDER_COLOR);
+        draw_text_centered(Role::Control, shown_text(Role::Control, d.choices[i]), r, current ? AMBER_TEXT_COLOR : CHOICE_TEXT_COLOR);
+      }
+      break;
+    }
+    case SettingKind::IconChoice: {
+      for (size_t i = 0; i < item.parts.size(); ++i) {
+        const SDL_Rect& r = item.parts[i];
+        const bool current = d.choice_values[i] == value;
+        const bool hovered = inside(r, mouse_x_, mouse_y_);
+        fill(r, current ? CURRENT_BG_COLOR : (hovered ? CHOICE_HOVER_COLOR : CHOICE_BG_COLOR));
+        outline(r, current ? CURRENT_BORDER_COLOR : CHOICE_BORDER_COLOR);
+        if (current) {
+          const SDL_Rect inner{r.x + 1, r.y + 1, r.w - 2, r.h - 2};
+          outline(inner, CURRENT_BORDER_COLOR);
+        }
+        SDL_Texture* texture = icon_texture(static_cast<int>(i));
+        if (texture != nullptr) {
+          const int size = px(28);
+          const SDL_Rect dst{r.x + (r.w - size) / 2, r.y + (r.h - size) / 2, size, size};
+          SDL_RenderCopy(renderer_, texture, nullptr, &dst);
+        }
+      }
+      break;
+    }
+    case SettingKind::Toggle: {
+      const SDL_Rect& r = item.parts[0];
+      const bool on = value == "on";
+      fill(r, on ? SWITCH_ON_COLOR : SWITCH_OFF_COLOR);
+      const int pad = px(3);
+      const int knob_w = r.h - 2 * pad;
+      const SDL_Rect knob{on ? r.x + r.w - pad - knob_w : r.x + pad, r.y + pad, knob_w, knob_w};
+      fill(knob, KNOB_COLOR);
+      break;
+    }
+    case SettingKind::Stepper: {
+      const double number = std::strtod(value.c_str(), nullptr);
+      const bool at_min = number <= d.min_value + 1e-9;
+      const bool at_max = number >= d.max_value - 1e-9;
+      const SDL_Rect& minus = item.parts[0];
+      const SDL_Rect& box = item.parts[1];
+      const SDL_Rect& plus = item.parts[2];
+      fill(minus, !at_min && inside(minus, mouse_x_, mouse_y_) ? CHOICE_HOVER_COLOR : CHOICE_BG_COLOR);
+      outline(minus, CHOICE_BORDER_COLOR);
+      draw_text_centered(Role::Label, "-", minus, at_min ? DISABLED_TEXT_COLOR : CHOICE_TEXT_COLOR);
+      fill(box, FOOTER_COLOR);
+      outline(box, CHOICE_BORDER_COLOR);
+      draw_text_centered(Role::Control, format_stepper_value(d, number) + d.unit, box, LABEL_COLOR);
+      fill(plus, !at_max && inside(plus, mouse_x_, mouse_y_) ? CHOICE_HOVER_COLOR : CHOICE_BG_COLOR);
+      outline(plus, CHOICE_BORDER_COLOR);
+      draw_text_centered(Role::Label, "+", plus, at_max ? DISABLED_TEXT_COLOR : CHOICE_TEXT_COLOR);
+      break;
+    }
+    case SettingKind::Button:
+      break;
+  }
+  draw_badge(item.badge, d.live);
+}
+
+void SettingsDialog::render(const SettingsSnapshot& snapshot) {
+  snapshot_ = snapshot;
+  if (!open_ || renderer_ == nullptr) {
+    return;
+  }
+  compute_layout();
+  const Layout& L = layout_;
+
+  SDL_BlendMode previous_blend = SDL_BLENDMODE_NONE;
+  SDL_GetRenderDrawBlendMode(renderer_, &previous_blend);
+  const SDL_bool had_clip = SDL_RenderIsClipEnabled(renderer_);
+  SDL_Rect previous_clip{0, 0, 0, 0};
+  if (had_clip == SDL_TRUE) {
+    SDL_RenderGetClipRect(renderer_, &previous_clip);
+  }
+  SDL_RenderSetClipRect(renderer_, nullptr);
+  SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
+
+  fill({0, 0, L.window_w, L.window_h}, OVERLAY_COLOR);
+
+  // panel
+  fill(L.dialog, PANEL_COLOR);
+
+  // header
+  fill(L.header, HEADER_COLOR);
+  fill({L.header.x, L.header.y + L.header.h - 1, L.header.w, 1}, PANEL_BORDER_COLOR);
+  {
+    const int h = TTF_FontHeight(font(Role::Title));
+    draw_text(Role::Title, "Settings", L.header.x + px(20), L.header.y + (L.header.h - h) / 2, LABEL_COLOR, L.header.w - px(80));
+    const bool hovered = inside(L.close_cross, mouse_x_, mouse_y_);
+    if (hovered) {
+      fill(L.close_cross, PANEL_BORDER_COLOR);
+    }
+    const int inset = px(9);
+    const SDL_Rect c = L.close_cross;
+    SDL_SetRenderDrawColor(renderer_, LABEL_COLOR.r, LABEL_COLOR.g, LABEL_COLOR.b, 255);
+    for (int k = 0; k < std::max(2, px(1.5)); ++k) {
+      SDL_RenderDrawLine(renderer_, c.x + inset + k, c.y + inset, c.x + c.w - inset - 1 + k, c.y + c.h - inset - 1);
+      SDL_RenderDrawLine(renderer_, c.x + c.w - inset - 1 + k, c.y + inset, c.x + inset + k, c.y + c.h - inset - 1);
+    }
+  }
+
+  // tab column
+  fill(L.tab_column, TAB_COLUMN_COLOR);
+  fill({L.tab_column.x + L.tab_column.w - 1, L.tab_column.y, 1, L.tab_column.h}, SEPARATOR_COLOR);
+  for (int i = 0; i < SETTINGS_TAB_COUNT; ++i) {
+    const SDL_Rect& r = L.tabs[i];
+    const bool selected = static_cast<int>(tab_) == i;
+    if (selected) {
+      fill(r, TAB_SELECTED_COLOR);
+      fill({r.x, r.y, px(3), r.h}, CURRENT_BORDER_COLOR);
+    } else if (inside(r, mouse_x_, mouse_y_)) {
+      fill(r, TAB_HOVER_COLOR);
+    }
+    const int h = TTF_FontHeight(font(Role::Label));
+    draw_text(Role::Label, TAB_TITLES[i], r.x + px(14), r.y + (r.h - h) / 2, selected ? AMBER_TEXT_COLOR : TAB_TEXT_COLOR, r.w - px(18));
+  }
+
+  // content, clipped
+  {
+    SDL_Rect clip = L.content;
+    SDL_RenderSetClipRect(renderer_, &clip);
+    for (const Item& item : L.items) {
+      if (item.rect.y + item.rect.h < L.content.y || item.rect.y > L.content.y + L.content.h) {
+        continue;
+      }
+      draw_item(item);
+    }
+    if (L.content_height > L.content.h) {
+      const int track_w = px(4);
+      const SDL_Rect track{L.content.x + L.content.w - px(10), L.content.y + px(6), track_w, L.content.h - px(12)};
+      fill(track, SEPARATOR_COLOR);
+      const double visible = static_cast<double>(L.content.h) / static_cast<double>(L.content_height);
+      const int thumb_h = std::max(px(24), static_cast<int>(std::lround(track.h * visible)));
+      const int range = std::max(1, L.content_height - L.content.h);
+      const int thumb_y = track.y + static_cast<int>(std::lround(static_cast<double>(track.h - thumb_h) * static_cast<double>(scroll_) / static_cast<double>(range)));
+      fill({track.x, thumb_y, track_w, thumb_h}, PANEL_BORDER_COLOR);
+    }
+    SDL_RenderSetClipRect(renderer_, nullptr);
+  }
+
+  // footer
+  fill(L.footer, FOOTER_COLOR);
+  fill({L.footer.x, L.footer.y, L.footer.w, 1}, PANEL_BORDER_COLOR);
+  draw_badge(L.legend_live, true);
+  draw_badge(L.legend_restart, false);
+  {
+    const int h = TTF_FontHeight(font(Role::Hint));
+    draw_text(Role::Hint, "applies now", L.legend_live.x + L.legend_live.w + px(8), L.legend_live.y + (L.legend_live.h - h) / 2, HINT_COLOR);
+    draw_text(Role::Hint, "next launch", L.legend_restart.x + L.legend_restart.w + px(8), L.legend_restart.y + (L.legend_restart.h - h) / 2, HINT_COLOR);
+    for (int i = 0; i < 2; ++i) {
+      const SDL_Rect& r = i == 0 ? L.reset_button : L.close_button;
+      fill(r, inside(r, mouse_x_, mouse_y_) ? CHOICE_HOVER_COLOR : CHOICE_BG_COLOR);
+      outline(r, CHOICE_BORDER_COLOR);
+      draw_text_centered(Role::Control, i == 0 ? "Reset this tab" : "Close (Esc)", r, CHOICE_TEXT_COLOR);
+    }
+  }
+
+  // outline of the dialog last, over the edges of header, tabs and footer
+  outline(L.dialog, PANEL_BORDER_COLOR);
+
+  if (had_clip == SDL_TRUE) {
+    SDL_RenderSetClipRect(renderer_, &previous_clip);
+  }
+  SDL_SetRenderDrawBlendMode(renderer_, previous_blend);
+}
+
+void SettingsDialog::emit(const SettingDescriptor& descriptor, const std::string& value, bool reset) {
+  changes_.push_back(SettingChange{descriptor.id, descriptor.key, value, reset});
+}
+
+void SettingsDialog::reset_current_tab() {
+  for (const SettingDescriptor& d : settings_descriptors()) {
+    if (d.tab == tab_) {
+      emit(d, d.default_value, true);
+    }
+  }
+}
+
+bool SettingsDialog::click_item(const Item& item, int x, int y) {
+  if (item.type != Item::Type::Row || item.descriptor == nullptr) {
+    return false;
+  }
+  const SettingDescriptor& d = *item.descriptor;
+  const std::string value = current_value(d);
+  switch (d.kind) {
+    case SettingKind::Choice:
+    case SettingKind::IconChoice:
+      for (size_t i = 0; i < item.parts.size(); ++i) {
+        if (inside(item.parts[i], x, y)) {
+          if (d.choice_values[i] != value || d.choice_values[i] == d.reselect_value) {
+            emit(d, d.choice_values[i]);
+          }
+          return true;
+        }
+      }
+      return false;
+    case SettingKind::Toggle: {
+      SDL_Rect hit = item.parts[0];
+      hit.x -= px(4);
+      hit.y -= px(4);
+      hit.w += px(8);
+      hit.h += px(8);
+      if (inside(hit, x, y)) {
+        emit(d, value == "on" ? "off" : "on");
+        return true;
+      }
+      return false;
+    }
+    case SettingKind::Stepper: {
+      int direction = 0;
+      if (inside(item.parts[0], x, y)) {
+        direction = -1;
+      } else if (inside(item.parts[2], x, y)) {
+        direction = 1;
+      } else {
+        return false;
+      }
+      const double current = std::strtod(value.c_str(), nullptr);
+      double next = current + direction * d.step;
+      if (d.skip_zero && std::abs(next) < d.step / 2.0) {
+        next = direction * d.step;
+      }
+      next = std::max(d.min_value, std::min(d.max_value, next));
+      const std::string text = format_stepper_value(d, next);
+      if (text != format_stepper_value(d, current)) {
+        emit(d, text);
+      }
+      return true;
+    }
+    case SettingKind::Button:
+      return false;
+  }
+  return false;
+}
+
+bool SettingsDialog::handle_click(int x, int y) {
+  compute_layout();
+  const Layout& L = layout_;
+  if (inside(L.close_cross, x, y) || inside(L.close_button, x, y)) {
+    close();
+    return true;
+  }
+  if (inside(L.reset_button, x, y)) {
+    reset_current_tab();
+    return true;
+  }
+  for (int i = 0; i < SETTINGS_TAB_COUNT; ++i) {
+    if (inside(L.tabs[i], x, y)) {
+      select_tab(static_cast<SettingsTab>(i));
+      return true;
+    }
+  }
+  if (inside(L.content, x, y)) {
+    for (const Item& item : L.items) {
+      if (click_item(item, x, y)) {
+        return true;
+      }
+    }
+  }
+  return true;  // a click anywhere else is swallowed: the dialog is modal
+}
+
+bool SettingsDialog::handle_event(const SDL_Event& event) {
+  if (!open_) {
+    return false;
+  }
+  switch (event.type) {
+    case SDL_MOUSEMOTION:
+      mouse_x_ = event.motion.x;
+      mouse_y_ = event.motion.y;
+      return true;
+    case SDL_MOUSEBUTTONDOWN:
+      mouse_x_ = event.button.x;
+      mouse_y_ = event.button.y;
+      if (event.button.button == SDL_BUTTON_LEFT) {
+        return handle_click(event.button.x, event.button.y);
+      }
+      return true;
+    case SDL_MOUSEWHEEL: {
+      compute_layout();
+      if (layout_.content_height > layout_.content.h && event.wheel.y != 0) {
+        const int direction = event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -1 : 1;
+        scroll_by(-direction * event.wheel.y * px(ROW_H));
+      }
+      return true;
+    }
+    case SDL_KEYDOWN: {
+      compute_layout();
+      switch (event.key.keysym.sym) {
+        case SDLK_ESCAPE:
+          close();
+          break;
+        case SDLK_UP:
+          scroll_by(-px(ROW_H / 2));
+          break;
+        case SDLK_DOWN:
+          scroll_by(px(ROW_H / 2));
+          break;
+        case SDLK_PAGEUP:
+          scroll_by(-layout_.content.h * 9 / 10);
+          break;
+        case SDLK_PAGEDOWN:
+          scroll_by(layout_.content.h * 9 / 10);
+          break;
+        case SDLK_HOME:
+          scroll_by(-layout_.content_height);
+          break;
+        case SDLK_END:
+          scroll_by(layout_.content_height);
+          break;
+        default:
+          break;
+      }
+      return true;
+    }
+    default:
+      return false;
+  }
+}

@@ -1,6 +1,7 @@
 #include "demuxer.h"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include "ffmpeg.h"
@@ -95,6 +96,121 @@ int Demuxer::video_stream_index() const {
   return video_stream_index_;
 }
 
+bool Demuxer::has_video_stream_packet_side_data(AVPacketSideDataType type) const {
+  AVStream* stream = format_context_->streams[video_stream_index_];
+
+  if (stream == nullptr) {
+    return false;
+  }
+
+#if LIBAVFORMAT_VERSION_MAJOR >= 62
+  return av_packet_side_data_get(stream->codecpar->coded_side_data, stream->codecpar->nb_coded_side_data, type) != nullptr;
+#else
+  return av_stream_get_side_data(stream, type, nullptr) != nullptr;
+#endif
+}
+
+bool Demuxer::get_content_light_metadata(unsigned* max_cll, unsigned* max_fall) const {
+  if (max_cll != nullptr) {
+    *max_cll = 0;
+  }
+  if (max_fall != nullptr) {
+    *max_fall = 0;
+  }
+
+  AVStream* stream = format_context_->streams[video_stream_index_];
+
+  if (stream == nullptr) {
+    return false;
+  }
+
+#if LIBAVFORMAT_VERSION_MAJOR >= 62
+  const AVPacketSideData* side_data = av_packet_side_data_get(stream->codecpar->coded_side_data, stream->codecpar->nb_coded_side_data, AV_PKT_DATA_CONTENT_LIGHT_LEVEL);
+
+  if (side_data == nullptr || side_data->data == nullptr || side_data->size < int(sizeof(AVContentLightMetadata))) {
+    return false;
+  }
+
+  const auto* cll_metadata = reinterpret_cast<const AVContentLightMetadata*>(side_data->data);
+#else
+  size_t side_data_size = 0;
+  const uint8_t* side_data = av_stream_get_side_data(stream, AV_PKT_DATA_CONTENT_LIGHT_LEVEL, &side_data_size);
+
+  if (side_data == nullptr || side_data_size < sizeof(AVContentLightMetadata)) {
+    return false;
+  }
+
+  const auto* cll_metadata = reinterpret_cast<const AVContentLightMetadata*>(side_data);
+#endif
+
+  if (max_cll != nullptr) {
+    *max_cll = cll_metadata->MaxCLL;
+  }
+  if (max_fall != nullptr) {
+    *max_fall = cll_metadata->MaxFALL;
+  }
+
+  return cll_metadata->MaxCLL > 0 || cll_metadata->MaxFALL > 0;
+}
+
+bool Demuxer::has_dolby_vision_enhancement_layer() const {
+  AVStream* stream = format_context_->streams[video_stream_index_];
+
+  if (stream == nullptr) {
+    return false;
+  }
+
+#if LIBAVFORMAT_VERSION_MAJOR >= 62
+  const AVPacketSideData* side_data = av_packet_side_data_get(stream->codecpar->coded_side_data, stream->codecpar->nb_coded_side_data, AV_PKT_DATA_DOVI_CONF);
+
+  if (side_data == nullptr || side_data->data == nullptr || side_data->size < int(sizeof(AVDOVIDecoderConfigurationRecord))) {
+    return false;
+  }
+
+  const auto* dovi_config = reinterpret_cast<const AVDOVIDecoderConfigurationRecord*>(side_data->data);
+#else
+  size_t side_data_size = 0;
+  const uint8_t* side_data = av_stream_get_side_data(stream, AV_PKT_DATA_DOVI_CONF, &side_data_size);
+
+  if (side_data == nullptr || side_data_size < sizeof(AVDOVIDecoderConfigurationRecord)) {
+    return false;
+  }
+
+  const auto* dovi_config = reinterpret_cast<const AVDOVIDecoderConfigurationRecord*>(side_data);
+#endif
+
+  return dovi_config->el_present_flag != 0;
+}
+
+int Demuxer::dolby_vision_profile() const {
+  AVStream* stream = format_context_->streams[video_stream_index_];
+
+  if (stream == nullptr) {
+    return -1;
+  }
+
+#if LIBAVFORMAT_VERSION_MAJOR >= 62
+  const AVPacketSideData* side_data = av_packet_side_data_get(stream->codecpar->coded_side_data, stream->codecpar->nb_coded_side_data, AV_PKT_DATA_DOVI_CONF);
+
+  if (side_data == nullptr || side_data->data == nullptr || side_data->size < int(sizeof(AVDOVIDecoderConfigurationRecord))) {
+    return -1;
+  }
+
+  const auto* dovi_config = reinterpret_cast<const AVDOVIDecoderConfigurationRecord*>(side_data->data);
+#else
+  size_t side_data_size = 0;
+  const uint8_t* side_data = av_stream_get_side_data(stream, AV_PKT_DATA_DOVI_CONF, &side_data_size);
+
+  if (side_data == nullptr || side_data_size < sizeof(AVDOVIDecoderConfigurationRecord)) {
+    return -1;
+  }
+
+  const auto* dovi_config = reinterpret_cast<const AVDOVIDecoderConfigurationRecord*>(side_data);
+#endif
+
+  return dovi_config->dv_profile;
+}
+
 AVRational Demuxer::time_base() const {
   return format_context_->streams[video_stream_index_]->time_base;
 }
@@ -156,7 +272,9 @@ AVRational Demuxer::sample_aspect_ratio(AVFrame* frame) const {
 }
 
 bool Demuxer::operator()(AVPacket& packet) {
+  std::lock_guard<std::mutex> lock(index_mutex_);
   if (seek_packet_.data != nullptr) {
+    // first video packet read by seek() to verify the landing (upstream #184); handed out instead of being read twice
     av_packet_move_ref(&packet, &seek_packet_);
     return true;
   }
@@ -165,21 +283,55 @@ bool Demuxer::operator()(AVPacket& packet) {
 
 bool Demuxer::seek(const float position, const bool backward) {
   ScopedLogSide scoped_log_side(get_side());
+  std::lock_guard<std::mutex> lock(index_mutex_);
 
+  av_packet_unref(&seek_packet_);
+
+  AVStream* stream = format_context_->streams[video_stream_index_];
+  const int64_t seek_target = av_rescale_q(static_cast<int64_t>(static_cast<double>(position) * AV_TIME_BASE), AV_TIME_BASE_Q, stream->time_base);
+  const int flags = backward ? AVSEEK_FLAG_BACKWARD : 0;
+
+  const int64_t min_ts = backward ? std::numeric_limits<int64_t>::min() : seek_target;
+  const int64_t max_ts = backward ? seek_target : std::numeric_limits<int64_t>::max();
+
+  // Fork fast path: one stream-level seek bounded on the requested side.
+  bool sought = avformat_seek_file(format_context_, video_stream_index_, min_ts, seek_target, max_ts, flags) >= 0;
+  if (!sought) {
+    sought = av_seek_frame(format_context_, video_stream_index_, seek_target, flags) >= 0;
+  }
+  if (!keyframe_navigation_seekable_) {
+    return sought;
+  }
+
+  // Upstream #184: some demuxers (MPEG-TS in particular) land on a dependent packet. Read the first video packet; when it
+  // is a keyframe keep it for operator() (no extra I/O on the normal path), otherwise fall back to the verified search.
+  if (sought) {
+    while (av_read_frame(format_context_, &seek_packet_) >= 0) {
+      if (seek_packet_.stream_index != video_stream_index_) {
+        av_packet_unref(&seek_packet_);
+        continue;
+      }
+      if ((seek_packet_.flags & AV_PKT_FLAG_KEY) != 0) {
+        return true;
+      }
+      av_packet_unref(&seek_packet_);
+      break;
+    }
+  }
+  return verified_keyframe_seek(position, backward);
+}
+
+// Upstream's (#184) keyframe-verified seek, used only when the fast path did not land on a video keyframe.
+// Caller holds index_mutex_.
+bool Demuxer::verified_keyframe_seek(const float position, const bool backward) {
   av_packet_unref(&seek_packet_);
 
   const int64_t seek_target = static_cast<int64_t>(static_cast<double>(position) * AV_TIME_BASE);
   const int flags = backward ? AVSEEK_FLAG_BACKWARD : 0;
 
-  if (!keyframe_navigation_seekable_) {
-    return av_seek_frame(format_context_, -1, seek_target, flags) >= 0;
-  }
-
   const int64_t earliest = std::min(video_start_time(), container_start_time()) - AV_TIME_BASE;
   const int64_t tolerance = std::max<int64_t>(1000, static_cast<int64_t>((std::nextafter(position, std::numeric_limits<float>::max()) - position) * AV_TIME_BASE));
 
-  // Keep normal keyframe seeks on the fast path. Some demuxers can land
-  // on dependent packets despite not being asked to seek with AVSEEK_FLAG_ANY.
   int64_t step = AV_TIME_BASE / 8;
 
   if (!backward) {
@@ -223,12 +375,99 @@ bool Demuxer::seek(const float position, const bool backward) {
       return false;
     }
 
-    // Search earlier only when needed. A keyframe's DTS may precede its PTS,
-    // so a forward seek that misses the target may also need a small backoff.
     retry = true;
     candidate = std::max(earliest, seek_target - step);
     step *= 2;
   }
+}
+
+int Demuxer::keyframe_index_count() const {
+  std::lock_guard<std::mutex> lock(index_mutex_);
+  AVStream* stream = format_context_->streams[video_stream_index_];
+  if (stream == nullptr) {
+    return 0;
+  }
+
+  const int entry_count = avformat_index_get_entries_count(stream);
+  int keyframe_count = 0;
+  for (int i = 0; i < entry_count; ++i) {
+    const AVIndexEntry* entry = avformat_index_get_entry(stream, i);
+    if (entry != nullptr && (entry->flags & AVINDEX_KEYFRAME) != 0) {
+      keyframe_count++;
+    }
+  }
+
+  return keyframe_count;
+}
+
+int Demuxer::prime_keyframe_index() {
+  const int64_t stream_duration = duration();
+  if (stream_duration <= AV_TIME_BASE) {
+    return keyframe_index_count();
+  }
+
+  const int64_t start_time_us = container_start_time();
+  const int64_t end_position_us = std::max<int64_t>(0, start_time_us + stream_duration - AV_TIME_BASE);
+  const float end_position = static_cast<float>(end_position_us * AV_TIME_TO_SEC);
+  const float start_position = static_cast<float>(std::max<int64_t>(0, start_time_us) * AV_TIME_TO_SEC);
+
+  seek(end_position, true);
+  seek(start_position, true);
+  keyframe_index_primed_ = true;
+
+  return keyframe_index_count();
+}
+
+bool Demuxer::has_complete_keyframe_index() const {
+  std::lock_guard<std::mutex> lock(index_mutex_);
+  AVStream* stream = format_context_->streams[video_stream_index_];
+  if (!keyframe_index_primed_ || stream == nullptr || avformat_index_get_entries_count(stream) <= 0) {
+    return false;
+  }
+
+  const std::string name = format_context_->iformat->name;
+  return name.find("matroska") != std::string::npos || name.find("mov") != std::string::npos || name == "avi";
+}
+
+bool Demuxer::indexed_keyframe_position(const float position, const bool backward, float* keyframe_position) const {
+  if (keyframe_position == nullptr) {
+    return false;
+  }
+
+  // MPEG-TS/PS style demuxers (discontinuous timestamps, no index of their own) fill the index while seeking with
+  // entries that are flagged as keyframes but are merely packets with a timestamp: they cannot place a keyframe.
+  if (format_context_->iformat != nullptr && (format_context_->iformat->flags & AVFMT_TS_DISCONT) != 0) {
+    return false;
+  }
+
+  std::lock_guard<std::mutex> lock(index_mutex_);
+  AVStream* stream = format_context_->streams[video_stream_index_];
+  if (stream == nullptr || avformat_index_get_entries_count(stream) <= 0) {
+    return false;
+  }
+
+  const int64_t seek_target = av_rescale_q(static_cast<int64_t>(static_cast<double>(position) * AV_TIME_BASE), AV_TIME_BASE_Q, stream->time_base);
+  const int flags = backward ? AVSEEK_FLAG_BACKWARD : 0;
+  const AVIndexEntry* entry = avformat_index_get_entry_from_timestamp(stream, seek_target, flags);
+  if (entry == nullptr || (entry->flags & AVINDEX_KEYFRAME) == 0 || entry->timestamp == AV_NOPTS_VALUE) {
+    return false;
+  }
+
+  *keyframe_position = static_cast<float>(av_rescale_q(entry->timestamp, stream->time_base, AV_TIME_BASE_Q) * AV_TIME_TO_SEC);
+  return true;
+}
+
+float Demuxer::index_presentation_offset_seconds() const {
+  if (format_context_ == nullptr || format_context_->iformat == nullptr || format_context_->iformat->name == nullptr || std::strncmp(format_context_->iformat->name, "mov", 3) != 0) {
+    return 0.0F;
+  }
+  const AVStream* stream = format_context_->streams[video_stream_index_];
+  const int delay = stream->codecpar != nullptr ? stream->codecpar->video_delay : 0;
+  const AVRational fps = guess_frame_rate();
+  if (delay <= 0 || fps.num <= 0 || fps.den <= 0) {
+    return 0.0F;
+  }
+  return static_cast<float>(delay * av_q2d(av_inv_q(fps)));
 }
 
 bool Demuxer::seek_keyframe_owner(const float key_demuxer_seconds) {
@@ -299,6 +538,9 @@ bool Demuxer::probe_context_matches_live() const {
   if (probe_format_context_ == nullptr || format_context_ == nullptr || probe_video_stream_index_ < 0) {
     return false;
   }
+
+  // the live context is read by the demultiplexer thread at the same time
+  std::lock_guard<std::mutex> lock(index_mutex_);
 
   const AVStream* live = format_context_->streams[video_stream_index_];
   const AVStream* probe = probe_format_context_->streams[probe_video_stream_index_];

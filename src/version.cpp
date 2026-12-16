@@ -2,3 +2,4 @@
 
 const std::string VersionInfo::version = "20261123-sarajevo";
 const std::string VersionInfo::copyright = "Copyright (c) 2018-2026 Jon Frydensbjerg, the video-compare community";
+const std::string VersionInfo::mod = "[Mod by Rafmib]";

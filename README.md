@@ -1,6 +1,7 @@
-# <img src="https://github.com/user-attachments/assets/da615466-683e-4cc5-8380-32a98d743ba0" alt="Logo" width="32"/>&nbsp; video-compare
+# <img src="assets/icons/icon-1-split.svg" alt="Logo" width="32"/>&nbsp; video-compare Mod by Rafmib
 
-[![GitHub release](https://img.shields.io/github/release/pixop/video-compare?v=2)](https://github.com/pixop/video-compare/releases)
+A modified version of [pixop/video-compare](https://github.com/pixop/video-compare) by Jon Frydensbjerg.
+See [What this mod adds over upstream](#what-this-mod-adds-over-upstream) and [Credits and licence](#credits-and-licence).
 
 Split-screen video comparison tool written in C++14, utilizing FFmpeg libraries and SDL2. It provides
 interactive navigation and playback controls, along with various analysis tools and customizable display options.
@@ -11,7 +12,28 @@ scanning methods, color formats, dynamic ranges, input protocols, container form
 
 Thanks to FFmpeg's flexibility, `video-compare` is also capable of comparing images or image sequences.
 
+### What this mod adds over upstream
+
+This is a fork of [pixop/video-compare](https://github.com/pixop/video-compare) (upstream version shown first by
+`--version`, followed by `[Mod by Rafmib]`). It tracks upstream and adds:
+
+- a shared HDR (PQ/HLG) to SDR display transform (`--tone-map-mode mobius|bt2390|off`, `--tone-peak-nits`,
+  `--tone-exposure`, `--tone-look`) computed once per frame in the converter;
+  it replaces upstream's FFmpeg `tonemap` algorithms (`-M/--tone-map-algorithm` and per-side peak/boost options are
+  reported as removed);
+- static blue-noise dithering of 10-bit and HDR sources to 8-bit output (`--no-dither`, `G`);
+- a bottom transport bar, source-aware and asynchronous seeking, automatic video sync and 1:1 pixel zoom (`4`);
+- a settings dialog (the gear button of the transport bar) with display, tone, playback and interface font settings,
+  saved to a settings file that is read at start (`--no-settings-file` ignores it);
+- selectable application icons (`--app-icon`) and a choice of interface font (`--font`);
+- automatic crop detection for mismatched or letterboxed inputs (`--auto-crop`);
+- `--frame-buffer-on-demand` and other measured performance work (threaded conversion, upload and text caches,
+  `scripts/Run-PerformanceScenario.ps1`).
+
 ## Installation
+
+The package-manager installs below provide the upstream `video-compare`, not this mod. For this mod, use the
+Windows releases or [build it yourself](#build).
 
 ### Arch Linux
 
@@ -42,7 +64,7 @@ The standard formula is somewhat minimal, while `ffmpeg-full` adds broader codec
 
 ### Pre-compiled Windows 10 binaries
 
-Pre-built Windows 10 x86 64-bit releases are available from [this page](https://github.com/pixop/video-compare/releases).
+Pre-built Windows 10 x86 64-bit releases of this mod are available from the [releases page](../../releases).
 Download and extract the .zip-archive on your system, then run `video-compare.exe` from a command prompt.
 
 ### Compile from source
@@ -82,11 +104,25 @@ displaying UHD 4K video on a Retina 5K display:
 
     video-compare -d video1.mp4 video2.mp4
 
+When a stream carries no color matrix tag, one is assumed by resolution: BT.2020 NCL for HDR (PQ/HLG), BT.601
+(`smpte170m`) for SD content up to 576 lines high, and BT.709 otherwise (range defaults to limited). Use
+`--color-space` to override. A warning names the matrix actually assumed.
+
 Increase bit depth to 10 bits per color component (8 bits is the default). Fidelity is increased while
 performance takes a hit. Significantly reduces visible banding on systems with a higher grade display
 and driver support for 30-bit color:
 
     video-compare -b video1.mp4 video2.mp4
+
+In 8-bit mode, content with more than 8 bits per component (10-bit video, HDR/tone-mapped output, 16-bit images)
+is quantised to 8 bits with a static 64x64 blue-noise dither instead of plain rounding. The pattern is fixed in
+time and follows the frame coordinates (not the screen, so zooming and panning never re-dither), and both sides use
+the identical pattern, so identical content still gives a zero difference. 8-bit sources are not dithered. Dithering
+is on by default; `--no-dither` selects plain rounding, and the `Dither` / `No dither` transport chip or the `G` key
+toggles it at runtime (the current position is refreshed). It has no effect with `--10-bpc`, where 16-bit samples are
+rounded to 10 bits:
+
+    video-compare --no-dither video1.mp4 video2.mp4
 
 Use a specific window size instead of deriving the window size from the video dimensions. The video
 frame will be scaled to fit. If either width or height is left out, the missing value will be calculated
@@ -101,6 +137,11 @@ proportional to the screen:
 
     video-compare -W video1.mp4 video2.mp4
 
+Interactive window resizing keeps the opened comparison content aspect ratio by default, including the bottom
+transport bar height. Explicit startup/scripted window sizes and crop/filter-driven relayouts are still
+respected as provided. Use `--aspect-lock off` if you want freeform manual resizing/stretching, or
+`--aspect-lock window` to preserve the initial whole-window ratio.
+
 Automatic in-buffer loop playback, triggered when the buffer fills or end-of-file is reached, streamlines
 video analysis by eliminating the need for manual replay initiation (bidirectional "ping-pong" mode, `pp`, is
 also available):
@@ -112,6 +153,11 @@ positive amount has the effect of delaying the left video while negative values 
 right video. Useful when videos are slightly out of sync:
 
     video-compare -t 0.080 video1.mp4 video2.mp4
+
+If an input filename contains a separated source frame token such as `F157845`, video-compare treats that
+file's first decoded frame as source frame 157845. This is useful for sample encodes cut from the middle of
+a film, for example `movie_master.mkv` compared with `sample-MASTER F157845.mov`; startup automatically
+seeks the comparison to the first common hinted source frame.
 
 Display videos stacked vertically at full size without a slider (`hstack` for horizontal stacking is
 also supported):
@@ -130,6 +176,15 @@ The Swiss Army knife for cropping/padding (comparing videos with different aspec
 adjusting colors, deinterlacing, denoising, speeding up/slowing down, etc.:
 
     video-compare -l crop=iw:ih-240 -r format=gray,pad=iw+320:ih:160:0 video1.mp4 video2.mp4
+
+For a normal two-input comparison, video-compare automatically adds a crop filter by default when it can
+match mismatched source dimensions with a centered crop or detect black bars with bounded FFmpeg cropdetect.
+When both decoded videos already have the same dimensions, pixel cropdetect is skipped and the videos are left
+uncropped by default.
+Use `--auto-crop dimension` to keep only the deterministic dimension-based crop and skip pixel cropdetect.
+Use `--auto-crop off` or `--no-auto-crop` to disable automatic crop detection. `--no-auto-filters` disables
+auto-crop together with the other default injected filters such as deinterlacing, display-aspect correction,
+frame-rate harmonization, rotation, and color metadata normalization.
 
 Select a demuxer that cannot be auto-detected (such as VapourSynth):
 
@@ -151,16 +206,46 @@ Set the hardware acceleration type for the left video only:
 
     video-compare --left-hwaccel videotoolbox video1.mp4 video2.mp4
 
-By default, HDR videos are automatically color space converted to sRGB with an initial 500-nit peak light
-level. This default can be overridden with a custom peak light level, such as 850 nits. The specified peak
-light level is then dynamically adjusted during decoding based on any MaxCLL metadata:
+HDR inputs (HDR10, HLG, HDR10+, Dolby Vision) are converted to SDR for display by one shared, static transform
+that runs natively in the format converter, identically for every input. It never reads per-file HDR side data
+(MaxCLL, mastering display, HDR10+/Dolby Vision metadata), so two encodes of the same source cannot be tone mapped
+differently just because one of them lost a metadata tag, and it never adapts to the picture. The result then goes
+through the same static blue-noise dither as before. Use `--tone-map-mode` (`-T`) to choose the transform; it is a
+single value shared by all inputs:
 
-    video-compare -R 850 sdr_video.mp4 hdr_video.mp4
+- `mobius` (default; `auto` and `on` are aliases): the Mobius tone curve (parameter 0.35, source peak 10000 nits),
+  then a BT.1886 output. An optional preview look, a brightness/contrast/gamma/saturation tweak that lifts blacks to
+  about 3.7 %, is off by default (it hides shadow banding) and is switched on with `--tone-look on` (the settings
+  dialog calls it "Preview look").
+- `bt2390`: a standards-based mapping. BT.2408 reference white (203 nits) is the SDR scale, a BT.2390 EETF rolls the
+  highlights off up to one shared source peak (`--tone-peak-nits`, default 1000), then BT.2020 is converted to BT.709
+  with a luminance-preserving desaturation of out-of-gamut colors.
+- `off` (shown as `PQ brut`): no tone mapping. The PQ/HLG code values are displayed as if they were SDR, through the
+  normal matrix conversion. Use it to inspect the raw signal.
 
-Map a 500-nit peak light level HDR video for an sRGB SDR display, and adjust the tone of the SDR video
-to simulate the relative light level difference between the two videos on an actual HDR display:
+`--tone-exposure` shifts the exposure of all inputs by -3 to +3 EV (0.5 steps, default 0) before the tone curve; it
+has no effect with `--tone-map-mode off`. HLG sources are decoded with the BT.2100 inverse OETF and OOTF for a
+1000-nit display and then follow the same profile. SDR inputs pass through unchanged; non-BT.709 SDR inputs are
+color-normalized unless the mode is `off`. Dolby Vision profile 5 (IPT-PQ-c2) has no usable base layer, so it is
+converted to PQ BT.2020 by `libplacebo` (using the RPU, no tone mapping) before the shared transform; without
+`libplacebo` in the FFmpeg build its colors are wrong and a warning is shown. When only some inputs are HDR, a
+warning is shown: this is often an encode that lost its transfer tag.
 
-    video-compare -T rel -L 500 hdr_video.mp4 sdr_video.mp4
+    video-compare hdr_source.mkv hdr_encode.mkv
+    video-compare --tone-map-mode bt2390 --tone-peak-nits 4000 hdr_source.mkv hdr_encode.mkv
+    video-compare --tone-map-mode off hdr_source.mkv hdr_encode.mkv
+
+The old `left:right` form of `--tone-map-mode` is still accepted but only the left value is used (with a warning),
+and `rel` maps to `mobius` with a warning. The per-side tone options `--tone-map-curve`, `--tone-map-engine`,
+`--libplacebo-map`, `--libplacebo-peak-detect`, `--libplacebo-dolbyvision`, `--boost-tone` (`-B`),
+`--left-peak-nits` (`-L`) and `--right-peak-nits` (`-R`) were removed and give an error that names the replacement
+(`--tone-map-mode`, `--tone-exposure`, `--tone-peak-nits`). The same keys are rejected in right video
+specifications.
+
+In the bottom status bar, the `Tone` chip cycles `PQ brut`, `SDR Mobius` and `SDR BT.2390` (click, or
+right click / Shift+click to go back) and the `Expo` chip steps the exposure in 0.5 EV steps (click `+`, right
+click or Shift+click `-`, wrapping at the ends; hidden in `PQ brut`). Both apply to all inputs and refresh the
+current frame.
 
 Apply common filters to both videos and extend them with additional side-specific filters using the
 placeholder resolution functionality. This structure also works for demuxer, decoder, and hardware
@@ -227,8 +312,13 @@ You can specify multiple options in the file. For a configuration stored elsewhe
 - `Tab`: Cycle through right videos
 - `1`: Toggle hide/show left video
 - `2`: Toggle hide/show right video
-- `3`: Toggle hide/show HUD
-- `4..9`: Viewport zoom 25–800%
+- `3`: Toggle hide/show HUD and bottom transport bar
+- `4`: Zoom to 1:1 pixels
+- `5`: Zoom 50% (x0.5)
+- `6`: Zoom 100% (x1)
+- `7`: Zoom 200% (x2)
+- `8`: Zoom 400% (x4)
+- `9`: Zoom 800% (x8)
 - `0`: Toggle video/subtraction mode
 - `+`: Time-shift right video 1 frame forward
 - `-`: Time-shift right video 1 frame backward
@@ -240,6 +330,7 @@ You can specify multiple options in the file. For a configuration stored elsewhe
 - `F`: Save both frames and the on-screen content as PNG images
 - `I`: Toggle fast/high-quality resizing for input alignment
 - `T`: Toggle nearest-neighbor/bilinear video texture filtering
+- `G`: Toggle static blue-noise dither for the 8-bit display path
 - `Y`: Cycle through subtraction modes
 - `U`: Toggle luminance-only subtraction mode
 - `W`: Fit and center window to current video view
@@ -247,6 +338,8 @@ You can specify multiple options in the file. For a configuration stored elsewhe
 - `F1`: Toggle Histogram window
 - `F2`: Toggle Vectorscope window
 - `F3`: Toggle Waveform window
+- `F4` / `Shift+F4`: Cycle seek accuracy forward/backward
+- `Ctrl+F4`: Toggle responsive/legacy seek mode
 - `Alt+Enter`: Toggle fullscreen
 - `Shift+L`: Crop left video interactively
 - `Ctrl+L`: Clear crop on left video
@@ -269,6 +362,8 @@ You can specify multiple options in the file. For a configuration stored elsewhe
 - `Ctrl+W`: Restore startup window size
 - `Ctrl+Shift+W`: Save current window size
 - `Ctrl+Shift+1..0`: Switch directly to right video 1–10
+- `Ctrl+T` / `Ctrl+Shift+T`: Cycle the tone mode (PQ brut / SDR Mobius / SDR BT.2390) forward/backward for all inputs
+- `Ctrl+B` / `Ctrl+Shift+B`: Exposure +/- 0.5 EV for all inputs (hidden in PQ brut)
 - `Ctrl+C` / `Cmd+C`: Copy the current timestamp of the left video to the clipboard
 - `Ctrl+V` / `Cmd+V`: Paste a timestamp from the clipboard and seek to that position
 - `Ctrl` + `+/-`: Time-shift right video by 10 frames
@@ -280,7 +375,16 @@ Move the mouse horizontally to adjust the movable slider position.
 
 Use the mouse wheel to zoom in/out on the pixel under the cursor. Pan the view by moving the mouse while holding down the right button.
 
-Left-click the mouse to perform a time seek based on the horizontal position of the mouse cursor relative to the window width (the target position is shown in the lower right corner).
+Use the bottom timeline to seek. Click or drag the timeline for absolute time navigation. You can also left-click the video area to seek by horizontal position, matching the original quick-seek behavior.
+
+Use the bottom transport buttons for play/pause, frame stepping, short seeks, loop mode, and active right-video switching. The Loop button cycles `OFF`, `FW` (loop forward), `BW` (loop backward, as the Play backward button) and `PP` (ping-pong).
+
+The bottom status row shows compact comparison state, including left/right video info, active right index, current time, display mode, seek mode, seek accuracy, tone mode, exposure (not in PQ brut), playback speed, right offset, loop mode, and buffer position. Click the `Tone` chip to cycle `PQ brut`, `SDR Mobius` and `SDR BT.2390`, and the `Expo` chip to step the exposure.
+
+When HDR content-light metadata is present, the HUD also shows compact lower-corner labels for each visible
+side, such as `MaxCLL 1082 nits | MaxFALL 664 nits`. These labels are useful for spotting different HDR tags
+while comparing HDR10, HDR10+, or Dolby Vision profile 8 sources. Press `3` to hide the HUD if you need a clean
+image.
 
 ### Other
 
@@ -328,7 +432,21 @@ Note that root privileges are required to perform this operation in most environ
 
 1. Audio playback is not supported.
 2. Keep time-shifts below a few seconds for the best experience.
-3. Seeks require re-synchronization on the closest keyframe (i.e., I-frame).
+3. Seeks use responsive keyframe mode by default: nearby paused jumps can reuse the frame buffer, longer jumps snap to the fastest rough preview frame with a `Syncing...` overlay. Use `--seek-accuracy hybrid` to preview and then refine toward the exact requested frame, `--seek-accuracy exact` for frame-accurate blocking seeks, or `--seek-mode legacy` to restore the original full-pipeline blocking seek behavior.
+4. Runtime mode changes show a temporary on-screen message with the new setting. Tone mode and exposure shortcuts apply to all inputs and refresh the current position so paused comparisons update immediately.
+5. The frame buffer holds `--frame-buffer-size` (default 50) RGB frame pairs, which costs about 37 MB per pair for two 3840x1608 videos in 8-bit mode (twice that with `--10-bpc`). Use `--frame-buffer-on-demand` to keep only the displayed frame in RAM: pressing `A`, play-backward, or starting an in-buffer loop then shows `Building frame history...` for a few seconds while the history is re-decoded with an exact seek, and resuming playback or seeking releases it again. This option cannot be combined with `--auto-loop-mode`.
+   In this mode the decoded, filtered, and converted pipeline queues also default to one frame per side, and the converted-frame reuse pool is disabled, so the RAM-saving behavior applies to the whole pipeline. Set `VIDEO_COMPARE_DECODED_FRAME_QUEUE_SIZE`, `VIDEO_COMPARE_FILTERED_FRAME_QUEUE_SIZE`, `VIDEO_COMPARE_CONVERTED_FRAME_QUEUE_SIZE`, or `VIDEO_COMPARE_CONVERTED_FRAME_POOL_SIZE` when a deliberate throughput/memory trade-off is needed.
+
+### Seek modes
+
+- `responsive`: Default seek engine. It keeps the UI responsive by reusing buffered frames when possible and by
+  decoding only the active right video in multi-right comparisons.
+- `legacy`: Original full-pipeline behavior. It is more blocking, but useful as a compatibility fallback if a
+  specific source behaves oddly with responsive seeking.
+- `keyframe`: Default and fastest browsing mode. It primes container keyframe indexes when available, then snaps
+  to a rough synchronized keyframe preview near the requested movie time without refining to the exact frame.
+- `hybrid`: It shows a fast preview after longer seeks, then refines toward the exact target frame.
+- `exact`: Most precise seeking. It waits for the pipeline to land on the requested frame, which can feel slower.
 
 ## Practical tips
 
@@ -361,17 +479,30 @@ Thanks to [couleurm](https://github.com/couleurm) for sharing this tip and provi
 
 We're always looking for ways to improve and expand the tool. Your feedback and contributions are appreciated.
 
-## Credits
+## Credits and licence
 
-`video-compare` was created by Jon Frydensbjerg (email: jon@pixop.com). The code is mainly based on
-the excellent video player GitHub project: https://github.com/pockethook/player
+This is a modified version of [video-compare](https://github.com/pixop/video-compare), which was created by
+Jon Frydensbjerg (pixop; email: jon@pixop.com). The upstream code is mainly based on the excellent video player
+GitHub project: https://github.com/pockethook/player
 
-Many thanks to the [FFmpeg](https://github.com/FFmpeg/FFmpeg), [SDL2](https://github.com/libsdl-org/SDL) and
-[stb](https://github.com/nothings/stb) authors.
+The modifications (2026) are by Rafmib: the settings dialog and settings file, the bottom transport bar and
+source-aware seeking, the shared HDR to SDR tone mapping options, automatic crop detection, the on-demand frame buffer
+and other performance work, blue-noise dithering, selectable application icons and the interface font choice.
 
-## License
+Third-party parts (see [licenses/THIRD-PARTY-NOTICES.txt](licenses/THIRD-PARTY-NOTICES.txt) for the licence texts):
 
-`video-compare` is licensed under the [GNU General Public License version 2](LICENSE.md).
+- [FFmpeg](https://github.com/FFmpeg/FFmpeg) (decoding, filters, scaling), [SDL2](https://github.com/libsdl-org/SDL)
+  and [SDL2_ttf](https://github.com/libsdl-org/SDL_ttf);
+- [stb](https://github.com/nothings/stb) (`stb_image_write.h`);
+- the embedded fonts Source Code Pro (SIL Open Font License 1.1) and Inter (SIL Open Font License 1.1,
+  [licenses/LICENSE-Inter-OFL-1.1.txt](licenses/LICENSE-Inter-OFL-1.1.txt));
+- the Mobius tone curve, after the `tonemap` filter of FFmpeg (`vf_tonemap`), and the BT.2390 EETF, after
+  ITU-R BT.2390.
+
+### License
+
+`video-compare` and this modified version are licensed under the [GNU General Public License version 2](LICENSE.md),
+like the original.
 Third-party software and the corresponding license texts are listed in
 [licenses/THIRD-PARTY-NOTICES.txt](licenses/THIRD-PARTY-NOTICES.txt).
 

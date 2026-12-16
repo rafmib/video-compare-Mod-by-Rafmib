@@ -9,12 +9,12 @@ constexpr int64_t MAX_AVRATIONAL_REDUCE = 1024 * 1024;
 
 constexpr unsigned UNSET_PEAK_LUMINANCE = 0;
 
-enum class ToneMapping { Auto, Off, FullRange, Relative };
-enum class DynamicRange { Standard, PQ, HLG };
-enum class FontMode { Auto, SourceCodePro, Sarasa, CustomFile };
+enum class DynamicRange { SDR, PQ_HDR, HLG_HDR, HDR10Plus, DolbyVision, UnknownHDR };
+// Auto is the platform default (Segoe UI on Windows when its files exist, otherwise Source Code Pro). SegoeUI is a system font
+// of Windows and falls back to Source Code Pro where it is missing. Inter and SourceCodePro are embedded.
+enum class FontMode { Auto, SourceCodePro, CustomFile, SegoeUI, Inter };
 
-// Auto, SourceCodePro, and Sarasa use an empty custom_file_path.
-// CustomFile requires a non-empty custom_file_path.
+// Every mode except CustomFile uses an empty custom_file_path. CustomFile requires a non-empty custom_file_path.
 struct FontSelection {
   FontMode mode{FontMode::Auto};
   std::string custom_file_path;

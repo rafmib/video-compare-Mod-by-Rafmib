@@ -55,7 +55,7 @@ What `check` covers:
 - **Video filterer** — `crop_space_from_configured_chain` is the pre-crop insertion size on a real libavfilter graph: same value with crop enabled or disabled; a spatial post-filter changes dest but not crop-space; a spatial / transpose pre-filter does change crop-space; normalized copy uses that crop-space, not post-filter output. Post-crop interactive-crop classification (`scale`/`zscale`/`format`/`setsar` supported; `hflip`/`transpose`/`pad`/user `crop` unsupported; unknown same-size permitted; unknown dimension-changing and non-linear graphs refused) is exercised through the VideoFilterer-owned helper; app crop on/off does not change the result; pre-`transpose=clock` crop-space is 1080×1920.
 - **Scope color mode** — `--scope-color-mode` parsing (omitted defaults, a single value for every scope, empty and missing positions, invalid values, more than three fields) and the planar format plus filter options each scope receives at 8-bit and 10-bit. Real histogram, vectorscope, and waveform graphs check the negotiated input pixel format and that the intended components are displayed, including existing FFmpeg filter options. YUV-only waveform modes (`flat`, `chroma`, `aflat`, `xflat`, `yflat`) are checked to convert an RGB input.
 
-Font selection tests cover forced embedded fonts, custom-file open/error formatting, UTF-8 well-formedness and glyph coverage, and Auto mode choosing Source Code Pro vs Sarasa from the two video labels.
+Font selection tests cover display names of the font selections, custom-file open/error formatting, UTF-8 well-formedness and glyph coverage, and Auto mode always selecting Source Code Pro and reporting labels it cannot draw (missing glyphs or malformed UTF-8).
 
 ## Manual / generated-stream checks
 

@@ -1,11 +1,15 @@
 #pragma once
 #include <string>
 #include <vector>
-#include "conversion_geometry.h"
+#include <cstdint>
+#include <memory>
+#include "app_icon.h"
 #include "core_types.h"
 #include "display.h"
+#include "conversion_geometry.h"
 #include "scope_color.h"
-#include "tone_mapping.h"
+#include "settings_store.h"
+#include "tone_map.h"
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/rational.h>
@@ -37,11 +41,16 @@ struct ScopesConfig {
   bool always_on_top{true};
 };
 
+enum class SeekMode { Responsive, Legacy };
+enum class SeekAccuracy { Exact, Hybrid, Keyframe };
+enum class AutoCropMode { Off, Dimension, Auto };
+
 struct InputVideo {
   Side side;
   std::string side_description;
 
   std::string file_name;
+  int64_t source_start_frame{-1};
 
   std::string video_filters;
   std::string demuxer;
@@ -56,11 +65,6 @@ struct InputVideo {
   AVDictionary* demuxer_options{nullptr};   // mutated by Demuxer
   AVDictionary* decoder_options{nullptr};   // mutated by VideoDecoder
   AVDictionary* hw_accel_options{nullptr};  // mutated by VideoDecoder
-
-  ToneMapping tone_mapping_mode{ToneMapping::Auto};
-  ToneMapAlgorithm tone_map_algorithm{ToneMapAlgorithm::Clip};
-  unsigned peak_luminance_nits{UNSET_PEAK_LUMINANCE};  // [cd / m^2]
-  float boost_tone{1};
 };
 
 struct VideoCompareConfig {
@@ -68,14 +72,18 @@ struct VideoCompareConfig {
   bool fit_window_to_usable_bounds{false};
   bool high_dpi_allowed{false};
   float ui_scale{1.0F};
+  AppIcon app_icon{AppIcon::Split};
   FontSelection font_selection{};
   bool use_10_bpc{false};
+  bool dither{true};
   bool fast_input_alignment{false};
   bool bilinear_texture_filtering{false};
+  bool show_rates{false};  // keep the frame and UI rates message shown (--show-rates)
   bool disable_auto_filters{false};
+  AutoCropMode auto_crop_mode{AutoCropMode::Auto};
   bool start_in_subtraction_mode{false};
   bool start_in_fullscreen{false};
-  Display::AspectLockMode aspect_lock_mode{Display::AspectLockMode::Off};
+  Display::AspectLockMode aspect_lock_mode{Display::AspectLockMode::Content};
   Display::AspectViewMode aspect_view_mode{Display::AspectViewMode::Stretch};
   ConversionSize conversion_size;
   ConversionFit conversion_fit{ConversionFit::Stretch};
@@ -85,15 +93,24 @@ struct VideoCompareConfig {
 
   Display::Mode display_mode{Display::Mode::Split};
   Display::Loop auto_loop_mode{Display::Loop::Off};
+  SeekMode seek_mode{SeekMode::Responsive};
+  SeekAccuracy seek_accuracy{SeekAccuracy::Keyframe};
 
   size_t frame_buffer_size{50};
+  bool frame_buffer_on_demand{false};
 
   TimeShiftConfig time_shift;
 
   float wheel_sensitivity{1};
 
+  ToneSettings tone;  // one shared HDR -> SDR display transform for every input
+
   InputVideo left{LEFT, "Left"};
   std::vector<InputVideo> right_videos;
 
   ScopesConfig scopes;
+
+  // The saved settings (settings.ini), kept alive for the settings dialog to save to. Null only in code that builds a config by hand.
+  std::shared_ptr<SettingsStore> settings_store;
+  bool settings_file_applied{false};  // false with --no-settings-file: the store is loaded but its values were not used for this run
 };

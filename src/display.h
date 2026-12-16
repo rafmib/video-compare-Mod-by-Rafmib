@@ -3,6 +3,7 @@
 #include <SDL2/SDL_ttf.h>
 #include <array>
 #include <chrono>
+#include <cstdint>
 #include <cmath>
 #include <iostream>
 #include <map>
@@ -11,14 +12,18 @@
 #include <tuple>
 #include <utility>
 #include <vector>
+#include "app_icon.h"
 #include "conversion_geometry.h"
 #include "core_types.h"
 #include "font_selection.h"
 #include "hud_text_cache.h"
 #include "row_workers.h"
 #include "scope_window.h"
+#include "settings_dialog.h"
+#include "settings_store.h"
 #include "split_texture_upload_cache.h"
 #include "string_utils.h"
+#include "transport_button_art.h"
 #include "video_filter_state.h"
 extern "C" {
 #include <libavutil/frame.h>
@@ -38,13 +43,15 @@ constexpr const char* COLOR_SPACE = "Color Space";
 constexpr const char* COLOR_PRIMARIES = "Color Primaries";
 constexpr const char* TRANSFER_CURVE = "Transfer Curve";
 constexpr const char* COLOR_RANGE = "Color Range";
+constexpr const char* MAX_CLL = "MaxCLL";
+constexpr const char* MAX_FALL = "MaxFALL";
 constexpr const char* CONTAINER = "Container";
 constexpr const char* FILE_SIZE = "File Size";
 constexpr const char* BIT_RATE = "Bit Rate";
 constexpr const char* FILTERS = "Filters";
 
 constexpr const char* const ALL[] = {RESOLUTION,      SAMPLE_ASPECT_RATIO, DISPLAY_ASPECT_RATIO, DURATION,  FRAME_RATE, FIELD_ORDER, CODEC,  HARDWARE_ACCELERATION, PIXEL_FORMAT, COLOR_SPACE,
-                                     COLOR_PRIMARIES, TRANSFER_CURVE,      COLOR_RANGE,          CONTAINER, FILE_SIZE,  BIT_RATE,    FILTERS};
+                                     COLOR_PRIMARIES, TRANSFER_CURVE,      COLOR_RANGE,          MAX_CLL,   MAX_FALL,   CONTAINER,   FILE_SIZE, BIT_RATE, FILTERS};
 
 constexpr size_t COUNT = sizeof(ALL) / sizeof(ALL[0]);
 
@@ -66,7 +73,7 @@ template <int Bpc>
 struct BitDepthTraits;
 
 struct SDL {
-  SDL();
+  explicit SDL(bool high_dpi_allowed);
   ~SDL();
 };
 
@@ -112,12 +119,28 @@ struct PendingCropRequest {
 class Display {
  public:
   enum class Mode { Split, VStack, HStack };
-  enum class Loop { Off, ForwardOnly, PingPong };
+  enum class Loop { Off, ForwardOnly, ReverseOnly, PingPong };
   enum class AspectLockMode { Off, Window, Content };
   enum class AspectViewMode { Stretch, Original, Dynamic, Preset16x9, Preset4x3, Preset1x1, Count };
   enum class DiffMode { LegacyAbs, AbsLinear, AbsSqrt, SignedDiverging };
+  enum class TransportCommand { PlayPause, Play, PlayBackward, Pause, PreviousFrame, SeekBackward10, SeekBackward1, SeekForward1, SeekForward10, NextFrame, CycleLoop, AutoVideoSync, NextRightVideo, Settings };
+  enum class TransportButtonIcon { SkipBackward, StepBackward, Pause, Play, StepForward, SkipForward, FrameBackward, FrameForward, Loop, AutoSync, Settings };
+  enum class AutoSyncUiState { Idle, Searching, Applied, NoMatch };
+  // Height of the transport panel at the bottom of the window at UI density 1 (window pixels); the video content
+  // area is the window minus this panel while the HUD is shown.
+  static constexpr int TRANSPORT_PANEL_BASE_HEIGHT = 92;
+  enum class TransportChipCommand {
+    None,
+    ToggleSeekMode,
+    CycleSeekAccuracy,
+    CycleToneMapping,
+    CycleToneExposure,
+    ToggleBitDepth,
+    ToggleDither,
+    CycleLoop
+  };
 
-  std::string mode_to_string(const Mode& mode) {
+  std::string mode_to_string(const Mode& mode) const {
     switch (mode) {
       case Mode::Split:
         return "split";
@@ -130,7 +153,7 @@ class Display {
     }
   }
 
-  std::string aspect_lock_mode_to_string(const AspectLockMode& mode) {
+  std::string aspect_lock_mode_to_string(const AspectLockMode& mode) const {
     switch (mode) {
       case AspectLockMode::Off:
         return "off";
@@ -143,7 +166,7 @@ class Display {
     }
   }
 
-  std::string aspect_view_mode_to_string(const AspectViewMode& mode) {
+  std::string aspect_view_mode_to_string(const AspectViewMode& mode) const {
     switch (mode) {
       case AspectViewMode::Stretch:
         return "stretch";
@@ -168,17 +191,17 @@ class Display {
   Mode mode_;
   const bool fit_window_to_usable_bounds_;
   const bool high_dpi_allowed_;
-  const float ui_scale_;
-  const FontSelection font_selection_;
-  EmbeddedFont active_embedded_font_{EmbeddedFont::SourceCodePro};
-  const AspectLockMode aspect_lock_mode_;
+  float ui_scale_;
+  FontSelection font_selection_;
+  AspectLockMode aspect_lock_mode_;
   AspectViewMode aspect_view_mode_;
-  const bool use_10_bpc_;
+  bool use_10_bpc_;
   bool fast_input_alignment_;
   bool bilinear_texture_filtering_;
   const ConversionFit conversion_fit_;
   int video_width_;
   int video_height_;
+  const double timeline_start_;
   const double duration_;
 
   // SDL renderer drawable dimensions in physical pixels.
@@ -209,6 +232,9 @@ class Display {
   // Updated from possibly_refresh() even when AspectViewMode::Dynamic is inactive.
   bool has_reference_display_aspect_{false};
   AVRational reference_display_aspect_{1, 1};
+  // Key of the reference frame whose DAR was last read: the per-refresh Dynamic DAR check only reads frame metadata
+  // when the reference frame (or Swap) changes.
+  std::string reference_display_aspect_frame_key_;
   // Last displayed visual-left/right pre-canvas (content) size. Visual order
   // follows Swap; ref_dar stays the original left-input (seek master).
   std::pair<int, int> visual_left_pre_canvas_size_{0, 0};
@@ -242,9 +268,17 @@ class Display {
   float seek_relative_{0.0F};
   int frame_buffer_offset_delta_{0};
   int frame_navigation_delta_{0};
+  bool frame_step_forward_requested_{false};
   int keyframe_navigation_delta_{0};
   int shift_right_frames_{0};
   bool seek_from_start_{false};
+  bool seek_exact_requested_{false};
+  bool has_deferred_seek_request_{false};
+  float deferred_seek_relative_{0.0F};
+  bool deferred_seek_from_start_{false};
+  bool deferred_seek_exact_requested_{false};
+  int deferred_frame_navigation_delta_{0};
+  int deferred_shift_right_frames_{0};
   bool save_image_frames_{false};
   bool print_mouse_position_and_color_{false};
   bool print_image_similarity_metrics_{false};
@@ -255,6 +289,76 @@ class Display {
   bool tick_playback_{false};
   bool possibly_tick_playback_{false};
   bool show_fps_{false};
+  bool fps_pinned_{false};  // frame and UI rates kept on screen (--show-rates, or the settings dialog)
+  int seek_accuracy_delta_{0};
+  bool toggle_seek_mode_requested_{false};
+  bool auto_video_sync_requested_{false};
+  // Auto sync button feedback: Searching from the request until the result is known, then Applied/NoMatch until the
+  // deadline (SDL_GetTicks ms), then back to Idle. Only touched from the main thread.
+  AutoSyncUiState auto_sync_ui_state_{AutoSyncUiState::Idle};
+  // Icon geometry of the Loop and Auto sync buttons, rebuilt only when their state, box or colour changes.
+  transport_button_art::IconGeometryCache transport_loop_icon_cache_;
+  transport_button_art::IconGeometryCache transport_sync_icon_cache_;
+  // The same static icon states rendered once into textures (one SDL_RenderCopy per refresh); released on scale, font
+  // and renderer changes and before the renderer is destroyed.
+  transport_button_art::IconTextureCache transport_loop_icon_texture_;
+  transport_button_art::IconTextureCache transport_sync_icon_texture_;
+  bool transport_icon_textures_ready_{false};  // false after a release: rebuilt at the start of the next refresh
+  Uint32 auto_sync_ui_expires_ms_{0};
+  double auto_sync_ui_offset_seconds_{0.0};
+  // Reserved label widths of the Loop and Auto sync buttons (kept stable so the other buttons do not shift).
+  mutable TTF_Font* transport_label_width_font_{nullptr};
+  mutable int transport_loop_label_width_{0};
+  int tone_mapping_delta_{0};
+  int tone_exposure_delta_{0};  // in 0.5 EV steps
+  bool bit_depth_toggle_requested_{false};
+  bool dither_toggle_requested_{false};
+  bool disable_video_texture_upload_cache_{false};
+  bool disable_text_texture_cache_{false};
+  int perf_auto_right_switch_interval_ms_{0};
+  std::chrono::steady_clock::time_point last_perf_auto_right_switch_time_{};
+  int perf_auto_video_sync_after_ms_{0};
+  bool perf_auto_video_sync_requested_{false};
+  std::chrono::steady_clock::time_point first_perf_auto_video_sync_time_{};
+
+  struct TransportStatus {
+    std::string seek_mode{"RESPONSIVE"};
+    std::string seek_accuracy{"KEYFRAME"};
+    std::string tone_mapping{"SDR Mobius"};
+    std::string tone_exposure;  // empty when the Expo chip is hidden (PQ brut)
+    std::string bit_depth{"8 bits"};
+    std::string dither;
+    std::string right_offset{"R offset +0fr +0.000s"};
+    std::string loop_mode{"Loop OFF"};
+  };
+  TransportStatus transport_status_;
+  bool transport_timeline_dragging_{false};
+  bool transport_timeline_hovered_{false};
+  bool transport_seek_preview_active_{false};
+  float transport_pending_seek_fraction_{0.0F};
+  bool transport_button_pressed_{false};
+  TransportCommand transport_pressed_command_{TransportCommand::PlayPause};
+
+  struct TransportButton {
+    TransportCommand command;
+    SDL_Rect rect{0, 0, 0, 0};
+    TransportButtonIcon icon{TransportButtonIcon::Play};
+    std::string label;
+    bool enabled{true};
+    std::string tooltip;
+    bool highlighted{false};
+  };
+
+  struct TransportChip {
+    TransportChipCommand command{TransportChipCommand::None};
+    SDL_Rect rect{0, 0, 0, 0};
+    std::string label;
+    bool enabled{true};
+    std::string tooltip;
+    bool highlighted{false};
+    bool fixed_width{false};  // drawn with the fixed-width font (digits that change, such as frame rates and offsets)
+  };
+  std::vector<TransportChip> transport_chips_;
 
   // Subtraction mode settings
   DiffMode diff_mode_{DiffMode::AbsLinear};
@@ -290,8 +394,14 @@ class Display {
   Vector2D global_center_{0.5F, 0.5F};
 
   SDL sdl_;
+  // Fixed-width fonts (Source Code Pro, or the custom file): time, rates, HUD corner boxes, the V and H overlays.
   TTF_Font* small_font_{nullptr};
   TTF_Font* big_font_{nullptr};
+  TTF_Font* transport_font_{nullptr};
+  // Interface fonts (the chosen font; the same file as the fixed-width ones for a custom file): transport labels, chips,
+  // tooltips, notifications.
+  TTF_Font* ui_transport_font_{nullptr};
+  TTF_Font* ui_big_font_{nullptr};
   SDL_Cursor* normal_mode_cursor_;
   SDL_Cursor* pan_mode_cursor_;
   SDL_Cursor* selection_mode_cursor_;
@@ -319,6 +429,7 @@ class Display {
   int max_text_width_;
 
   std::string pending_message_;
+  bool pending_message_fixed_width_{false};  // the message holds rates: drawn with the fixed-width font
   std::chrono::milliseconds message_shown_at_;
   SDL_Texture* message_texture_{nullptr};
   int message_width_;
@@ -337,9 +448,45 @@ class Display {
   enum class HudLabel : size_t { LeftPosition, RightPosition, SeekTarget, ZoomFactor, PlaybackSpeed, BufferCount, Count };
   std::array<HudTextCache, static_cast<size_t>(HudLabel::Count)> hud_text_caches_;
 
+  struct VideoTextureUploadState {
+    bool valid{false};
+    Mode mode{Mode::Split};
+    std::string left_key;
+    std::string right_key;
+    int split_x{0};
+    bool left_region_uploaded{false};
+    bool right_region_uploaded{false};
+  };
+  VideoTextureUploadState video_texture_upload_state_;
+
+  struct CachedTextTexture {
+    SDL_Texture* texture{nullptr};
+    int width{0};
+    int height{0};
+    uint64_t last_used_generation{0};
+    size_t approx_bytes{0};
+  };
+  std::map<std::string, CachedTextTexture> text_texture_cache_;
+  uint64_t text_texture_cache_generation_{0};
+  size_t text_texture_cache_bytes_{0};
+  std::vector<SDL_Texture*> temporary_text_textures_;
+
+  // Settings dialog (opened by the gear button or Ctrl+,). Created on first use.
+  std::unique_ptr<SettingsDialog> settings_dialog_;
+  std::shared_ptr<SettingsStore> settings_store_;
+  SettingsSnapshot external_settings_snapshot_;  // values owned by VideoCompare, given once per loop
+  std::vector<SettingChange> pending_setting_changes_;
+  AppIcon app_icon_{AppIcon::Split};
+  SettingsDialog& ensure_settings_dialog();
+  SettingsSnapshot build_settings_snapshot() const;
+  bool handle_settings_dialog_event(const SDL_Event& event);
+  void apply_settings_dialog_changes();
+  bool apply_interface_font_change(SettingChange& change);
+  void toggle_settings_dialog();
+
   SDL_Event event_;
-  int mouse_x_;
-  int mouse_y_;
+  int mouse_x_{0};
+  int mouse_y_{0};
   float wheel_sensitivity_;
 
   int saved_image_number_{1};
@@ -353,6 +500,8 @@ class Display {
   bool last_swap_left_right_state_{false};
   bool metadata_dirty_{true};
   Side displayed_left_side_{LEFT};
+  double left_frame_rate_{0.0};
+  double right_frame_rate_{0.0};
   Side displayed_right_side_{RIGHT};
   size_t num_right_videos_{1};
   size_t active_right_index_{0};
@@ -373,14 +522,21 @@ class Display {
   const HudTextCache& cached_hud_text(HudLabel label, const std::string& text, SDL_Color color);
   void rebuild_fonts();
   void rebuild_font_dependent_ui();
-  bool resolve_embedded_font_for_current_labels();
+  void warn_if_labels_not_drawable();
+  void release_transport_icon_textures();
   void update_hud_text_layout();
   void rebuild_side_ui_textures();
   void rebuild_help_textures();
   void clamp_overlay_offsets();
   bool detect_fullscreen_like_state() const;
+  void query_render_output_size(int& drawable_w, int& drawable_h) const;
+  float compute_ui_density_scale() const;
   float compute_content_aspect_ratio() const;
   float compute_active_content_aspect_ratio() const;
+  float compute_aspect_lock_content_aspect_ratio() const;
+  int compute_window_height_for_content_width(int content_width, float content_aspect_ratio) const;
+  int compute_window_width_for_content_height(int window_height, float content_aspect_ratio) const;
+  float compute_window_content_aspect_ratio(int window_width, int window_height) const;
   Vector2D video_layout_size() const;
   std::array<int, 2> compute_mode_switch_target_window_size() const;
   void update_content_window_layout();
@@ -390,8 +546,46 @@ class Display {
   void resize_window_for_mode_switch();
   void handle_window_resize(bool reset_forced_size_guard = false, bool force_layout_refresh = false);
   void recreate_video_textures_for_current_mode();
+  bool is_transport_visible() const;
+  int transport_panel_height_window() const;
+  SDL_Rect transport_panel_rect_drawable() const;
+  SDL_Rect transport_timeline_rect_drawable() const;
+  SDL_Rect transport_timeline_hit_rect_drawable() const;
+  int transport_content_bottom_drawable() const;
+  bool window_point_in_drawable_rect(int window_x, int window_y, const SDL_Rect& rect) const;
+  float transport_seek_fraction_from_window_x(int window_x) const;
+  void layout_transport_buttons(std::vector<TransportButton>& buttons) const;
+  void layout_transport_chips(std::vector<TransportChip>& chips, int status_y, int status_right, int& status_x) const;
+  SDL_Texture* get_cached_text_texture(TTF_Font* font, const std::string& text, const SDL_Color& color, bool wrapped, Uint32 wrap_width, int& width, int& height);
+  void maybe_auto_switch_right_video();
+  void maybe_auto_request_video_sync();
+  bool auto_sync_ui_needs_redraw();
+  std::string auto_sync_ui_label() const;
+  void update_transport_label_widths() const;
+  // The status row mixes interface-font chips with fixed-width time text: they share one baseline and one block height.
+  int transport_text_block_height() const;
+  int transport_text_baseline_shift(TTF_Font* font) const;
+  void record_active_right_video_switch() const;
+  void clear_temporary_text_textures();
+  void clear_text_texture_cache();
+  void trim_text_texture_cache();
+  void render_transport_text(TTF_Font* font, const std::string& text, int x, int y, const SDL_Color& color, bool right_aligned = false, int max_width = -1);
+  void render_transport_bar(float left_position, float right_position);
+  struct TransportArtState {
+    transport_button_art::LoopIconKind loop_kind;
+    transport_button_art::SyncIconKind sync_kind;
+    transport_button_art::ButtonStyle style;
+  };
+  TransportArtState transport_art_state(const TransportButton& button) const;
+  void warm_transport_icon_textures();
+  void draw_transport_labeled_button(const TransportButton& button, int press_offset, float scale);
+  bool handle_transport_command(TransportCommand command);
+  bool handle_transport_chip_command(TransportChipCommand command, int direction = 1);
+  bool handle_transport_chip_right_click(int window_x, int window_y);
+  bool handle_transport_mouse_down(int window_x, int window_y);
+  bool is_mouse_in_transport_panel() const;
 
-  void convert_to_packed_10_bpc(std::array<uint8_t*, 3> in_planes, std::array<size_t, 3> in_pitches, std::array<uint32_t*, 3> out_planes, std::array<size_t, 3> out_pitches, const SDL_Rect& roi);
+  void convert_to_packed_10_bpc(std::array<uint8_t*, 3> in_planes, std::array<size_t, 3> in_pitches, std::array<uint32_t*, 3> out_planes, std::array<size_t, 3> out_pitches, const SDL_Rect& roi, const bool input_is_packed_10 = false);
 
   void update_difference(std::array<uint8_t*, 3> planes_left, std::array<size_t, 3> pitches_left, std::array<uint8_t*, 3> planes_right, std::array<size_t, 3> pitches_right, int split_x);
 
@@ -428,6 +622,7 @@ class Display {
   SDL_Surface* render_text_with_fallback(const std::string& text);
 
   SDL_Texture* get_video_texture() const;
+  void invalidate_video_texture_upload_state();
   void update_texture(const SDL_Rect* rect, const void* pixels, int pitch, const std::string& message);
 
   int round_and_clamp(const float value);
@@ -446,6 +641,7 @@ class Display {
   std::string compute_psnr(const float* left_plane, const float* right_plane, const int width, const int height);
 
   void render_help();
+  void render_content_light_osd(const AVFrame* left_frame, const AVFrame* right_frame);
   void render_metadata_overlay();
   void refresh_display_side_mapping();
   void build_metadata_textures(const VideoMetadata& left, const VideoMetadata& right);
@@ -497,25 +693,54 @@ class Display {
           const std::tuple<int, int> window_size,
           const unsigned width,
           const unsigned height,
+          const double timeline_start,
           const double duration,
           const float wheel_sensitivity,
           const bool start_in_subtraction_mode,
           const bool start_in_fullscreen,
+          const AppIcon app_icon,
           const std::string& left_file_name,
           const std::string& right_file_name);
   ~Display();
+
+  // Sets the window icon (and the taskbar button icon of the running window).
+  void set_app_icon(const AppIcon icon);
+
+  // Settings dialog. Every setter applies the value at once (the same code as the matching shortcut).
+  void set_display_mode(const Mode mode);
+  void set_bilinear_texture_filtering(const bool enabled);
+  void set_fast_input_alignment(const bool enabled);
+  void set_aspect_lock_mode(const AspectLockMode mode);
+  void set_ui_scale(const float ui_scale);
+  // Applies a new interface font at once (fonts, text caches and the layout are rebuilt like for set_ui_scale). Returns false and
+  // keeps the current font, after a notification, when the font cannot be opened.
+  bool set_font_selection(const FontSelection& selection);
+  void set_wheel_sensitivity(const float wheel_sensitivity);
+  void set_fps_pinned(const bool pinned);
+  // The settings file the dialog saves to (kept even when the run used --no-settings-file).
+  void set_settings_store(std::shared_ptr<SettingsStore> store);
+  // Values of the settings owned by VideoCompare (tone, dither, seek, auto-loop), refreshed once per loop for the dialog to show.
+  void set_settings_snapshot(const SettingsSnapshot& snapshot);
+  // Changes made in the dialog to settings owned by VideoCompare; moved out and cleared.
+  std::vector<SettingChange> take_pending_setting_changes();
+  bool is_settings_dialog_open() const;
 
   // Reinitialize size-dependent rendering resources while preserving the SDL window.
   void reinitialize_video_dimensions(unsigned width, unsigned height);
 
   // Copy frame to display
-  bool possibly_refresh(const AVFrame* left_frame, const AVFrame* right_frame, const std::string& current_total_browsable);
+  bool possibly_refresh(const AVFrame* left_frame, const AVFrame* right_frame);
 
   // Set a pending message to be displayed
-  void set_pending_message(const std::string& message);
+  // fixed_width: draw the notification with the fixed-width font (messages that hold rates), otherwise with the interface font.
+  void set_pending_message(const std::string& message, bool fixed_width = false);
+  void clear_pending_message();
 
   // Notify the user with a message
   void notify_user(const std::string& message);
+  void update_transport_status(const std::string& seek_mode, const std::string& seek_accuracy, const std::string& tone_mapping, const std::string& tone_exposure, const std::string& bit_depth, const std::string& dither, const std::string& right_offset);
+  void clear_transport_seek_preview();
+  bool set_use_10_bpc(bool use_10_bpc);
 
   // Bring focus back to the main window (avoid scope windows stealing keyboard focus)
   void focus_main_window();
@@ -524,6 +749,13 @@ class Display {
   // - The main loop centrally pumps SDL events (single SDL_PollEvent loop).
   // - The main loop calls begin_input_frame(), then dispatches each event via handle_event().
   void begin_input_frame();
+  // True when the events handled this frame requested a seek (relative/absolute seek, Shift+A, right time shift).
+  bool has_pending_seek_request() const;
+  // Moves the pending seek request out of this frame so the next begin_input_frame() restores it instead of
+  // dropping it (used when a seek arrives while a cancellable decode-ahead seek is running).
+  void defer_seek_request();
+  // Forgets the seek request of this frame once the main loop has read it.
+  void clear_seek_request();
   void handle_event(const SDL_Event& event);
 
   // Mark that *some* input/event occurred this frame (even if consumed by a scope window),
@@ -532,6 +764,7 @@ class Display {
 
   bool get_quit() const;
   bool get_play() const;
+  void pause_playback();
   Loop get_buffer_play_loop_mode() const;
   void set_buffer_play_loop_mode(const Loop& mode);
   bool get_buffer_play_forward() const;
@@ -540,16 +773,29 @@ class Display {
   bool get_swap_left_right() const;
   float get_seek_relative() const;
   bool get_seek_from_start() const;
+  bool get_seek_exact_requested() const;
   int get_frame_buffer_offset_delta() const;
   int get_frame_navigation_delta() const;
+  bool get_frame_step_forward_requested() const;
   int get_keyframe_navigation_delta() const;
   int get_shift_right_frames() const;
+  int get_seek_accuracy_delta() const;
+  bool get_toggle_seek_mode_requested() const;
+  bool get_auto_video_sync_requested() const;
+  // Result of the Auto sync search, shown on the transport button for a few seconds.
+  void set_auto_sync_ui_result(bool applied, double offset_seconds);
+  void clear_auto_sync_ui();
+  int get_tone_mapping_delta() const;
+  int get_tone_exposure_delta() const;  // in 0.5 EV steps
+  bool get_bit_depth_toggle_requested() const;
+  bool get_dither_toggle_requested() const;
   float get_playback_speed_factor() const;
   bool get_tick_playback() const;
   bool get_possibly_tick_playback() const;
   bool get_show_fps() const;
 
   void update_metadata(const VideoMetadata left_metadata, const VideoMetadata right_metadata);
+  void set_frame_rates(const double left_frame_rate, const double right_frame_rate);
   void update_right_video(const std::string& right_file_name, const VideoMetadata right_metadata);
 
   std::pair<SDL_Rect, SDL_Rect> get_visible_rois_in_single_frame_coordinates() const;

@@ -1,8 +1,12 @@
 #pragma once
 #include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <shared_mutex>
 #include <stdexcept>
 #include <string>
@@ -25,6 +29,7 @@ extern "C" {
 }
 
 class ScopeWindow;
+class ConvertedFramePool;
 
 using AVPacketUniquePtr = std::unique_ptr<AVPacket, std::function<void(AVPacket*)>>;
 using AVFrameSharedPtr = std::shared_ptr<AVFrame>;
@@ -59,10 +64,34 @@ class ReadyToSeek {
     }
   }
 
+  void reset_for(const std::vector<Side>& sides) {
+    for (auto& thread_map : ready_to_seek_) {
+      for (const auto& side : sides) {
+        auto it = thread_map.find(side);
+        if (it != thread_map.end()) {
+          store(it->second, false);
+        }
+      }
+    }
+  }
+
   bool all_are_idle() const {
     for (const auto& thread_map : ready_to_seek_) {
       for (const auto& pair : thread_map) {
         if (!load(pair.second)) {
+          return false;
+        }
+      }
+    }
+
+    return true;
+  }
+
+  bool all_are_idle_for(const std::vector<Side>& sides) const {
+    for (const auto& thread_map : ready_to_seek_) {
+      for (const auto& side : sides) {
+        auto it = thread_map.find(side);
+        if (it != thread_map.end() && !load(it->second)) {
           return false;
         }
       }
@@ -141,17 +170,43 @@ class VideoCompare {
   void filter_decoded_frame(const Side& side, AVFrameSharedPtr frame_decoded);
 
   void format_convert_video(const Side& side);
+  AVFrameUniquePtr acquire_converted_frame(const Side& side);
+  void configure_converted_frame_pool_for_side(const Side& side);
 
   bool keep_running() const;
   void quit_all_queues();
+  void notify_pipeline_state_changed();
+  void wait_for_pipeline_state_change(const char* reason, uint32_t timeout_ms);
+  void wait_for_pipeline_state_change(const char* reason, uint32_t timeout_ms, const std::function<bool()>& should_wake);
 
-  void update_decoder_mode(const int right_time_shift);
+  bool compute_single_decoder_mode(const int right_time_shift, const AVRational& right_time_multiplier) const;
+  void update_decoder_mode(const int right_time_shift, const AVRational& right_time_multiplier);
 
   void note_decoded_frame(const Side& side, const int64_t pts);
+  bool is_side_seeking(const Side& side) const;
+  void set_side_seeking(const Side& side, bool seeking);
+  void set_sides_seeking(const std::vector<Side>& sides, bool seeking);
+  void clear_all_side_seeking();
 
   void refresh_side_filter_metadata(const Side& side, const std::string& filters);
 
   bool handle_pending_crop_request(const Side& active_right);
+  bool handle_pending_mode_requests(std::string* notification);
+  // Hands the settings dialog the values of the settings VideoCompare owns (tone, dither, seek, auto-loop).
+  void publish_settings_snapshot();
+  // Absolute setters behind the settings dialog; the shortcuts use them too. Each announces the change with notify_user() and also
+  // stores the text in *notification when given. The ones that return bool return true when the current position must be refreshed.
+  bool apply_pending_setting_changes(std::string* notification);
+  bool apply_tone_settings(const ToneSettings& next);
+  bool set_tone_mode(ToneMode mode, std::string* notification);
+  bool set_tone_exposure(double exposure_ev, std::string* notification);
+  bool set_tone_peak_nits(double peak_nits, std::string* notification);
+  bool set_tone_look(bool enabled, std::string* notification);
+  bool set_dither_enabled(bool enabled, std::string* notification);
+  void set_seek_mode(SeekMode mode, std::string* notification);
+  void set_seek_accuracy(SeekAccuracy accuracy, std::string* notification);
+  void set_auto_loop_mode(Display::Loop mode, std::string* notification);
+  void announce_mode_change(const std::string& message, std::string* notification);
   bool handle_pending_crop_copy();
   bool handle_pending_crop_clear();
   bool push_crop_state_to_side(const Side& dest, const CropState& source);
@@ -210,20 +265,36 @@ class VideoCompare {
   const VideoCompareConfig& config_;
   const bool same_decoded_video_both_sides_;
 
-  const Display::Loop auto_loop_mode_;
+  Display::Loop auto_loop_mode_;
+  SeekMode seek_mode_;
+  SeekAccuracy seek_accuracy_;
   const size_t frame_buffer_size_;
+  const bool frame_buffer_on_demand_;
+  const size_t decoded_frame_queue_size_;
+  const size_t filtered_frame_queue_size_;
+  const size_t converted_frame_queue_size_;
+  const size_t converted_frame_pool_size_;
+  const bool disable_pipeline_wakeup_;
   const TimeShiftConfig time_shift_;
   const int64_t time_shift_offset_av_time_;
+  std::map<Side, int64_t> source_start_pts_;
+  int64_t common_source_start_pts_{0};
+  bool use_10_bpc_{false};
+  bool pending_bit_depth_change_{false};
+  bool dither_enabled_{true};
+  bool pending_dither_change_{false};
 
   std::map<Side, std::unique_ptr<Demuxer>> demuxers_;
   std::map<Side, std::unique_ptr<VideoDecoder>> video_decoders_;
   std::map<Side, std::unique_ptr<VideoFilterer>> video_filterers_;
   std::map<Side, std::unique_ptr<FormatConverter>> format_converters_;
+  std::shared_ptr<ToneMapState> tone_state_;  // one shared HDR -> SDR display transform for every side
 
   std::map<Side, std::unique_ptr<PacketQueue>> packet_queues_;
   std::map<Side, std::shared_ptr<DecodedFrameQueue>> decoded_frame_queues_;
   std::map<Side, std::unique_ptr<FrameQueue>> filtered_frame_queues_;
   std::map<Side, std::unique_ptr<FrameQueue>> converted_frame_queues_;
+  std::map<Side, std::shared_ptr<ConvertedFramePool>> converted_frame_pools_;
 
   std::map<Side, std::vector<CropState>> crop_history_;
   std::vector<std::vector<Side>> crop_operations_;
@@ -236,6 +307,7 @@ class VideoCompare {
   std::unique_ptr<Timer> timer_;
 
   size_t active_right_index_{0};
+  std::atomic_size_t active_right_index_for_workers_{0};
   playback_keyframe::KeyframeNavigation keyframe_navigation_;
   playback_keyframe::KeyframeNavigationLandingObserver keyframe_landing_observer_;
   std::map<Side, RightVideoInfo> right_video_info_;
@@ -252,5 +324,9 @@ class VideoCompare {
 
   std::atomic_bool seeking_{false};
   std::atomic_bool single_decoder_mode_{false};
+  std::map<Side, std::atomic_bool> side_seeking_;
   ReadyToSeek ready_to_seek_;
+  std::mutex pipeline_wakeup_mutex_;
+  std::condition_variable pipeline_wakeup_;
+  std::atomic<uint64_t> pipeline_wakeup_generation_{0};
 };

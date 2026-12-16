@@ -2,6 +2,7 @@
 #include <libgen.h>
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <future>
 #include <iomanip>
 #include <iostream>
@@ -18,26 +19,30 @@
 #include "display_pixel_scale.h"
 #include "ffmpeg.h"
 #include "format_converter.h"
+#include "perf_metrics.h"
 #include "frame_metadata.h"
 #include "png_saver.h"
 #include "progress_dots.h"
 #include "scope_window.h"
 #include "version.h"
-#include "video_compare_icon.h"
+#include "transport_button_art.h"
 #include "vmaf_calculator.h"
+#ifdef _WIN32
+#include "SDL_syswm.h"
+#endif
 #include "window_fit.h"
 #include "zoom_transform.h"
 extern "C" {
 #include <libavfilter/avfilter.h>
+#include <libavutil/dict.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/mastering_display_metadata.h>
 #include <libavutil/rational.h>
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 }
 
 static const SDL_Color BACKGROUND_COLOR = {54, 69, 79, 0};
-static const SDL_Color LOOP_OFF_LABEL_COLOR = {0, 0, 0, 0};
-static const SDL_Color LOOP_FW_LABEL_COLOR = {80, 127, 255, 0};
 static const SDL_Color LOOP_PP_LABEL_COLOR = {191, 95, 60, 0};
 static const SDL_Color TEXT_COLOR = {255, 255, 255, 0};
 static const SDL_Color HELP_TEXT_PRIMARY_COLOR = {255, 255, 255, 0};
@@ -46,7 +51,20 @@ static const SDL_Color POSITION_COLOR = {255, 255, 192, 0};
 static const SDL_Color TARGET_COLOR = {200, 200, 140, 0};
 static const SDL_Color ZOOM_COLOR = {255, 165, 0, 0};
 static const SDL_Color PLAYBACK_SPEED_COLOR = {0, 192, 160, 0};
-static const SDL_Color BUFFER_COLOR = {160, 225, 192, 0};
+static const SDL_Color TRANSPORT_PANEL_COLOR = {18, 21, 24, 0};
+static const SDL_Color TRANSPORT_PANEL_BORDER_COLOR = {78, 86, 94, 0};
+static const SDL_Color TRANSPORT_TRACK_COLOR = {86, 92, 98, 0};
+static const SDL_Color TRANSPORT_PROGRESS_COLOR = {107, 210, 132, 0};
+static const SDL_Color TRANSPORT_PLAYHEAD_COLOR = {38, 196, 224, 0};
+static const char* const LOOP_MODE_TOOLTIP =
+    "Loop mode (click to cycle: OFF, FW, BW, PP)\n"
+    "OFF: no loop.\n"
+    "FW: loop forward through the buffered frames.\n"
+    "BW: loop backward through the buffered frames (same as the Play backward button).\n"
+    "PP: ping-pong, forward and backward.";
+static const SDL_Color TRANSPORT_BUTTON_COLOR = {34, 39, 44, 0};
+static const SDL_Color TRANSPORT_BUTTON_HOVER_COLOR = {49, 58, 64, 0};
+static const SDL_Color TRANSPORT_MUTED_TEXT_COLOR = {166, 176, 184, 0};
 static const int BACKGROUND_ALPHA = 100;
 
 static const int MOUSE_WHEEL_SCROLL_STEPS_TO_DOUBLE = 12;
@@ -64,6 +82,9 @@ static const int HELP_TEXT_HORIZONTAL_MARGIN = 26;
 
 static const int MIN_WINDOW_WIDTH = 4;
 static const int MIN_WINDOW_HEIGHT = 1;
+static const int TRANSPORT_PANEL_BASE_HEIGHT = Display::TRANSPORT_PANEL_BASE_HEIGHT;
+static const size_t TEXT_TEXTURE_CACHE_MAX_ENTRIES = 128;
+static const size_t TEXT_TEXTURE_CACHE_MAX_BYTES = 4u * 1024u * 1024u;
 
 auto frame_deleter = [](AVFrame* frame) {
   av_freep(&frame->data[0]);
@@ -79,6 +100,68 @@ inline T check_sdl(T value, const std::string& message) {
   return value;
 }
 
+static SDL_Texture* create_texture_from_surface_counted(SDL_Renderer* renderer, SDL_Surface* surface) {
+  if (PerfMetrics::instance().enabled()) {
+    PerfMetrics::instance().increment_counter("display.surface_texture_creates");
+    if (surface != nullptr) {
+      PerfMetrics::instance().record_value("display.surface_texture_create_pixels", static_cast<double>(surface->w) * static_cast<double>(surface->h), "pixels");
+    }
+  }
+
+  return SDL_CreateTextureFromSurface(renderer, surface);
+}
+
+static std::string text_texture_cache_key(TTF_Font* font, const std::string& text, const SDL_Color& color, const bool wrapped, const Uint32 wrap_width) {
+  std::ostringstream stream;
+  stream << reinterpret_cast<uintptr_t>(font) << '|'
+         << static_cast<int>(color.r) << ','
+         << static_cast<int>(color.g) << ','
+         << static_cast<int>(color.b) << ','
+         << static_cast<int>(color.a) << '|'
+         << (wrapped ? wrap_width : 0) << '|'
+         << text;
+
+  return stream.str();
+}
+
+static size_t approximate_surface_bytes(const SDL_Surface* surface) {
+  if (surface == nullptr || surface->w <= 0 || surface->h <= 0) {
+    return 0;
+  }
+
+  const int bytes_per_pixel = surface->format != nullptr ? std::max(1, static_cast<int>(surface->format->BytesPerPixel)) : 4;
+  return static_cast<size_t>(surface->w) * static_cast<size_t>(surface->h) * static_cast<size_t>(bytes_per_pixel);
+}
+
+static bool display_env_flag_enabled(const char* name) {
+  const char* value = std::getenv(name);
+  if (value == nullptr) {
+    return false;
+  }
+
+  return value[0] == '1' || value[0] == 'y' || value[0] == 'Y' || value[0] == 't' || value[0] == 'T';
+}
+
+static int display_env_int_or_default(const char* name, const int default_value, const int min_value, const int max_value) {
+  const char* value = std::getenv(name);
+  if (value == nullptr || value[0] == '\0') {
+    return default_value;
+  }
+
+  char* end = nullptr;
+  const long parsed = std::strtol(value, &end, 10);
+  if (end == value || *end != '\0') {
+    return default_value;
+  }
+
+  if (parsed < min_value) {
+    return min_value;
+  }
+  if (parsed > max_value) {
+    return max_value;
+  }
+  return static_cast<int>(parsed);
+}
 struct TTF_FontDeleter {
   void operator()(TTF_Font* font) const {
     if (font != nullptr) {
@@ -93,6 +176,46 @@ inline T clamp_range(T v, T lo, T hi) {
   return (v < lo) ? lo : (v > hi) ? hi : v;
 }
 
+static float estimate_high_dpi_drawable_scale(const int display_number) {
+#ifdef _WIN32
+  float ddpi = 0.0F;
+  float hdpi = 0.0F;
+  float vdpi = 0.0F;
+  if (SDL_GetDisplayDPI(display_number, &ddpi, &hdpi, &vdpi) == 0) {
+    float dpi = 0.0F;
+    if (hdpi > 0.0F && vdpi > 0.0F) {
+      dpi = (hdpi + vdpi) * 0.5F;
+    } else if (ddpi > 0.0F) {
+      dpi = ddpi;
+    }
+
+    if (dpi > 0.0F) {
+      return clamp_range(dpi / 96.0F, 1.0F, 4.0F);
+    }
+  }
+#else
+  (void)display_number;
+#endif
+
+  return 2.0F;
+}
+
+static int window_size_for_drawable_size(const int drawable_size, const float drawable_to_window_scale, const int min_size) {
+  const float safe_scale = std::max(0.001F, drawable_to_window_scale);
+  return std::max(min_size, static_cast<int>(std::lround(static_cast<float>(drawable_size) / safe_scale)));
+}
+
+static int estimate_transport_panel_height_drawable(const float drawable_to_window_scale, const float ui_scale) {
+  const float safe_drawable_scale = std::max(0.001F, drawable_to_window_scale);
+  const float panel_scale = std::max(1.0F, safe_drawable_scale * ui_scale);
+  return std::max(56, static_cast<int>(std::lround(static_cast<float>(TRANSPORT_PANEL_BASE_HEIGHT) * panel_scale)));
+}
+
+static int estimate_transport_panel_height_window(const float drawable_to_window_scale, const float ui_scale) {
+  const float safe_drawable_scale = std::max(0.001F, drawable_to_window_scale);
+  return std::max(1, static_cast<int>(std::lround(static_cast<float>(estimate_transport_panel_height_drawable(safe_drawable_scale, ui_scale)) / safe_drawable_scale)));
+}
+
 inline uint32_t clamp_u32(int v, uint32_t hi) {
   return (v < 0) ? 0u : (v > (int)hi ? hi : (uint32_t)v);
 }
@@ -103,6 +226,17 @@ inline int clamp_int_to_byte_range(int value) {
 
 inline int clamp_int_to_10_bpc_range(int value) {
   return clamp_range(value, 0, 1023);
+}
+
+// RGB48 (16-bit) -> 10-bit with correct rounding: round(v * 1023 / 65535). A plain >> 6 truncates, a systematic -0.5 LSB bias.
+inline uint32_t rgb48_to_10_bpc(const uint32_t value) {
+  const uint32_t result = (value * 1023u + 32767u) / 65535u;
+  return result > 1023u ? 1023u : result;
+}
+
+// 10-bit -> 16-bit expansion (1023 -> 65535); rgb48_to_10_bpc() round-trips it exactly.
+inline uint32_t expand_10_bpc_to_16_bit(const uint32_t value) {
+  return (value * 1025u) >> 4;
 }
 
 inline uint8_t clamp_int_to_byte(int value) {
@@ -125,6 +259,7 @@ struct BitDepthTraits<8> {
   static constexpr uint32_t MaxCode = 255u;
   static constexpr int PackShift = 0;          // stored as 8b
   static inline int to10(int v) { return v; }  // already 8-bit working domain
+  static inline int load(P v) { return (int)v; }  // plane sample -> working domain
   static inline P from10(uint32_t v) { return (P)clamp_u32((int)v, MaxCode); }
 };
 
@@ -134,6 +269,7 @@ struct BitDepthTraits<10> {
   static constexpr uint32_t MaxCode = 1023u;
   static constexpr int PackShift = 6;          // stored as 16b with <<6
   static inline int to10(int v) { return v; }  // values in working domain are 10b
+  static inline int load(P v) { return (int)rgb48_to_10_bpc(v); }  // RGB48 plane sample -> 10b (rounded)
   static inline P from10(uint32_t v) { return (P)(clamp_u32((int)v, MaxCode) << PackShift); }
 };
 
@@ -167,11 +303,12 @@ static bool should_suffix_right_file_number_1(const std::string& left_file_name,
 }
 
 static std::string format_right_file_label(const std::string& left_file_name, const std::string& right_file_name, const size_t right_file_number) {
+  const std::string right_label = get_file_name_and_extension(right_file_name);
   if (right_file_number >= 2 || (right_file_number == 1 && should_suffix_right_file_number_1(left_file_name, right_file_name))) {
-    return right_file_name + string_sprintf(" <%zu>", right_file_number);
+    return right_label + string_sprintf(" <%zu>", right_file_number);
   }
 
-  return right_file_name;
+  return right_label;
 }
 
 static std::pair<std::string, std::string> hud_filename_labels(const std::string& left_file_name, const std::string& right_file_name, const size_t active_right_index) {
@@ -207,6 +344,43 @@ static std::string format_position_difference(const float position1, const float
   return " (+" + format_position(position1_rounded - position2_rounded, true) + ")";
 }
 
+// HUD row "frame N": 0-based index derived from the pts and the stream frame rate (same convention as the ffmpeg "n" variable).
+// Falls back to the frame duration when no reliable stream frame rate is known.
+static std::string hud_frame_number_text(const AVFrame* frame, const double stream_frame_rate) {
+  if (frame == nullptr || frame->pts == AV_NOPTS_VALUE) {
+    return "";
+  }
+
+  double frame_rate = stream_frame_rate;
+  if (!(frame_rate > 0.0)) {
+    const double duration_secs = static_cast<double>(ffmpeg::frame_duration(frame)) * AV_TIME_TO_SEC;
+    if (!(duration_secs > 0.0)) {
+      return "";
+    }
+    frame_rate = 1.0 / duration_secs;
+  }
+
+  const double pts_secs = static_cast<double>(frame->pts) * AV_TIME_TO_SEC;
+  return string_sprintf("frame %lld", static_cast<long long>(std::llround(pts_secs * frame_rate)));
+}
+
+static float sync_pts_in_secs(const AVFrame* frame) {
+  static constexpr const char* VIDEO_COMPARE_SYNC_PTS_METADATA = "video_compare_sync_pts";
+
+  if (frame != nullptr) {
+    const AVDictionaryEntry* sync_pts_entry = av_dict_get(frame->metadata, VIDEO_COMPARE_SYNC_PTS_METADATA, nullptr, 0);
+    if (sync_pts_entry != nullptr) {
+      char* end = nullptr;
+      const int64_t sync_pts = std::strtoll(sync_pts_entry->value, &end, 10);
+      if ((end != sync_pts_entry->value) && (*end == '\0')) {
+        return static_cast<float>(sync_pts * AV_TIME_TO_SEC);
+      }
+    }
+  }
+
+  return ffmpeg::pts_in_secs(frame);
+}
+
 static std::string to_hex(const uint32_t value, const int width) {
   std::stringstream sstream;
   sstream << std::setfill('0') << std::setw(width) << std::hex << value;
@@ -221,13 +395,21 @@ static std::string format_libav_version(unsigned version) {
   return string_sprintf("%2u.%2u.%3u", major, minor, micro);
 }
 
-SDL::SDL() {
-  // Let SDL use logical window coordinates on high-DPI displays, while the
-  // renderer uses physical pixels. Other video backends ignore this hint.
-  // Use the string literal for compatibility with older SDL2 headers.
-  if (SDL_GetHint("SDL_WINDOWS_DPI_SCALING") == nullptr) {
-    SDL_SetHint("SDL_WINDOWS_DPI_SCALING", "1");
+auto get_metadata_int_value = [](const AVFrame* frame, const std::string& key, const int default_value) -> int {
+  const AVDictionaryEntry* entry = av_dict_get(frame->metadata, key.c_str(), nullptr, 0);
+
+  return entry ? std::atoi(entry->value) : default_value;
+};
+
+SDL::SDL(const bool high_dpi_allowed) {
+#ifdef _WIN32
+  if (high_dpi_allowed) {
+    SDL_SetHint(SDL_HINT_WINDOWS_DPI_AWARENESS, "permonitorv2");
   }
+#else
+  (void)high_dpi_allowed;
+#endif
+
   check_sdl(SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER) == 0, "SDL init");
   check_sdl(TTF_Init() == 0, "TTF init");
 }
@@ -252,10 +434,12 @@ Display::Display(const int display_number,
                  const std::tuple<int, int> window_size,
                  const unsigned width,
                  const unsigned height,
+                 const double timeline_start,
                  const double duration,
                  const float wheel_sensitivity,
                  const bool start_in_subtraction_mode,
                  const bool start_in_fullscreen,
+                 const AppIcon app_icon,
                  const std::string& left_file_name,
                  const std::string& right_file_name)
     : display_number_{display_number},
@@ -272,18 +456,37 @@ Display::Display(const int display_number,
       conversion_fit_{conversion_fit},
       video_width_{0},
       video_height_{0},
+      timeline_start_{timeline_start},
       duration_{duration},
       start_in_fullscreen_{start_in_fullscreen},
       subtraction_mode_{start_in_subtraction_mode},
       pending_verbose_print_{verbose},
+      disable_video_texture_upload_cache_{display_env_flag_enabled("VIDEO_COMPARE_DISABLE_VIDEO_UPLOAD_CACHE")},
+      disable_text_texture_cache_{display_env_flag_enabled("VIDEO_COMPARE_DISABLE_TEXT_TEXTURE_CACHE")},
+      perf_auto_right_switch_interval_ms_{display_env_int_or_default("VIDEO_COMPARE_PERF_AUTO_RIGHT_SWITCH_MS", 0, 0, 600000)},
+      perf_auto_video_sync_after_ms_{display_env_int_or_default("VIDEO_COMPARE_PERF_AUTO_SYNC_AFTER_MS", 0, 0, 600000)},
+      sdl_{high_dpi_allowed},
       wheel_sensitivity_{wheel_sensitivity} {
+  if (PerfMetrics::instance().enabled()) {
+    PerfMetrics::instance().add_metadata("display.video_texture_upload_cache", disable_video_texture_upload_cache_ ? "disabled" : "enabled");
+    PerfMetrics::instance().add_metadata("display.text_texture_cache", disable_text_texture_cache_ ? "disabled" : "enabled");
+    PerfMetrics::instance().add_metadata("display.perf_auto_right_switch_ms", std::to_string(perf_auto_right_switch_interval_ms_));
+    PerfMetrics::instance().add_metadata("display.perf_auto_sync_after_ms", std::to_string(perf_auto_video_sync_after_ms_));
+  }
+
   const int auto_width = mode == Mode::HStack ? width * 2 : width;
   const int auto_height = mode == Mode::VStack ? height * 2 : height;
+  const bool has_explicit_window_size = std::get<0>(window_size) >= 0 || std::get<1>(window_size) >= 0;
+  const bool auto_size_for_video_pixels = !fit_window_to_usable_bounds && !has_explicit_window_size;
+  const float estimated_drawable_scale = high_dpi_allowed_ ? estimate_high_dpi_drawable_scale(display_number) : 1.0F;
 
   int window_x;
   int window_y;
   int window_width;
   int window_height;
+  const bool target_startup_drawable_size = high_dpi_allowed_ && !fit_window_to_usable_bounds;
+  int requested_drawable_width = 0;
+  int requested_drawable_height = 0;
 
   // account for window frame and title bar (shared with the W fit-to-video shortcut)
   constexpr int border_width = window_fit::kFrameBorderWidth;
@@ -311,19 +514,38 @@ Display::Display(const int display_number,
 
     window_x = SDL_WINDOWPOS_UNDEFINED_DISPLAY(display_number);
     window_y = SDL_WINDOWPOS_UNDEFINED_DISPLAY(display_number);
+
+    if (auto_size_for_video_pixels) {
+      window_height += estimate_transport_panel_height_window(estimated_drawable_scale, ui_scale_);
+    }
+
+    requested_drawable_width = window_width;
+    requested_drawable_height = window_height;
+    if (auto_size_for_video_pixels) {
+      requested_drawable_height = auto_height + estimate_transport_panel_height_drawable(estimated_drawable_scale, ui_scale_);
+    }
+
+    if (high_dpi_allowed_) {
+      window_width = window_size_for_drawable_size(window_width, estimated_drawable_scale, MIN_WINDOW_WIDTH);
+      window_height = window_size_for_drawable_size(requested_drawable_height, estimated_drawable_scale, MIN_WINDOW_HEIGHT);
+    }
   } else {
     const int usable_width = std::max(bounds.w - border_width, MIN_WINDOW_WIDTH);
     const int usable_height = std::max(bounds.h - border_height, MIN_WINDOW_HEIGHT);
+    const int estimated_panel_height = estimate_transport_panel_height_window(estimated_drawable_scale, ui_scale_);
+    const int usable_content_height = std::max(MIN_WINDOW_HEIGHT, usable_height - estimated_panel_height);
 
     const float aspect_ratio = static_cast<float>(auto_width) / static_cast<float>(auto_height);
-    const float usable_aspect_ratio = static_cast<float>(usable_width) / static_cast<float>(usable_height);
+    const float usable_aspect_ratio = static_cast<float>(usable_width) / static_cast<float>(usable_content_height);
 
     if (usable_aspect_ratio > aspect_ratio) {
-      window_height = usable_height;
-      window_width = static_cast<int>(window_height * aspect_ratio);
+      const int content_height = usable_content_height;
+      window_height = content_height + estimated_panel_height;
+      window_width = static_cast<int>(content_height * aspect_ratio);
     } else {
       window_width = usable_width;
-      window_height = static_cast<int>(window_width / aspect_ratio);
+      const int content_height = static_cast<int>(window_width / aspect_ratio);
+      window_height = content_height + estimated_panel_height;
     }
 
     const window_fit::WindowPosition origin = window_fit::centered_window_position({bounds.x, bounds.y, bounds.w, bounds.h}, window_width, window_height, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
@@ -338,29 +560,14 @@ Display::Display(const int display_number,
     throw std::runtime_error{"Window height cannot be less than " + std::to_string(MIN_WINDOW_HEIGHT)};
   }
 
-  // With -d the requested dimensions describe physical drawable pixels.
-  // Start with a reasonably sized window to measure its actual pixel density;
-  // this is not a constraint on the final requested size.
-  const bool physical_startup_size = high_dpi_allowed_ && !fit_window_to_usable_bounds;
-  const int initial_width = physical_startup_size ? std::min(window_width, std::max(bounds.w - border_width, MIN_WINDOW_WIDTH)) : window_width;
-  const int initial_height = physical_startup_size ? std::min(window_height, std::max(bounds.h - border_height, MIN_WINDOW_HEIGHT)) : window_height;
+  // (fork) high-DPI startup: window_width / window_height already target drawable pixels (estimated scale, corrected after creation below)
+  const int initial_width = window_width;
+  const int initial_height = window_height;
   const int create_window_flags = SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE;
   window_ = check_sdl(
       SDL_CreateWindow(format_window_title(left_file_name, right_file_name).c_str(), window_x, window_y, initial_width, initial_height, high_dpi_allowed_ ? create_window_flags | SDL_WINDOW_ALLOW_HIGHDPI : create_window_flags), "window");
 
-  SDL_RWops* embedded_icon = check_sdl(SDL_RWFromConstMem(VIDEO_COMPARE_ICON_BMP, VIDEO_COMPARE_ICON_BMP_LEN), "get pointer to icon");
-  SDL_Surface* icon_surface = check_sdl(SDL_LoadBMP_RW(embedded_icon, 1), "load icon");
-
-#ifdef _WIN32
-  SDL_Surface* resized_icon_surface = SDL_CreateRGBSurface(0, 64, 64, 32, 0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000);
-  SDL_BlitScaled(icon_surface, nullptr, resized_icon_surface, nullptr);
-  SDL_SetWindowIcon(window_, resized_icon_surface);
-  SDL_FreeSurface(resized_icon_surface);
-#else
-  SDL_SetWindowIcon(window_, icon_surface);
-#endif
-
-  SDL_FreeSurface(icon_surface);
+  set_app_icon(app_icon);
 
   renderer_ = check_sdl(SDL_CreateRenderer(window_, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC), "renderer");
   // Use native drawable pixels. Setting SDL's logical size would also remap
@@ -371,34 +578,31 @@ Display::Display(const int display_number,
   SDL_RenderClear(renderer_);
   SDL_RenderPresent(renderer_);
 
-  const auto query_initial_geometry = [this]() {
-    int drawable_w = 0, drawable_h = 0, window_w = 0, window_h = 0;
-    SDL_GetWindowSize(window_, &window_w, &window_h);
-    if (SDL_GetRendererOutputSize(renderer_, &drawable_w, &drawable_h) != 0 || drawable_w <= 0 || drawable_h <= 0 || window_w <= 0 || window_h <= 0) {
-      return false;
-    }
-    drawable_width_ = drawable_w;
-    drawable_height_ = drawable_h;
-    window_width_ = window_w;
-    window_height_ = window_h;
-    return true;
-  };
+  query_render_output_size(drawable_width_, drawable_height_);
+  SDL_GetWindowSize(window_, &window_width_, &window_height_);
 
-  check_sdl(query_initial_geometry(), "get initial window and renderer geometry");
-  startup_window_size_ = {window_width_, window_height_};
+  if (target_startup_drawable_size && requested_drawable_width > 0 && requested_drawable_height > 0 && window_width_ > 0 && window_height_ > 0) {
+    const float measured_width_scale = static_cast<float>(drawable_width_) / static_cast<float>(window_width_);
+    const float measured_height_scale = static_cast<float>(drawable_height_) / static_cast<float>(window_height_);
+    const int corrected_window_width = window_size_for_drawable_size(requested_drawable_width, measured_width_scale, MIN_WINDOW_WIDTH);
+    const int measured_target_drawable_height =
+        auto_size_for_video_pixels ? auto_height + estimate_transport_panel_height_drawable(measured_height_scale, ui_scale_) : requested_drawable_height;
+    const int corrected_window_height = window_size_for_drawable_size(measured_target_drawable_height, measured_height_scale, MIN_WINDOW_HEIGHT);
+    const bool drawable_size_mismatch = std::abs(drawable_width_ - requested_drawable_width) > 1 || std::abs(drawable_height_ - measured_target_drawable_height) > 1;
 
-  if (physical_startup_size) {
-    const int target_w = display_pixel_scale::window_size_for_drawable(window_width, window_width_, drawable_width_, MIN_WINDOW_WIDTH);
-    const int target_h = display_pixel_scale::window_size_for_drawable(window_height, window_height_, drawable_height_, MIN_WINDOW_HEIGHT);
+    if (drawable_size_mismatch && (corrected_window_width != window_width_ || corrected_window_height != window_height_)) {
+      SDL_SetWindowSize(window_, corrected_window_width, corrected_window_height);
+      query_render_output_size(drawable_width_, drawable_height_);
+      SDL_GetWindowSize(window_, &window_width_, &window_height_);
 
-    startup_window_size_ = {target_w, target_h};
-    if (target_w != window_width_ || target_h != window_height_) {
-      SDL_SetWindowSize(window_, target_w, target_h);
-      // A delayed resize is handled by the normal SDL window events.
-      query_initial_geometry();
+      SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
+      SDL_RenderClear(renderer_);
+      SDL_RenderPresent(renderer_);
     }
   }
-  window_aspect_ratio_ = static_cast<float>(startup_window_size_[0]) / static_cast<float>(startup_window_size_[1]);
+
+  window_aspect_ratio_ = static_cast<float>(window_width_) / static_cast<float>(std::max(1, window_height_));
+  startup_window_size_ = {window_width_, window_height_};
   saved_window_size_ = startup_window_size_;
 
   // Check if window is larger than display and warn user
@@ -418,7 +622,7 @@ Display::Display(const int display_number,
   video_to_window_width_factor_ = 1.0F;
   video_to_window_height_factor_ = 1.0F;
 
-  font_scale_ = (drawable_to_window_width_factor_ + drawable_to_window_height_factor_) / 2.0F;
+  font_scale_ = compute_ui_density_scale();
 
   border_extension_ = 3 * font_scale_;
   double_border_extension_ = border_extension_ * 2;
@@ -431,7 +635,7 @@ Display::Display(const int display_number,
       throw std::logic_error{"CustomFile font mode requires a non-empty path"};
     }
   } else {
-    resolve_embedded_font_for_current_labels();
+    warn_if_labels_not_drawable();
   }
   rebuild_fonts();
   update_hud_text_layout();
@@ -462,7 +666,41 @@ Display::Display(const int display_number,
   }
 }
 
+void Display::set_app_icon(const AppIcon icon) {
+  app_icon_ = icon;
+  SDL_Surface* icon_surface = create_app_icon_surface(icon);
+  if (icon_surface == nullptr) {
+    return;  // keep the current icon: a missing icon must not stop the comparison
+  }
+  SDL_SetWindowIcon(window_, icon_surface);
+  SDL_FreeSurface(icon_surface);
+
+#ifdef _WIN32
+  // SDL scales the single 64x64 surface down for the title bar and the taskbar, which turns the loupe's grid into noise.
+  // The executable carries each icon at 16-256 px (with the simplified loupe at 48 px and below), so hand Windows the
+  // right size for each slot. LR_SHARED icons are owned by the system and must not be destroyed.
+  SDL_SysWMinfo wm_info;
+  SDL_VERSION(&wm_info.version);
+  if (SDL_GetWindowWMInfo(window_, &wm_info) == SDL_TRUE && wm_info.subsystem == SDL_SYSWM_WINDOWS && wm_info.info.win.window != nullptr) {
+    HINSTANCE module = GetModuleHandleW(nullptr);
+    LPCWSTR resource = MAKEINTRESOURCEW(app_icon_resource_id(icon));
+    HANDLE small_icon = LoadImageW(module, resource, IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED);
+    HANDLE big_icon = LoadImageW(module, resource, IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_SHARED);
+    if (small_icon != nullptr) {
+      SendMessageW(wm_info.info.win.window, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(small_icon));
+    }
+    if (big_icon != nullptr) {
+      SendMessageW(wm_info.info.win.window, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(big_icon));
+    }
+  }
+#endif
+}
+
 Display::~Display() {
+  settings_dialog_.reset();  // its textures belong to the renderer, which is destroyed after this body
+  clear_temporary_text_textures();
+  clear_text_texture_cache();
+
   clear_hud_text_caches();
   SDL_DestroyTexture(video_texture_linear_);
   SDL_DestroyTexture(video_texture_nn_);
@@ -479,6 +717,9 @@ Display::~Display() {
 
   TTF_CloseFont(small_font_);
   TTF_CloseFont(big_font_);
+  TTF_CloseFont(transport_font_);
+  TTF_CloseFont(ui_transport_font_);
+  TTF_CloseFont(ui_big_font_);
 
   SDL_FreeCursor(normal_mode_cursor_);
   SDL_FreeCursor(pan_mode_cursor_);
@@ -493,8 +734,15 @@ Display::~Display() {
     delete[] right_buffer_;
   }
 
+  release_transport_icon_textures();
   SDL_DestroyRenderer(renderer_);
   SDL_DestroyWindow(window_);
+}
+
+void Display::release_transport_icon_textures() {
+  transport_loop_icon_texture_.release();
+  transport_sync_icon_texture_.release();
+  transport_icon_textures_ready_ = false;
 }
 
 void Display::recreate_video_textures_for_current_mode() {
@@ -509,15 +757,16 @@ void Display::recreate_video_textures_for_current_mode() {
 
   auto create_video_texture = [&](const std::string& scale_quality) {
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, scale_quality.c_str());
-    return check_sdl(SDL_CreateTexture(renderer_, use_10_bpc_ ? SDL_PIXELFORMAT_ARGB2101010 : SDL_PIXELFORMAT_RGB24, SDL_TEXTUREACCESS_STREAMING, mode_ == Mode::HStack ? video_width_ * 2 : video_width_,
-                                       mode_ == Mode::VStack ? video_height_ * 2 : video_height_),
-                     "video texture " + scale_quality);
+    SDL_Texture* texture = check_sdl(SDL_CreateTexture(renderer_, use_10_bpc_ ? SDL_PIXELFORMAT_ARGB2101010 : SDL_PIXELFORMAT_RGB24, SDL_TEXTUREACCESS_STREAMING, mode_ == Mode::HStack ? video_width_ * 2 : video_width_,
+                                                       mode_ == Mode::VStack ? video_height_ * 2 : video_height_),
+                                     "video texture " + scale_quality);
+    check_sdl(SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_NONE) == 0, "video texture blend mode " + scale_quality);
+    return texture;
   };
 
   video_texture_linear_ = create_video_texture("linear");
   video_texture_nn_ = create_video_texture("nearest");
-  cached_split_texture_ = nullptr;
-  split_texture_upload_cache_.reset(video_width_);
+  invalidate_video_texture_upload_state();
 }
 
 void Display::apply_window_size_and_relayout(const int target_w, const int target_h, const bool force_layout_refresh) {
@@ -670,19 +919,65 @@ bool Display::detect_fullscreen_like_state() const {
   }
 
   constexpr int tolerance = 4;
-  const auto near = [&](const int a, const int b) { return std::abs(a - b) <= tolerance; };
-  const bool fills_display_bounds = near(window_x, display_bounds.x) && near(window_y, display_bounds.y) && near(window_w, display_bounds.w) && near(window_h, display_bounds.h);
-  const bool fills_usable_bounds = near(window_x, usable_bounds.x) && near(window_y, usable_bounds.y) && near(window_w, usable_bounds.w) && near(window_h, usable_bounds.h);
+  const auto is_near = [&](const int a, const int b) { return std::abs(a - b) <= tolerance; };
+  const bool fills_display_bounds = is_near(window_x, display_bounds.x) && is_near(window_y, display_bounds.y) && is_near(window_w, display_bounds.w) && is_near(window_h, display_bounds.h);
+  const bool fills_usable_bounds = is_near(window_x, usable_bounds.x) && is_near(window_y, usable_bounds.y) && is_near(window_w, usable_bounds.w) && is_near(window_h, usable_bounds.h);
 
   return fills_display_bounds || fills_usable_bounds;
 }
 
+void Display::query_render_output_size(int& drawable_w, int& drawable_h) const {
+  drawable_w = 0;
+  drawable_h = 0;
+
+  if (renderer_ != nullptr && SDL_GetRendererOutputSize(renderer_, &drawable_w, &drawable_h) == 0 && drawable_w > 0 && drawable_h > 0) {
+    return;
+  }
+
+  SDL_GL_GetDrawableSize(window_, &drawable_w, &drawable_h);
+}
+
+float Display::compute_ui_density_scale() const {
+  const float drawable_scale = (drawable_to_window_width_factor_ + drawable_to_window_height_factor_) / 2.0F;
+  float dpi_scale = 0.0F;
+
+#ifdef _WIN32
+  if (high_dpi_allowed_ && window_ != nullptr) {
+    SDL_SysWMinfo wm_info;
+    SDL_VERSION(&wm_info.version);
+    if (SDL_GetWindowWMInfo(window_, &wm_info) == SDL_TRUE && wm_info.subsystem == SDL_SYSWM_WINDOWS && wm_info.info.win.window != nullptr) {
+      using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+      HMODULE user32 = GetModuleHandleA("user32.dll");
+      if (user32 != nullptr) {
+        union {
+          FARPROC proc;
+          GetDpiForWindowFn fn;
+        } get_dpi_for_window{GetProcAddress(user32, "GetDpiForWindow")};
+        if (get_dpi_for_window.fn != nullptr) {
+          const UINT dpi = get_dpi_for_window.fn(wm_info.info.win.window);
+          if (dpi > 0) {
+            dpi_scale = static_cast<float>(dpi) / 96.0F;
+          }
+        }
+      }
+    }
+  }
+#endif
+
+  if (dpi_scale > 0.0F) {
+    return clamp_range(dpi_scale, 1.0F, 4.0F);
+  }
+
+  return std::max(1.0F, drawable_scale);
+}
+
 std::array<int, 2> Display::compute_mode_switch_target_window_size() const {
-  const float target_aspect_ratio = std::max(compute_active_content_aspect_ratio(), 0.001F);
-  const double current_area = static_cast<double>(std::max(window_width_, MIN_WINDOW_WIDTH)) * static_cast<double>(std::max(window_height_, MIN_WINDOW_HEIGHT));
+  const float target_aspect_ratio = std::max(compute_aspect_lock_content_aspect_ratio(), 0.001F);
+  const int current_content_h = std::max(1, window_height_ - transport_panel_height_window());
+  const double current_area = static_cast<double>(std::max(window_width_, MIN_WINDOW_WIDTH)) * static_cast<double>(std::max(current_content_h, MIN_WINDOW_HEIGHT));
 
   int target_w = std::max(MIN_WINDOW_WIDTH, static_cast<int>(std::round(std::sqrt(current_area * target_aspect_ratio))));
-  int target_h = std::max(MIN_WINDOW_HEIGHT, static_cast<int>(std::round(std::sqrt(current_area / target_aspect_ratio))));
+  int target_h = compute_window_height_for_content_width(target_w, target_aspect_ratio);
 
   int display_index = SDL_GetWindowDisplayIndex(window_);
   if (display_index < 0) {
@@ -697,7 +992,11 @@ std::array<int, 2> Display::compute_mode_switch_target_window_size() const {
     if (target_w > max_w || target_h > max_h) {
       const float scale = std::min(static_cast<float>(max_w) / static_cast<float>(std::max(1, target_w)), static_cast<float>(max_h) / static_cast<float>(std::max(1, target_h)));
       target_w = std::max(1, static_cast<int>(std::round(static_cast<float>(target_w) * scale)));
-      target_h = std::max(1, static_cast<int>(std::round(static_cast<float>(target_h) * scale)));
+      target_h = compute_window_height_for_content_width(target_w, target_aspect_ratio);
+      if (target_h > max_h) {
+        target_h = max_h;
+        target_w = compute_window_width_for_content_height(target_h, target_aspect_ratio);
+      }
     }
 
     const int min_w = std::min(MIN_WINDOW_WIDTH, max_w);
@@ -772,14 +1071,9 @@ void Display::reinitialize_video_dimensions(const unsigned width, const unsigned
 }
 
 void Display::print_verbose_info() {
-  const auto active_font_verbose_label = [this]() -> std::string {
-    if (font_selection_.mode == FontMode::CustomFile) {
-      return font_selection_.custom_file_path;
-    }
-    return embedded_font_display_name(active_embedded_font_);
-  };
+  const auto active_font_verbose_label = [this]() -> std::string { return ui_font_display_name(font_selection_); };
 
-  std::cout << "Main program version:  " << VersionInfo::version << std::endl;
+  std::cout << "Main program version:  " << VersionInfo::version << " " << VersionInfo::mod << std::endl;
   std::cout << "Video size:            " << video_width_ << "x" << video_height_ << std::endl;
   std::cout << "Video duration:        " << format_duration(duration_) << std::endl;
   std::cout << "Display mode:          " << mode_to_string(mode_) << std::endl;
@@ -854,12 +1148,20 @@ void Display::rebuild_fonts() {
   static constexpr int MAX_BIG_FONT_SIZE = 96;
 
   const float scaled_font = font_scale_ * ui_scale_;
-  const int small_font_size = clamp_range(static_cast<int>(std::lround(16.0F * scaled_font)), MIN_SMALL_FONT_SIZE, MAX_SMALL_FONT_SIZE);
-  const int big_font_size = clamp_range(static_cast<int>(std::lround(24.0F * scaled_font)), MIN_BIG_FONT_SIZE, MAX_BIG_FONT_SIZE);
+  const int small_font_size = clamp_range(static_cast<int>(std::lround(15.0F * scaled_font)), MIN_SMALL_FONT_SIZE, MAX_SMALL_FONT_SIZE);
+  const int big_font_size = clamp_range(static_cast<int>(std::lround(22.0F * scaled_font)), MIN_BIG_FONT_SIZE, MAX_BIG_FONT_SIZE);
+  const int transport_font_size = clamp_range(static_cast<int>(std::lround(12.0F * scaled_font)), 10, 48);
 
-  TTF_FontPtr new_small{open_ui_font_at_size(font_selection_, active_embedded_font_, small_font_size, "small text")};
-  TTF_FontPtr new_large{open_ui_font_at_size(font_selection_, active_embedded_font_, big_font_size, "large text")};
+  TTF_FontPtr new_small{open_ui_font_at_size(font_selection_, small_font_size, "small text")};
+  TTF_FontPtr new_large{open_ui_font_at_size(font_selection_, big_font_size, "large text")};
+  TTF_FontPtr new_transport{open_ui_font_at_size(font_selection_, transport_font_size, "transport text")};
+  TTF_FontPtr new_ui_transport{open_interface_font_at_size(font_selection_, transport_font_size, FontWeight::Regular, "interface text")};
+  TTF_FontPtr new_ui_large{open_interface_font_at_size(font_selection_, big_font_size, FontWeight::Regular, "notification text")};
 
+  // cached text textures are keyed by font
+  release_transport_icon_textures();
+  clear_temporary_text_textures();
+  clear_text_texture_cache();
   clear_hud_text_caches();
   if (small_font_ != nullptr) {
     TTF_CloseFont(small_font_);
@@ -867,29 +1169,39 @@ void Display::rebuild_fonts() {
   if (big_font_ != nullptr) {
     TTF_CloseFont(big_font_);
   }
+  if (transport_font_ != nullptr) {
+    TTF_CloseFont(transport_font_);
+  }
+  if (ui_transport_font_ != nullptr) {
+    TTF_CloseFont(ui_transport_font_);
+  }
+  if (ui_big_font_ != nullptr) {
+    TTF_CloseFont(ui_big_font_);
+  }
 
   small_font_ = new_small.release();
   big_font_ = new_large.release();
+  transport_font_ = new_transport.release();
+  ui_transport_font_ = new_ui_transport.release();
+  ui_big_font_ = new_ui_large.release();
+  transport_label_width_font_ = nullptr;  // the label widths are measured with the interface font
 }
 
-bool Display::resolve_embedded_font_for_current_labels() {
-  const EmbeddedFont previous = active_embedded_font_;
-  const auto labels = hud_filename_labels(left_file_name_, right_file_name_, active_right_index_);
-
-  if (font_selection_.mode == FontMode::Auto) {
-    bool malformed = false;
-    TTF_Font* probe = open_ui_font_at_size(FontSelection{FontMode::SourceCodePro, {}}, EmbeddedFont::SourceCodePro, 16, "probe");
-    active_embedded_font_ = resolve_auto_embedded_font(probe, labels.first, labels.second, &malformed);
-    TTF_CloseFont(probe);
-
-    if (malformed && pending_verbose_print_) {
-      std::cout << "WARNING: Malformed UTF-8 in filename label; selecting Sarasa (encoding is unchanged)." << std::endl;
-    }
-  } else {
-    active_embedded_font_ = embedded_font_for_forced_mode(font_selection_.mode);
+void Display::warn_if_labels_not_drawable() {
+  if (!pending_verbose_print_) {
+    return;
   }
 
-  return active_embedded_font_ != previous;
+  const auto labels = hud_filename_labels(left_file_name_, right_file_name_, active_right_index_);
+  TTF_FontPtr probe{open_ui_font_at_size(FontSelection{FontMode::SourceCodePro, {}}, 16, "probe")};
+  const AutoFontLabelReport report = inspect_auto_font_labels(probe.get(), labels.first, labels.second);
+
+  if (report.malformed_utf8) {
+    std::cout << "WARNING: Malformed UTF-8 in filename label; drawing it with Source Code Pro (encoding is unchanged)." << std::endl;
+  }
+  if (report.missing_glyphs) {
+    std::cout << "WARNING: Source Code Pro cannot draw some characters of the filename labels; pass a font file with --font to display them." << std::endl;
+  }
 }
 
 void Display::rebuild_font_dependent_ui() {
@@ -925,7 +1237,7 @@ void Display::rebuild_side_ui_textures() {
     }
 
     SDL_Surface* text_surface = render_text_with_fallback(label);
-    ui.text_texture = SDL_CreateTextureFromSurface(renderer_, text_surface);
+    ui.text_texture = create_texture_from_surface_counted(renderer_, text_surface);
     ui.text_width = text_surface->w;
     ui.text_height = text_surface->h;
     SDL_FreeSurface(text_surface);
@@ -934,7 +1246,7 @@ void Display::rebuild_side_ui_textures() {
   side_ui_[LEFT.as_simple_index()].file_stem = strip_ffmpeg_patterns(get_file_stem(left_file_name_));
   side_ui_[RIGHT.as_simple_index()].file_stem = strip_ffmpeg_patterns(get_file_stem(right_file_name_));
 
-  rebuild_side(LEFT, left_file_name_);
+  rebuild_side(LEFT, get_file_name_and_extension(left_file_name_));
   rebuild_side(RIGHT, format_right_file_label(left_file_name_, right_file_name_, active_right_index_ + 1));
 }
 
@@ -953,7 +1265,7 @@ void Display::rebuild_help_textures() {
     int h;
 
     SDL_Surface* surface = TTF_RenderUTF8_Blended_Wrapped(font, text.c_str(), primary_color ? HELP_TEXT_PRIMARY_COLOR : HELP_TEXT_ALTERNATE_COLOR, drawable_width_ - HELP_TEXT_HORIZONTAL_MARGIN * 2);
-    SDL_Texture* texture = SDL_CreateTextureFromSurface(renderer_, surface);
+    SDL_Texture* texture = create_texture_from_surface_counted(renderer_, surface);
     SDL_FreeSurface(surface);
 
     SDL_QueryTexture(texture, nullptr, nullptr, nullptr, &h);
@@ -1050,9 +1362,31 @@ float Display::compute_active_content_aspect_ratio() const {
   return compute_content_aspect_ratio();
 }
 
+float Display::compute_aspect_lock_content_aspect_ratio() const {
+  if (aspect_view_mode_ == AspectViewMode::Stretch) {
+    return compute_content_aspect_ratio();
+  }
+  return compute_active_content_aspect_ratio();
+}
+
+int Display::compute_window_height_for_content_width(const int content_width, const float content_aspect_ratio) const {
+  const int content_h = std::max(1, static_cast<int>(std::round(static_cast<float>(std::max(1, content_width)) / std::max(content_aspect_ratio, 0.001F))));
+  return std::max(MIN_WINDOW_HEIGHT, content_h + transport_panel_height_window());
+}
+
+int Display::compute_window_width_for_content_height(const int window_height, const float content_aspect_ratio) const {
+  const int content_h = std::max(1, window_height - transport_panel_height_window());
+  return std::max(MIN_WINDOW_WIDTH, static_cast<int>(std::round(static_cast<float>(content_h) * std::max(content_aspect_ratio, 0.001F))));
+}
+
+float Display::compute_window_content_aspect_ratio(const int window_width, const int window_height) const {
+  const int content_h = std::max(1, window_height - transport_panel_height_window());
+  return static_cast<float>(std::max(1, window_width)) / static_cast<float>(content_h);
+}
+
 void Display::update_content_window_layout() {
   const int safe_window_w = std::max(1, window_width_);
-  const int safe_window_h = std::max(1, window_height_);
+  const int safe_window_h = std::max(1, window_height_ - transport_panel_height_window());
 
   content_window_ = SDL_Rect{0, 0, safe_window_w, safe_window_h};
 
@@ -1087,11 +1421,8 @@ void Display::handle_window_resize(const bool reset_forced_size_guard, const boo
   int new_window_w = 0;
   int new_window_h = 0;
 
-  // A renderer can be temporarily unavailable during a resize or minimization.
-  // Keep the last valid geometry until SDL reports a usable size again.
-  if (SDL_GetRendererOutputSize(renderer_, &new_drawable_w, &new_drawable_h) != 0) {
-    return;
-  }
+  // Query both logical window size and renderer output size since they can diverge (e.g. high-DPI).
+  query_render_output_size(new_drawable_w, new_drawable_h);
   SDL_GetWindowSize(window_, &new_window_w, &new_window_h);
   if (new_drawable_w <= 0 || new_drawable_h <= 0 || new_window_w <= 0 || new_window_h <= 0) {
     return;
@@ -1113,26 +1444,120 @@ void Display::handle_window_resize(const bool reset_forced_size_guard, const boo
     return;
   }
 
-  // If aspect-ratio locking is enabled, snap the resize to the selected ratio.
-  if (!skip_forced_size && !is_fullscreen_ && aspect_lock_mode_ != AspectLockMode::Off) {
-    const float target_aspect_ratio = (aspect_lock_mode_ == AspectLockMode::Window) ? window_aspect_ratio_ : compute_active_content_aspect_ratio();
+  const bool window_size_changed = new_window_w != window_width_ || new_window_h != window_height_;
+  const bool size_changed = new_drawable_w != drawable_width_ || new_drawable_h != drawable_height_ || window_size_changed;
+  const float current_ui_density_scale = compute_ui_density_scale();
+  const bool ui_density_changed = std::abs(current_ui_density_scale - font_scale_) > 0.01F;
+
+  // Moving to a screen with another DPI keeps the client size in pixels (SDL runs
+  // without SDL_WINDOWS_DPI_SCALING, so the window and drawable sizes are both
+  // physical). Scale the window by the DPI ratio so it keeps its apparent size,
+  // and apply the aspect lock and the usable bounds in the same step. This must
+  // run before the interactive aspect snap: the transport panel height already
+  // follows the new DPI, so the snap would resize the window first and this
+  // scaling was then skipped (100 % -> 175 % kept the physical size and a round
+  // trip shrank the window).
+  const Uint32 window_flags = SDL_GetWindowFlags(window_);
+  const bool can_scale_window_for_dpi = !force_layout_refresh && ui_density_changed && !window_size_changed && !is_fullscreen_ && (window_flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_MAXIMIZED)) == 0 &&
+                                        font_scale_ > 0.0F && current_ui_density_scale > 0.0F;
+  if (can_scale_window_for_dpi) {
+    const float scale_ratio = current_ui_density_scale / font_scale_;
+    if (std::abs(scale_ratio - 1.0F) > 0.01F) {
+      int target_w = std::max(MIN_WINDOW_WIDTH, static_cast<int>(std::lround(static_cast<float>(new_window_w) * scale_ratio)));
+      int target_h = std::max(MIN_WINDOW_HEIGHT, static_cast<int>(std::lround(static_cast<float>(new_window_h) * scale_ratio)));
+
+      const bool content_lock = aspect_lock_mode_ != AspectLockMode::Off && aspect_lock_mode_ != AspectLockMode::Window;
+      const float lock_ratio = (aspect_lock_mode_ == AspectLockMode::Window) ? window_aspect_ratio_ : (content_lock ? compute_aspect_lock_content_aspect_ratio() : 0.0F);
+      const float safe_lock_ratio = std::max(lock_ratio, 0.001F);
+      const auto height_for_width = [&](const int w) {
+        return content_lock ? compute_window_height_for_content_width(w, safe_lock_ratio) : std::max(MIN_WINDOW_HEIGHT, static_cast<int>(std::lround(static_cast<float>(w) / safe_lock_ratio)));
+      };
+      const auto width_for_height = [&](const int h) {
+        return content_lock ? compute_window_width_for_content_height(h, safe_lock_ratio) : std::max(MIN_WINDOW_WIDTH, static_cast<int>(std::lround(static_cast<float>(h) * safe_lock_ratio)));
+      };
+      if (lock_ratio > 0.0F) {
+        target_h = height_for_width(target_w);
+      }
+
+      int display_index = SDL_GetWindowDisplayIndex(window_);
+      if (display_index < 0) {
+        display_index = display_number_;
+      }
+
+      SDL_Rect bounds;
+      const bool has_bounds = SDL_GetDisplayUsableBounds(display_index, &bounds) == 0;
+      // The window size is the client area; keep the frame inside the usable area too.
+      int border_top = 0;
+      int border_left = 0;
+      int border_bottom = 0;
+      int border_right = 0;
+      if (SDL_GetWindowBordersSize(window_, &border_top, &border_left, &border_bottom, &border_right) != 0) {
+        border_top = border_left = border_bottom = border_right = 0;
+      }
+      if (has_bounds) {
+        const int max_w = std::max(MIN_WINDOW_WIDTH, bounds.w - border_left - border_right);
+        const int max_h = std::max(MIN_WINDOW_HEIGHT, bounds.h - border_top - border_bottom);
+        if (target_w > max_w || target_h > max_h) {
+          if (lock_ratio > 0.0F) {
+            if (target_h > max_h) {
+              target_h = max_h;
+              target_w = width_for_height(target_h);
+            }
+            if (target_w > max_w) {
+              target_w = max_w;
+              target_h = height_for_width(target_w);
+            }
+          } else {
+            const float fit = std::min(static_cast<float>(max_w) / static_cast<float>(std::max(1, target_w)), static_cast<float>(max_h) / static_cast<float>(std::max(1, target_h)));
+            target_w = std::max(MIN_WINDOW_WIDTH, static_cast<int>(std::lround(static_cast<float>(target_w) * fit)));
+            target_h = std::max(MIN_WINDOW_HEIGHT, static_cast<int>(std::lround(static_cast<float>(target_h) * fit)));
+          }
+        }
+        target_w = std::min(target_w, max_w);
+        target_h = std::min(target_h, max_h);
+      }
+
+      if (target_w != new_window_w || target_h != new_window_h) {
+        force_window_size(target_w, target_h);
+        if (has_bounds) {
+          // A larger window can now overlap the taskbar or the screen edge: move it back inside.
+          int window_x = 0;
+          int window_y = 0;
+          SDL_GetWindowPosition(window_, &window_x, &window_y);
+          const int clamped_x = std::max(bounds.x + border_left, std::min(window_x, bounds.x + bounds.w - border_right - target_w));
+          const int clamped_y = std::max(bounds.y + border_top, std::min(window_y, bounds.y + bounds.h - border_bottom - target_h));
+          if (clamped_x != window_x || clamped_y != window_y) {
+            SDL_SetWindowPosition(window_, clamped_x, clamped_y);
+          }
+        }
+        return;
+      }
+    }
+  }
+
+  // If aspect-ratio locking is enabled, snap interactive resizes to the selected ratio.
+  // Programmatic relayouts (startup sizing, script-provided window sizes, mode
+  // switches, crop/filter dimension refreshes) already pass an intentional size.
+  const bool allow_interactive_aspect_snap = !reset_forced_size_guard;
+  if (allow_interactive_aspect_snap && !skip_forced_size && !is_fullscreen_ && aspect_lock_mode_ != AspectLockMode::Off) {
+    const float target_aspect_ratio = (aspect_lock_mode_ == AspectLockMode::Window) ? window_aspect_ratio_ : compute_aspect_lock_content_aspect_ratio();
     const float safe_target_aspect_ratio = std::max(target_aspect_ratio, 0.001F);
-    const float current_ratio = static_cast<float>(new_window_w) / static_cast<float>(new_window_h);
+    const float current_ratio = (aspect_lock_mode_ == AspectLockMode::Window) ? static_cast<float>(new_window_w) / static_cast<float>(new_window_h) : compute_window_content_aspect_ratio(new_window_w, new_window_h);
     if (std::abs(current_ratio - safe_target_aspect_ratio) > 0.001F) {
       int target_w = new_window_w;
       int target_h = new_window_h;
 
       if (current_ratio > safe_target_aspect_ratio) {
-        target_w = static_cast<int>(std::round(new_window_h * safe_target_aspect_ratio));
+        target_w = (aspect_lock_mode_ == AspectLockMode::Window) ? static_cast<int>(std::round(new_window_h * safe_target_aspect_ratio)) : compute_window_width_for_content_height(new_window_h, safe_target_aspect_ratio);
         if (target_w < MIN_WINDOW_WIDTH) {
           target_w = MIN_WINDOW_WIDTH;
-          target_h = std::max(MIN_WINDOW_HEIGHT, static_cast<int>(std::round(static_cast<float>(target_w) / safe_target_aspect_ratio)));
+          target_h = (aspect_lock_mode_ == AspectLockMode::Window) ? std::max(MIN_WINDOW_HEIGHT, static_cast<int>(std::round(static_cast<float>(target_w) / safe_target_aspect_ratio))) : compute_window_height_for_content_width(target_w, safe_target_aspect_ratio);
         }
       } else {
-        target_h = static_cast<int>(std::round(new_window_w / safe_target_aspect_ratio));
+        target_h = (aspect_lock_mode_ == AspectLockMode::Window) ? static_cast<int>(std::round(new_window_w / safe_target_aspect_ratio)) : compute_window_height_for_content_width(new_window_w, safe_target_aspect_ratio);
         if (target_h < MIN_WINDOW_HEIGHT) {
           target_h = MIN_WINDOW_HEIGHT;
-          target_w = std::max(MIN_WINDOW_WIDTH, static_cast<int>(std::round(static_cast<float>(target_h) * safe_target_aspect_ratio)));
+          target_w = (aspect_lock_mode_ == AspectLockMode::Window) ? std::max(MIN_WINDOW_WIDTH, static_cast<int>(std::round(static_cast<float>(target_h) * safe_target_aspect_ratio))) : compute_window_width_for_content_height(target_h, safe_target_aspect_ratio);
         }
       }
 
@@ -1143,8 +1568,13 @@ void Display::handle_window_resize(const bool reset_forced_size_guard, const boo
     }
   }
 
-  // No change means we can skip the expensive rebuilds below.
-  if (!force_layout_refresh && new_drawable_w == drawable_width_ && new_drawable_h == drawable_height_ && new_window_w == window_width_ && new_window_h == window_height_) {
+  // Ignore invalid sizes (can occur during platform-specific resize transitions).
+  if (new_drawable_w <= 0 || new_drawable_h <= 0 || new_window_w <= 0 || new_window_h <= 0) {
+    return;
+  }
+
+  // No size or DPI change means we can skip the expensive rebuilds below.
+  if (!force_layout_refresh && !size_changed && !ui_density_changed) {
     return;
   }
 
@@ -1157,7 +1587,7 @@ void Display::handle_window_resize(const bool reset_forced_size_guard, const boo
   drawable_to_window_height_factor_ = static_cast<float>(drawable_height_) / static_cast<float>(window_height_);
   update_content_window_layout();
 
-  font_scale_ = (drawable_to_window_width_factor_ + drawable_to_window_height_factor_) / 2.0F;
+  font_scale_ = compute_ui_density_scale();
 
   border_extension_ = 3 * font_scale_;
   double_border_extension_ = border_extension_ * 2;
@@ -1181,7 +1611,7 @@ void Display::handle_window_resize(const bool reset_forced_size_guard, const boo
   }
 }
 
-void Display::convert_to_packed_10_bpc(std::array<uint8_t*, 3> in_planes, std::array<size_t, 3> in_pitches, std::array<uint32_t*, 3> out_planes, std::array<size_t, 3> out_pitches, const SDL_Rect& roi) {
+void Display::convert_to_packed_10_bpc(std::array<uint8_t*, 3> in_planes, std::array<size_t, 3> in_pitches, std::array<uint32_t*, 3> out_planes, std::array<size_t, 3> out_pitches, const SDL_Rect& roi, const bool input_is_packed_10) {
   row_workers_.run_dynamic(
       roi.h,
       [=](const int start_row, const int end_row) {
@@ -1190,11 +1620,12 @@ void Display::convert_to_packed_10_bpc(std::array<uint8_t*, 3> in_planes, std::a
 
         for (int y = start_row; y < end_row; y++) {
           for (int in_x = 0, out_x = 0; out_x < roi.w; in_x += 3, out_x++) {
-            const uint32_t r = p_in[in_x] >> 6;
-            const uint32_t g = p_in[in_x + 1] >> 6;
-            const uint32_t b = p_in[in_x + 2] >> 6;
+            // RGB48 input is rounded to 10 bits; the difference plane already holds 10-bit values packed with << 6
+            const uint32_t r = input_is_packed_10 ? (p_in[in_x] >> 6) : rgb48_to_10_bpc(p_in[in_x]);
+            const uint32_t g = input_is_packed_10 ? (p_in[in_x + 1] >> 6) : rgb48_to_10_bpc(p_in[in_x + 1]);
+            const uint32_t b = input_is_packed_10 ? (p_in[in_x + 2] >> 6) : rgb48_to_10_bpc(p_in[in_x + 2]);
 
-            p_out[out_x] = (r << 20) | (g << 10) | (b);
+            p_out[out_x] = (3u << 30) | (r << 20) | (g << 10) | b;
           }
 
           p_in += in_pitches[0] / sizeof(uint16_t);
@@ -1217,7 +1648,7 @@ inline void process_difference_scanline(const typename BitDepthTraits<Bpc>::P* p
   constexpr uint32_t MAX = T::MaxCode;
   constexpr uint32_t MID = MAX >> 1;
 
-  auto load = [](typename T::P v) -> int { return (int)(v >> T::PackShift); };
+  auto load = [](typename T::P v) -> int { return T::load(v); };
 
   for (int i = 0; i < pixels; i++) {
     const int idx = i * 3;
@@ -1289,6 +1720,7 @@ inline void process_difference_scanline(const typename BitDepthTraits<Bpc>::P* p
 
 template <int Bpc>
 float Display::calculate_frame_p99(const typename BitDepthTraits<Bpc>::P* plane_left, const typename BitDepthTraits<Bpc>::P* plane_right, const size_t pitch_left, const size_t pitch_right, const int width_right) const {
+  PerfScopedTimer timer("display.diff_p99_us");
   using T = BitDepthTraits<Bpc>;
   static_assert(Bpc == 8 || Bpc == 10, "Bpc must be 8 or 10");
   constexpr int CHANNELS = 3;
@@ -1316,13 +1748,13 @@ float Display::calculate_frame_p99(const typename BitDepthTraits<Bpc>::P* plane_
           for (int x = 0; x < width_right; x++) {
             const int idx = x * CHANNELS;
 
-            const int rl = row_l[idx + 0] >> T::PackShift;
-            const int gl = row_l[idx + 1] >> T::PackShift;
-            const int bl = row_l[idx + 2] >> T::PackShift;
+            const int rl = T::load(row_l[idx + 0]);
+            const int gl = T::load(row_l[idx + 1]);
+            const int bl = T::load(row_l[idx + 2]);
 
-            const int rr = row_r[idx + 0] >> T::PackShift;
-            const int gr = row_r[idx + 1] >> T::PackShift;
-            const int br = row_r[idx + 2] >> T::PackShift;
+            const int rr = T::load(row_r[idx + 0]);
+            const int gr = T::load(row_r[idx + 1]);
+            const int br = T::load(row_r[idx + 2]);
 
             int d;
             if (diff_luma_only_) {
@@ -1438,6 +1870,7 @@ void Display::process_difference_planes(const typename BitDepthTraits<Bpc>::P* p
                                         const size_t pitch_difference,
                                         const int width_right,
                                         const float diff_max) const {
+  PerfScopedTimer timer("display.diff_process_us");
   using T = BitDepthTraits<Bpc>;
   constexpr uint32_t MAX = T::MaxCode;
 
@@ -1469,6 +1902,7 @@ void Display::process_difference_planes(const typename BitDepthTraits<Bpc>::P* p
 }
 
 void Display::update_difference(std::array<uint8_t*, 3> planes_left, std::array<size_t, 3> pitches_left, std::array<uint8_t*, 3> planes_right, std::array<size_t, 3> pitches_right, int split_x) {
+  PerfScopedTimer timer("display.update_difference_us");
   constexpr int CHANNELS = 3;
 
   const int width_right = (video_width_ - split_x);
@@ -1537,9 +1971,9 @@ void Display::save_image_frames(const AVFrame* left_frame, const AVFrame* right_
         const uint32_t g10 = (argb >> 10) & 0x3FF;
         const uint32_t b10 = argb & 0x3FF;
 
-        *(dest++) = static_cast<uint16_t>(r10 << 6);
-        *(dest++) = static_cast<uint16_t>(g10 << 6);
-        *(dest++) = static_cast<uint16_t>(b10 << 6);
+        *(dest++) = static_cast<uint16_t>(expand_10_bpc_to_16_bit(r10));
+        *(dest++) = static_cast<uint16_t>(expand_10_bpc_to_16_bit(g10));
+        *(dest++) = static_cast<uint16_t>(expand_10_bpc_to_16_bit(b10));
       }
     } else {
       SDL_RenderReadPixels(renderer_, nullptr, SDL_PIXELFORMAT_RGB24, pixels, pitch);
@@ -1674,11 +2108,1102 @@ void Display::render_progress_dots(const float position, const float progress, c
   }
 }
 
+bool Display::is_transport_visible() const {
+  return show_hud_;
+}
+
+int Display::transport_panel_height_window() const {
+  if (!is_transport_visible()) {
+    return 0;
+  }
+
+  const float drawable_scale_y = std::max(0.001F, drawable_to_window_height_factor_);
+  const float panel_scale = std::max(1.0F, compute_ui_density_scale() * ui_scale_);
+  const int panel_height_drawable = std::max(56, static_cast<int>(std::lround(static_cast<float>(TRANSPORT_PANEL_BASE_HEIGHT) * panel_scale)));
+  return std::max(1, static_cast<int>(std::lround(static_cast<float>(panel_height_drawable) / drawable_scale_y)));
+}
+
+SDL_Rect Display::transport_panel_rect_drawable() const {
+  const int panel_h = std::max(0, static_cast<int>(std::lround(static_cast<float>(transport_panel_height_window()) * drawable_to_window_height_factor_)));
+  return {0, std::max(0, drawable_height_ - panel_h), drawable_width_, panel_h};
+}
+
+SDL_Rect Display::transport_timeline_rect_drawable() const {
+  const SDL_Rect panel = transport_panel_rect_drawable();
+  const float scale = std::max(1.0F, font_scale_ * ui_scale_);
+  const int margin_x = std::max(10, static_cast<int>(std::lround(12.0F * scale)));
+  const int track_h = std::max(10, static_cast<int>(std::lround(12.0F * scale)));
+  const int track_y = panel.y + std::max(7, static_cast<int>(std::lround(8.0F * scale)));
+  return {margin_x, track_y, std::max(1, panel.w - margin_x * 2), track_h};
+}
+
+SDL_Rect Display::transport_timeline_hit_rect_drawable() const {
+  const SDL_Rect track = transport_timeline_rect_drawable();
+  const float scale = std::max(1.0F, font_scale_ * ui_scale_);
+  const int pad_y = std::max(9, static_cast<int>(std::lround(13.0F * scale)));
+  return {track.x, std::max(0, track.y - pad_y), track.w, track.h + pad_y * 2};
+}
+
+int Display::transport_content_bottom_drawable() const {
+  return is_transport_visible() ? transport_panel_rect_drawable().y : drawable_height_;
+}
+
+bool Display::window_point_in_drawable_rect(const int window_x, const int window_y, const SDL_Rect& rect) const {
+  const int drawable_x = static_cast<int>(std::lround(static_cast<float>(window_x) * drawable_to_window_width_factor_));
+  const int drawable_y = static_cast<int>(std::lround(static_cast<float>(window_y) * drawable_to_window_height_factor_));
+  return drawable_x >= rect.x && drawable_x < rect.x + rect.w && drawable_y >= rect.y && drawable_y < rect.y + rect.h;
+}
+
+float Display::transport_seek_fraction_from_window_x(const int window_x) const {
+  const SDL_Rect track = transport_timeline_rect_drawable();
+  const float drawable_x = static_cast<float>(window_x) * drawable_to_window_width_factor_;
+  return clamp_range((drawable_x - static_cast<float>(track.x)) / static_cast<float>(std::max(1, track.w)), 0.0F, 1.0F);
+}
+
+void Display::layout_transport_buttons(std::vector<TransportButton>& buttons) const {
+  buttons.clear();
+  if (!is_transport_visible()) {
+    return;
+  }
+
+  const SDL_Rect panel = transport_panel_rect_drawable();
+  const float scale = std::max(1.0F, font_scale_ * ui_scale_);
+  const int margin_x = std::max(10, static_cast<int>(std::lround(12.0F * scale)));
+  const int gap = std::max(5, static_cast<int>(std::lround(7.0F * scale)));
+  const int button_h = std::max(24, static_cast<int>(std::lround(27.0F * scale)));
+  const int button_y = panel.y + std::max(30, static_cast<int>(std::lround(34.0F * scale)));
+
+  auto command_tooltip = [](const TransportCommand command) {
+    switch (command) {
+      case TransportCommand::PlayPause:
+        return "Play or pause playback.";
+      case TransportCommand::Play:
+        return "Play playback.";
+      case TransportCommand::PlayBackward:
+        return "Play backward through buffered frames.";
+      case TransportCommand::Pause:
+        return "Pause playback.";
+      case TransportCommand::PreviousFrame:
+        return "Step one frame backward.";
+      case TransportCommand::SeekBackward10:
+        return "Move backward 10 seconds.";
+      case TransportCommand::SeekBackward1:
+        return "Seek 1 second backward.";
+      case TransportCommand::SeekForward1:
+        return "Seek 1 second forward.";
+      case TransportCommand::SeekForward10:
+        return "Move forward 10 seconds.";
+      case TransportCommand::NextFrame:
+        return "Step one frame forward.";
+      case TransportCommand::CycleLoop:
+        return LOOP_MODE_TOOLTIP;
+      case TransportCommand::AutoVideoSync:
+        return "Pause playback, search the active right video locally first, then widen to +/-60 seconds when needed and apply the detected offset when the match is confident.";
+      case TransportCommand::NextRightVideo:
+        return "Switch to the next right-side comparison video.";
+      case TransportCommand::Settings:
+        return "Open the settings (Ctrl+,).";
+      default:
+        return "";
+    }
+  };
+
+  auto add_button = [&](const TransportCommand command, const TransportButtonIcon icon, const int width, const bool enabled = true, const bool highlighted = false, const std::string& tooltip_override = "") {
+    const int x = buttons.empty() ? margin_x : buttons.back().rect.x + buttons.back().rect.w + gap;
+    buttons.push_back({command, {x, button_y, std::max(button_h, static_cast<int>(std::lround(static_cast<float>(width) * scale))), button_h}, icon, "", enabled, tooltip_override.empty() ? command_tooltip(command) : tooltip_override, highlighted});
+  };
+
+  add_button(TransportCommand::SeekBackward10, TransportButtonIcon::SkipBackward, 42);
+  add_button(TransportCommand::PreviousFrame, TransportButtonIcon::FrameBackward, 42);
+  add_button(TransportCommand::PlayBackward, TransportButtonIcon::StepBackward, 42);
+  add_button(TransportCommand::Pause, TransportButtonIcon::Pause, 42);
+  add_button(TransportCommand::Play, TransportButtonIcon::Play, 42);
+  add_button(TransportCommand::NextFrame, TransportButtonIcon::FrameForward, 42);
+  add_button(TransportCommand::SeekForward10, TransportButtonIcon::SkipForward, 42);
+
+  // "Icon + label" buttons: the width follows the content (icon, gap, reserved label width) instead of a fixed size.
+  update_transport_label_widths();
+  const transport_button_art::ContentMetrics art_metrics = transport_button_art::content_metrics(button_h, scale);
+  auto add_labeled_button = [&](const TransportCommand command, const TransportButtonIcon icon, const std::string& label, const int reserved_text_w, const std::string& tooltip) {
+    int label_w = 0;
+    int label_h = 0;
+    if (ui_transport_font_ != nullptr && !label.empty()) {
+      TTF_SizeUTF8(ui_transport_font_, label.c_str(), &label_w, &label_h);
+    }
+    const int x = buttons.empty() ? margin_x : buttons.back().rect.x + buttons.back().rect.w + gap;
+    const int width = std::max(button_h, transport_button_art::button_width(art_metrics, std::max(reserved_text_w, label_w)));
+    buttons.push_back({command, {x, button_y, width, button_h}, icon, label, true, tooltip, false});
+  };
+
+  std::string loop_label;
+  switch (buffer_play_loop_mode_) {
+    case Loop::ForwardOnly:
+      loop_label = "FW";
+      break;
+    case Loop::ReverseOnly:
+      loop_label = "BW";
+      break;
+    case Loop::PingPong:
+      loop_label = "PP";
+      break;
+    case Loop::Off:
+    default:
+      loop_label = "OFF";
+      break;
+  }
+  add_labeled_button(TransportCommand::CycleLoop, TransportButtonIcon::Loop, loop_label, transport_loop_label_width_, command_tooltip(TransportCommand::CycleLoop));
+  add_labeled_button(TransportCommand::AutoVideoSync, TransportButtonIcon::AutoSync, auto_sync_ui_label(), 0, command_tooltip(TransportCommand::AutoVideoSync));
+
+  // Settings (gear) button: square, anchored to the right just left of the time text; skipped when it would touch the
+  // last button of a very narrow window (Ctrl+, still opens the dialog).
+  {
+    int time_w = 0;
+    if (duration_ > 0 && transport_font_ != nullptr) {
+      const std::string duration_text = format_position(static_cast<float>(duration_), true);
+      int time_h = 0;
+      TTF_SizeText(transport_font_, (duration_text + " / " + duration_text).c_str(), &time_w, &time_h);
+    }
+    const int right = drawable_width_ - margin_x - (time_w > 0 ? time_w + gap : 0);
+    const int left = right - button_h;
+    const int last_right = buttons.empty() ? margin_x : buttons.back().rect.x + buttons.back().rect.w;
+    if (left >= last_right + gap) {
+      buttons.push_back({TransportCommand::Settings, {left, button_y, button_h, button_h}, TransportButtonIcon::Settings, "", true, command_tooltip(TransportCommand::Settings), settings_dialog_ != nullptr && settings_dialog_->is_open()});
+    }
+  }
+}
+
+std::string Display::auto_sync_ui_label() const {
+  switch (auto_sync_ui_state_) {
+    case AutoSyncUiState::Searching:
+      return ui_transport_font_ != nullptr && TTF_GlyphIsProvided32(ui_transport_font_, 0x2026) ? "Sync\xE2\x80\xA6" : "Sync...";
+    case AutoSyncUiState::Applied:
+      return string_sprintf("%+.3f s", auto_sync_ui_offset_seconds_);
+    case AutoSyncUiState::NoMatch:
+      return "No match";
+    case AutoSyncUiState::Idle:
+    default:
+      return "Sync";
+  }
+}
+
+void Display::update_transport_label_widths() const {
+  if (ui_transport_font_ == nullptr || transport_label_width_font_ == ui_transport_font_) {
+    return;
+  }
+  auto text_width = [&](const char* text) {
+    int w = 0;
+    int h = 0;
+    return TTF_SizeUTF8(ui_transport_font_, text, &w, &h) == 0 ? w : 0;
+  };
+  transport_loop_label_width_ = std::max({text_width("OFF"), text_width("FW"), text_width("BW"), text_width("PP")});
+  transport_label_width_font_ = ui_transport_font_;
+}
+
+int Display::transport_text_block_height() const {
+  int height = 1;
+  for (TTF_Font* font : {transport_font_, ui_transport_font_}) {
+    if (font != nullptr) {
+      height = std::max(height, transport_text_baseline_shift(font) + TTF_FontHeight(font));
+    }
+  }
+  return height;
+}
+
+int Display::transport_text_baseline_shift(TTF_Font* font) const {
+  int ascent = 0;
+  for (TTF_Font* candidate : {transport_font_, ui_transport_font_}) {
+    if (candidate != nullptr) {
+      ascent = std::max(ascent, TTF_FontAscent(candidate));
+    }
+  }
+  return font != nullptr ? std::max(0, ascent - TTF_FontAscent(font)) : 0;
+}
+
+bool Display::auto_sync_ui_needs_redraw() {
+  switch (auto_sync_ui_state_) {
+    case AutoSyncUiState::Idle:
+      return false;
+    case AutoSyncUiState::Searching:
+      return true;  // keeps the busy arc turning; only while a search is running
+    case AutoSyncUiState::Applied:
+    case AutoSyncUiState::NoMatch:
+      if (static_cast<int32_t>(SDL_GetTicks() - auto_sync_ui_expires_ms_) >= 0) {
+        auto_sync_ui_state_ = AutoSyncUiState::Idle;
+        return true;  // one redraw to show the idle button again
+      }
+      return false;
+  }
+  return false;
+}
+
+void Display::set_auto_sync_ui_result(const bool applied, const double offset_seconds) {
+  auto_sync_ui_state_ = applied ? AutoSyncUiState::Applied : AutoSyncUiState::NoMatch;
+  auto_sync_ui_offset_seconds_ = offset_seconds;
+  auto_sync_ui_expires_ms_ = SDL_GetTicks() + 4000U;
+  input_received_ = true;
+}
+
+void Display::clear_auto_sync_ui() {
+  if (auto_sync_ui_state_ != AutoSyncUiState::Idle) {
+    auto_sync_ui_state_ = AutoSyncUiState::Idle;
+    input_received_ = true;
+  }
+}
+
+void Display::layout_transport_chips(std::vector<TransportChip>& chips, const int status_y, const int status_right, int& status_x) const {
+  chips.clear();
+
+  std::string loop_status;
+  switch (buffer_play_loop_mode_) {
+    case Loop::ForwardOnly:
+      loop_status = "Loop FW";
+      break;
+    case Loop::ReverseOnly:
+      loop_status = "Loop BW";
+      break;
+    case Loop::PingPong:
+      loop_status = "Loop PP";
+      break;
+    case Loop::Off:
+    default:
+      loop_status = "Loop OFF";
+      break;
+  }
+
+  const bool legacy_seek_mode = transport_status_.seek_mode == "LEGACY";
+  const std::string seek_tooltip = "Seek mode\nRESPONSIVE: keeps the UI live and seeks the active pair.\nLEGACY: original full-pipeline seek; can freeze during/after seeks; Accuracy is ignored.";
+  const std::string accuracy_tooltip =
+      legacy_seek_mode ? "Accuracy is disabled while Seek is LEGACY.\nSwitch Seek to RESPONSIVE to use these modes.\nKEYFRAME: fastest rough snapping.\nHYBRID: preview, then refine.\nEXACT: wait for the requested frame."
+                       : "Accuracy (RESPONSIVE only)\nKEYFRAME: fastest rough preview; stop there.\nHYBRID: display the same preview first, then Syncing refines toward exact.\nEXACT: wait for the requested frame before showing it.";
+  const std::string tone_tooltip =
+      "Tone (one shared transform for all inputs; refreshes the current frame; right click or Shift+click = previous; Ctrl+T)\nPQ brut: no tone mapping, the PQ/HLG code values are shown as if they were SDR.\nSDR Mobius: the Mobius tone curve (peak 10000 nits), with an optional preview look.\nSDR BT.2390: standards-based mapping, 203 nit reference white and a BT.2390 roll-off up to the shared peak (--tone-peak-nits).\nHDR side data (MaxCLL, mastering display, RPU) is ignored, so a missing tag cannot change the picture.";
+  const std::string exposure_tooltip = "Exposure for all inputs, in EV (before the tone curve)\nClick: +0.5 EV (wraps from +3 to -3). Right click or Shift+click: -0.5 EV. Ctrl+B / Ctrl+Shift+B.\nHidden in PQ brut.";
+  const std::string bit_depth_tooltip = "Video bit depth\n8 bits: safer default display path.\n10 bits: higher precision for banding/gradient checks; may depend on GPU driver support.";
+  const std::string dither_tooltip =
+      "Dither (8-bit display only)\nDither: high-bit-depth content is quantised to 8 bits with a static blue-noise dither (identical pattern on both sides, so identical content gives no difference).\nNo dither: plain rounding, which can show banding in smooth gradients. Shortcut: G.";
+  const std::string loop_tooltip = LOOP_MODE_TOOLTIP;
+
+  const std::string left_frame_rate = left_metadata_.get(MetadataProperties::FRAME_RATE, "");
+  const std::string right_frame_rate = right_metadata_.get(MetadataProperties::FRAME_RATE, "");
+  const bool frame_rate_mismatch = !left_frame_rate.empty() && !right_frame_rate.empty() && left_frame_rate != "N/A" && right_frame_rate != "N/A" && left_frame_rate != "unknown" && right_frame_rate != "unknown" && left_frame_rate != right_frame_rate;
+
+  std::vector<TransportChip> source_chips = {
+      {TransportChipCommand::None, {}, string_sprintf("L %s %s", left_metadata_.get(MetadataProperties::RESOLUTION).c_str(), left_metadata_.get(MetadataProperties::CODEC).c_str()), false, "Left video resolution and codec."},
+      {TransportChipCommand::None, {}, string_sprintf("R%zu/%zu %s %s", active_right_index_ + 1, num_right_videos_, right_metadata_.get(MetadataProperties::RESOLUTION).c_str(), right_metadata_.get(MetadataProperties::CODEC).c_str()), false,
+       "Active right video index, resolution, and codec."},
+      {TransportChipCommand::ToggleSeekMode, {}, string_sprintf("Seek %s", transport_status_.seek_mode.c_str()), true, seek_tooltip},
+      {TransportChipCommand::CycleSeekAccuracy, {}, string_sprintf("Accuracy %s", transport_status_.seek_accuracy.c_str()), !legacy_seek_mode, accuracy_tooltip},
+      {TransportChipCommand::CycleToneMapping, {}, string_sprintf("Tone %s", transport_status_.tone_mapping.c_str()), true, tone_tooltip},
+      {TransportChipCommand::CycleToneExposure, {}, transport_status_.tone_exposure.empty() ? "" : string_sprintf("Expo %s", transport_status_.tone_exposure.c_str()), true, exposure_tooltip},
+      {TransportChipCommand::ToggleBitDepth, {}, transport_status_.bit_depth, true, bit_depth_tooltip, transport_status_.bit_depth == "10 bits"},
+      {TransportChipCommand::ToggleDither, {}, transport_status_.dither, true, dither_tooltip, transport_status_.dither == "Dither"},
+      {TransportChipCommand::None, {}, string_sprintf("Speed %.0f%%", playback_speed_factor_ * 100.0F), false, "Current playback speed."},
+      {TransportChipCommand::None, {}, transport_status_.right_offset, false, "Current right-side time and frame offset.", false, true},
+      {TransportChipCommand::CycleLoop, {}, loop_status, true, loop_tooltip, buffer_play_loop_mode_ != Loop::Off},
+  };
+  if (frame_rate_mismatch) {
+    source_chips.insert(source_chips.begin() + 2,
+                        {TransportChipCommand::None,
+                         {},
+                         string_sprintf("FPS %s vs %s", left_frame_rate.c_str(), right_frame_rate.c_str()),
+                         true,
+                         "Frame-rate mismatch\nThese sources use different frame rates, so a fixed right offset may drift over time.\nUse time-shift multiplier/speed matching for stable comparison.",
+                         true,
+                         true});
+  }
+
+  const float scale = std::max(1.0F, font_scale_ * ui_scale_);
+  const int group_gap = std::max(6, static_cast<int>(std::lround(7.0F * scale)));
+  const int pad_x = std::max(4, static_cast<int>(std::lround(5.0F * scale)));
+  const int chip_h = std::max(18, transport_text_block_height() + 2);
+  const int min_group_width = std::max(32, static_cast<int>(std::lround(34.0F * scale)));
+
+  for (const TransportChip& source : source_chips) {
+    if (source.label.empty()) {
+      continue;
+    }
+
+    int text_w = 0;
+    int text_h = 0;
+    TTF_SizeUTF8(source.fixed_width ? transport_font_ : ui_transport_font_, source.label.c_str(), &text_w, &text_h);
+
+    const int available = status_right - status_x;
+    if (available < min_group_width) {
+      break;
+    }
+
+    TransportChip chip = source;
+    chip.rect = {status_x, status_y - 2, std::min(text_w + pad_x * 2, available), chip_h};
+    chips.push_back(chip);
+    status_x += chip.rect.w + group_gap;
+  }
+}
+
+SDL_Texture* Display::get_cached_text_texture(TTF_Font* font, const std::string& text, const SDL_Color& color, const bool wrapped, const Uint32 wrap_width, int& width, int& height) {
+  width = 0;
+  height = 0;
+
+  if (font == nullptr || text.empty()) {
+    return nullptr;
+  }
+
+  auto& metrics = PerfMetrics::instance();
+  if (disable_text_texture_cache_) {
+    SDL_Surface* surface = wrapped ? TTF_RenderUTF8_Blended_Wrapped(font, text.c_str(), color, std::max<Uint32>(1, wrap_width)) : TTF_RenderUTF8_Blended(font, text.c_str(), color);
+    if (surface == nullptr) {
+      return nullptr;
+    }
+
+    SDL_Texture* texture = create_texture_from_surface_counted(renderer_, surface);
+    if (texture == nullptr) {
+      SDL_FreeSurface(surface);
+      return nullptr;
+    }
+
+    width = surface->w;
+    height = surface->h;
+    const size_t approx_bytes = approximate_surface_bytes(surface);
+    SDL_FreeSurface(surface);
+
+    temporary_text_textures_.push_back(texture);
+    if (metrics.enabled()) {
+      metrics.increment_counter("display.text_texture_cache_disabled_creates");
+      metrics.record_value("display.temporary_text_texture_bytes", static_cast<double>(approx_bytes), "bytes");
+      metrics.set_gauge("display.temporary_text_textures.entries", static_cast<double>(temporary_text_textures_.size()), "count");
+    }
+
+    SDL_SetTextureColorMod(texture, 255, 255, 255);
+    SDL_SetTextureAlphaMod(texture, 255);
+    return texture;
+  }
+
+  const std::string key = text_texture_cache_key(font, text, color, wrapped, wrap_width);
+  const uint64_t generation = ++text_texture_cache_generation_;
+
+  auto cached_it = text_texture_cache_.find(key);
+  if (cached_it != text_texture_cache_.end()) {
+    cached_it->second.last_used_generation = generation;
+    width = cached_it->second.width;
+    height = cached_it->second.height;
+    if (metrics.enabled()) {
+      metrics.increment_counter("display.text_texture_cache_hits");
+    }
+    SDL_SetTextureColorMod(cached_it->second.texture, 255, 255, 255);
+    SDL_SetTextureAlphaMod(cached_it->second.texture, 255);
+    return cached_it->second.texture;
+  }
+
+  if (metrics.enabled()) {
+    metrics.increment_counter("display.text_texture_cache_misses");
+  }
+
+  SDL_Surface* surface = wrapped ? TTF_RenderUTF8_Blended_Wrapped(font, text.c_str(), color, std::max<Uint32>(1, wrap_width)) : TTF_RenderUTF8_Blended(font, text.c_str(), color);
+  if (surface == nullptr) {
+    return nullptr;
+  }
+
+  SDL_Texture* texture = create_texture_from_surface_counted(renderer_, surface);
+  if (texture == nullptr) {
+    SDL_FreeSurface(surface);
+    return nullptr;
+  }
+
+  CachedTextTexture cached;
+  cached.texture = texture;
+  cached.width = surface->w;
+  cached.height = surface->h;
+  cached.last_used_generation = generation;
+  cached.approx_bytes = approximate_surface_bytes(surface);
+  width = cached.width;
+  height = cached.height;
+  text_texture_cache_bytes_ += cached.approx_bytes;
+  SDL_FreeSurface(surface);
+
+  text_texture_cache_.insert(std::make_pair(key, cached));
+  trim_text_texture_cache();
+
+  cached_it = text_texture_cache_.find(key);
+  if (cached_it == text_texture_cache_.end()) {
+    SDL_DestroyTexture(texture);
+    return nullptr;
+  }
+
+  SDL_SetTextureColorMod(cached_it->second.texture, 255, 255, 255);
+  SDL_SetTextureAlphaMod(cached_it->second.texture, 255);
+  return cached_it->second.texture;
+}
+
+void Display::clear_temporary_text_textures() {
+  for (SDL_Texture* texture : temporary_text_textures_) {
+    SDL_DestroyTexture(texture);
+  }
+  temporary_text_textures_.clear();
+
+  auto& metrics = PerfMetrics::instance();
+  if (metrics.enabled()) {
+    metrics.set_gauge("display.temporary_text_textures.entries", 0.0, "count");
+  }
+}
+
+void Display::record_active_right_video_switch() const {
+  auto& metrics = PerfMetrics::instance();
+  if (metrics.enabled()) {
+    metrics.increment_counter("display.active_right_video_switches");
+    metrics.set_gauge("display.active_right_video_index", static_cast<double>(active_right_index_ + 1), "index");
+  }
+}
+
+void Display::maybe_auto_switch_right_video() {
+  if (perf_auto_right_switch_interval_ms_ <= 0 || num_right_videos_ <= 1) {
+    return;
+  }
+
+  const auto now = std::chrono::steady_clock::now();
+  if (last_perf_auto_right_switch_time_.time_since_epoch().count() == 0) {
+    last_perf_auto_right_switch_time_ = now;
+    return;
+  }
+
+  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_perf_auto_right_switch_time_).count();
+  if (elapsed_ms < perf_auto_right_switch_interval_ms_) {
+    return;
+  }
+
+  if (handle_transport_command(TransportCommand::NextRightVideo)) {
+    input_received_ = true;
+  }
+  last_perf_auto_right_switch_time_ = now;
+}
+
+void Display::maybe_auto_request_video_sync() {
+  if (perf_auto_video_sync_after_ms_ <= 0 || perf_auto_video_sync_requested_) {
+    return;
+  }
+
+  const auto now = std::chrono::steady_clock::now();
+  if (first_perf_auto_video_sync_time_.time_since_epoch().count() == 0) {
+    first_perf_auto_video_sync_time_ = now;
+    return;
+  }
+
+  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - first_perf_auto_video_sync_time_).count();
+  if (elapsed_ms < perf_auto_video_sync_after_ms_) {
+    return;
+  }
+
+  perf_auto_video_sync_requested_ = true;
+  if (handle_transport_command(TransportCommand::AutoVideoSync)) {
+    input_received_ = true;
+    PerfMetrics::instance().increment_counter("display.perf_auto_sync_requested");
+  }
+}
+
+void Display::clear_text_texture_cache() {
+  for (auto& entry : text_texture_cache_) {
+    SDL_DestroyTexture(entry.second.texture);
+  }
+  text_texture_cache_.clear();
+  text_texture_cache_bytes_ = 0;
+
+  auto& metrics = PerfMetrics::instance();
+  if (metrics.enabled()) {
+    metrics.set_gauge("display.text_texture_cache.entries", 0.0, "count");
+    metrics.set_gauge("display.text_texture_cache.bytes", 0.0, "bytes");
+  }
+}
+
+void Display::trim_text_texture_cache() {
+  auto& metrics = PerfMetrics::instance();
+
+  while (text_texture_cache_.size() > TEXT_TEXTURE_CACHE_MAX_ENTRIES || (text_texture_cache_bytes_ > TEXT_TEXTURE_CACHE_MAX_BYTES && text_texture_cache_.size() > 1)) {
+    auto victim = std::min_element(text_texture_cache_.begin(), text_texture_cache_.end(), [](const std::map<std::string, CachedTextTexture>::value_type& a, const std::map<std::string, CachedTextTexture>::value_type& b) {
+      return a.second.last_used_generation < b.second.last_used_generation;
+    });
+
+    if (victim == text_texture_cache_.end()) {
+      break;
+    }
+
+    text_texture_cache_bytes_ -= std::min(text_texture_cache_bytes_, victim->second.approx_bytes);
+    SDL_DestroyTexture(victim->second.texture);
+    text_texture_cache_.erase(victim);
+    if (metrics.enabled()) {
+      metrics.increment_counter("display.text_texture_cache_evictions");
+    }
+  }
+
+  if (metrics.enabled()) {
+    metrics.set_gauge("display.text_texture_cache.entries", static_cast<double>(text_texture_cache_.size()), "count");
+    metrics.set_gauge("display.text_texture_cache.bytes", static_cast<double>(text_texture_cache_bytes_), "bytes");
+  }
+}
+
+void Display::render_transport_text(TTF_Font* font, const std::string& text, const int x, const int text_y, const SDL_Color& color, const bool right_aligned, const int max_width) {
+  if (text.empty() || max_width == 0) {
+    return;
+  }
+
+  int texture_width = 0;
+  int texture_height = 0;
+  SDL_Texture* texture = get_cached_text_texture(font, text, color, false, 0, texture_width, texture_height);
+  if (texture == nullptr) {
+    return;
+  }
+
+  const int y = text_y + transport_text_baseline_shift(font);
+  const int render_w = max_width > 0 ? std::min(texture_width, max_width) : texture_width;
+  const int src_x = right_aligned && max_width > 0 && texture_width > max_width ? texture_width - max_width : 0;
+  SDL_Rect src_rect = {src_x, 0, render_w, texture_height};
+  const int draw_x = right_aligned ? x - render_w : x;
+  SDL_Rect rect = {draw_x, y, render_w, texture_height};
+  SDL_RenderCopy(renderer_, texture, &src_rect, &rect);
+}
+
+static void draw_transport_triangle(SDL_Renderer* renderer, const int left, const int right, const int center_y, const int half_h, const bool points_right) {
+  const int width = std::max(1, right - left);
+  const int top = center_y - half_h;
+  const int bottom = center_y + half_h;
+
+  for (int y = top; y <= bottom; ++y) {
+    const float taper = static_cast<float>(std::abs(y - center_y)) / static_cast<float>(std::max(1, half_h));
+    const int span = std::max(1, static_cast<int>(std::lround(static_cast<float>(width) * (1.0F - taper))));
+    if (points_right) {
+      SDL_RenderDrawLine(renderer, left, y, left + span, y);
+    } else {
+      SDL_RenderDrawLine(renderer, right - span, y, right, y);
+    }
+  }
+}
+
+static void draw_transport_button_icon(SDL_Renderer* renderer, const SDL_Rect& rect, const Display::TransportButtonIcon icon, const int press_offset, const SDL_Color& color) {
+  const int cx = rect.x + rect.w / 2 + press_offset;
+  const int cy = rect.y + rect.h / 2 + press_offset;
+  const int half_h = std::max(5, rect.h / 4);
+  const int tri_w = std::max(7, rect.w / 5);
+  const int gap = std::max(1, rect.w / 20);
+
+  switch (icon) {
+    case Display::TransportButtonIcon::SkipBackward: {
+      const int total_w = tri_w * 2 + gap * 3 + 2;
+      const int bar_x = cx - total_w / 2;
+      SDL_RenderDrawLine(renderer, bar_x, cy - half_h, bar_x, cy + half_h);
+      SDL_RenderDrawLine(renderer, bar_x + 1, cy - half_h, bar_x + 1, cy + half_h);
+      const int tri1_right = bar_x + 2 + gap + tri_w;
+      draw_transport_triangle(renderer, bar_x + 2 + gap, tri1_right, cy, half_h, false);
+      draw_transport_triangle(renderer, tri1_right + gap, tri1_right + gap + tri_w, cy, half_h, false);
+      break;
+    }
+    case Display::TransportButtonIcon::StepBackward:
+      draw_transport_triangle(renderer, cx - tri_w / 2, cx + tri_w / 2, cy, half_h, false);
+      break;
+    case Display::TransportButtonIcon::Pause: {
+      const int size = std::max(9, std::min(rect.w, rect.h) / 3);
+      SDL_Rect square = {cx - size / 2, cy - size / 2, size, size};
+      SDL_RenderFillRect(renderer, &square);
+      break;
+    }
+    case Display::TransportButtonIcon::Play:
+    case Display::TransportButtonIcon::StepForward:
+      draw_transport_triangle(renderer, cx - tri_w / 2, cx + tri_w / 2, cy, half_h, true);
+      break;
+    case Display::TransportButtonIcon::SkipForward: {
+      const int total_w = tri_w * 2 + gap * 3 + 2;
+      const int start_x = cx - total_w / 2;
+      draw_transport_triangle(renderer, start_x, start_x + tri_w, cy, half_h, true);
+      draw_transport_triangle(renderer, start_x + tri_w + gap, start_x + tri_w * 2 + gap, cy, half_h, true);
+      const int bar_x = start_x + tri_w * 2 + gap * 2;
+      SDL_RenderDrawLine(renderer, bar_x, cy - half_h, bar_x, cy + half_h);
+      SDL_RenderDrawLine(renderer, bar_x + 1, cy - half_h, bar_x + 1, cy + half_h);
+      break;
+    }
+    case Display::TransportButtonIcon::FrameBackward: {
+      const int total_w = tri_w + gap + 2;
+      const int bar_x = cx - total_w / 2;
+      SDL_RenderDrawLine(renderer, bar_x, cy - half_h, bar_x, cy + half_h);
+      SDL_RenderDrawLine(renderer, bar_x + 1, cy - half_h, bar_x + 1, cy + half_h);
+      draw_transport_triangle(renderer, bar_x + 2 + gap, bar_x + 2 + gap + tri_w, cy, half_h, false);
+      break;
+    }
+    case Display::TransportButtonIcon::FrameForward: {
+      const int total_w = tri_w + gap + 2;
+      const int start_x = cx - total_w / 2;
+      draw_transport_triangle(renderer, start_x, start_x + tri_w, cy, half_h, true);
+      const int bar_x = start_x + tri_w + gap;
+      SDL_RenderDrawLine(renderer, bar_x, cy - half_h, bar_x, cy + half_h);
+      SDL_RenderDrawLine(renderer, bar_x + 1, cy - half_h, bar_x + 1, cy + half_h);
+      break;
+    }
+    case Display::TransportButtonIcon::Settings:
+      draw_gear_icon(renderer, cx, cy, std::max(6, rect.h / 3), color);
+      break;
+    case Display::TransportButtonIcon::Loop:
+    case Display::TransportButtonIcon::AutoSync:
+      // "Icon + label" buttons are drawn by render_transport_bar through transport_button_art.
+      break;
+  }
+}
+
+Display::TransportArtState Display::transport_art_state(const TransportButton& button) const {
+  namespace art = transport_button_art;
+
+  art::LoopIconKind loop_kind = art::LoopIconKind::Off;
+  art::SyncIconKind sync_kind = art::SyncIconKind::Idle;
+  art::ButtonStyle style;
+
+  if (button.icon == TransportButtonIcon::Loop) {
+    switch (buffer_play_loop_mode_) {
+      case Loop::ForwardOnly:
+        loop_kind = art::LoopIconKind::Forward;
+        break;
+      case Loop::ReverseOnly:
+        loop_kind = art::LoopIconKind::Backward;
+        break;
+      case Loop::PingPong:
+        loop_kind = art::LoopIconKind::PingPong;
+        break;
+      case Loop::Off:
+      default:
+        break;
+    }
+    style = art::loop_style(loop_kind, TRANSPORT_PANEL_BORDER_COLOR);
+  } else {
+    switch (auto_sync_ui_state_) {
+      case AutoSyncUiState::Searching:
+        sync_kind = art::SyncIconKind::Searching;
+        break;
+      case AutoSyncUiState::Applied:
+        sync_kind = art::SyncIconKind::Applied;
+        break;
+      case AutoSyncUiState::NoMatch:
+        sync_kind = art::SyncIconKind::NoMatch;
+        break;
+      case AutoSyncUiState::Idle:
+      default:
+        break;
+    }
+    style = art::sync_style(sync_kind, TRANSPORT_PANEL_BORDER_COLOR);
+  }
+
+  return TransportArtState{loop_kind, sync_kind, style};
+}
+
+void Display::warm_transport_icon_textures() {
+  namespace art = transport_button_art;
+
+  if (transport_icon_textures_ready_ || !is_transport_visible()) {
+    return;
+  }
+  transport_icon_textures_ready_ = true;
+
+  const float scale = std::max(1.0F, font_scale_ * ui_scale_);
+  std::vector<TransportButton> buttons;
+  layout_transport_buttons(buttons);
+  for (const TransportButton& button : buttons) {
+    const bool is_loop = button.icon == TransportButtonIcon::Loop;
+    if (!is_loop && button.icon != TransportButtonIcon::AutoSync) {
+      continue;
+    }
+    const TransportArtState state = transport_art_state(button);
+    const art::ContentMetrics metrics = art::content_metrics(button.rect.h, scale);
+    const art::ContentLayout layout = art::layout_content(button.rect, metrics, 0);
+    if (is_loop) {
+      art::prepare_loop_icon_texture(renderer_, layout.icon, state.loop_kind, state.style.icon, &transport_loop_icon_texture_);
+    } else {
+      art::prepare_sync_icon_texture(renderer_, layout.icon, state.sync_kind, state.style.icon, &transport_sync_icon_texture_);
+    }
+  }
+}
+
+void Display::draw_transport_labeled_button(const TransportButton& button, const int press_offset, const float scale) {
+  namespace art = transport_button_art;
+
+  const TransportArtState state = transport_art_state(button);
+  const art::LoopIconKind loop_kind = state.loop_kind;
+  const art::SyncIconKind sync_kind = state.sync_kind;
+  const art::ButtonStyle& style = state.style;
+
+  art::draw_button_border(renderer_, button.rect, style, scale);
+
+  const art::ContentMetrics metrics = art::content_metrics(button.rect.h, scale);
+  const art::ContentLayout layout = art::layout_content(button.rect, metrics, press_offset);
+  // Static icon states are rendered once into a texture; the geometry path (also used for the animated Searching arc)
+  // needs a colour with a real alpha (255).
+  if (button.icon == TransportButtonIcon::Loop) {
+    art::draw_loop_icon(renderer_, layout.icon, loop_kind, style.icon, &transport_loop_icon_cache_, &transport_loop_icon_texture_);
+  } else {
+    art::draw_sync_icon(renderer_, layout.icon, sync_kind, SDL_GetTicks(), style.icon, &transport_sync_icon_cache_, &transport_sync_icon_texture_);
+  }
+
+  int text_w = 0;
+  int text_h = 0;
+  SDL_Texture* texture = get_cached_text_texture(ui_transport_font_, button.label, art::text_color(style.text), false, 0, text_w, text_h);
+  if (texture != nullptr) {
+    SDL_Rect text_rect = {layout.text_x, button.rect.y + (button.rect.h - text_h) / 2 + press_offset, text_w, text_h};
+    SDL_RenderCopy(renderer_, texture, nullptr, &text_rect);
+  }
+}
+
+void Display::render_transport_bar(const float left_position, const float right_position) {
+  if (!is_transport_visible()) {
+    return;
+  }
+
+  const SDL_Rect panel = transport_panel_rect_drawable();
+  const SDL_Rect track = transport_timeline_rect_drawable();
+  const float scale = std::max(1.0F, font_scale_ * ui_scale_);
+  const int margin_x = std::max(10, static_cast<int>(std::lround(12.0F * scale)));
+  std::string control_tooltip;
+  SDL_Rect control_tooltip_anchor{0, 0, 0, 0};
+
+  SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
+  SDL_SetRenderDrawColor(renderer_, TRANSPORT_PANEL_COLOR.r, TRANSPORT_PANEL_COLOR.g, TRANSPORT_PANEL_COLOR.b, 238);
+  SDL_RenderFillRect(renderer_, &panel);
+  SDL_SetRenderDrawColor(renderer_, TRANSPORT_PANEL_BORDER_COLOR.r, TRANSPORT_PANEL_BORDER_COLOR.g, TRANSPORT_PANEL_BORDER_COLOR.b, 180);
+  SDL_RenderDrawLine(renderer_, panel.x, panel.y, panel.x + panel.w, panel.y);
+
+  SDL_SetRenderDrawColor(renderer_, TRANSPORT_TRACK_COLOR.r, TRANSPORT_TRACK_COLOR.g, TRANSPORT_TRACK_COLOR.b, 210);
+  SDL_RenderFillRect(renderer_, &track);
+  SDL_SetRenderDrawColor(renderer_, TRANSPORT_PANEL_BORDER_COLOR.r, TRANSPORT_PANEL_BORDER_COLOR.g, TRANSPORT_PANEL_BORDER_COLOR.b, 150);
+  SDL_RenderDrawRect(renderer_, &track);
+
+  if (duration_ > 0) {
+    const float left_fraction = clamp_range(left_position / static_cast<float>(duration_), 0.0F, 1.0F);
+    const float right_fraction = clamp_range(right_position / static_cast<float>(duration_), 0.0F, 1.0F);
+    const bool show_pending_seek_preview = transport_timeline_dragging_ || transport_seek_preview_active_;
+    const float visible_left_fraction = show_pending_seek_preview ? clamp_range(transport_pending_seek_fraction_, 0.0F, 1.0F) : left_fraction;
+    SDL_Rect progress = track;
+    progress.w = std::max(1, static_cast<int>(std::lround(static_cast<float>(track.w) * visible_left_fraction)));
+    SDL_SetRenderDrawColor(renderer_, TRANSPORT_PROGRESS_COLOR.r, TRANSPORT_PROGRESS_COLOR.g, TRANSPORT_PROGRESS_COLOR.b, 235);
+    SDL_RenderFillRect(renderer_, &progress);
+
+    if (std::abs(left_fraction - right_fraction) > 0.001F) {
+      const int right_x = track.x + static_cast<int>(std::lround(static_cast<float>(track.w) * right_fraction));
+      SDL_SetRenderDrawColor(renderer_, LOOP_PP_LABEL_COLOR.r, LOOP_PP_LABEL_COLOR.g, LOOP_PP_LABEL_COLOR.b, 230);
+      SDL_RenderDrawLine(renderer_, right_x, track.y - 3, right_x, track.y + track.h + 3);
+    }
+
+    const int left_x = track.x + static_cast<int>(std::lround(static_cast<float>(track.w) * visible_left_fraction));
+    const int thumb_w = std::max(10, static_cast<int>(std::lround(12.0F * scale)));
+    const int thumb_h = std::max(track.h + 12, static_cast<int>(std::lround(26.0F * scale)));
+    SDL_Rect thumb = {clamp_range(left_x - thumb_w / 2, track.x, track.x + track.w - thumb_w), track.y + track.h / 2 - thumb_h / 2, thumb_w, thumb_h};
+    SDL_SetRenderDrawColor(renderer_, 238, 241, 244, 245);
+    SDL_RenderFillRect(renderer_, &thumb);
+    SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 210);
+    SDL_RenderDrawRect(renderer_, &thumb);
+    SDL_SetRenderDrawColor(renderer_, TRANSPORT_PLAYHEAD_COLOR.r, TRANSPORT_PLAYHEAD_COLOR.g, TRANSPORT_PLAYHEAD_COLOR.b, 255);
+    SDL_RenderDrawLine(renderer_, left_x, thumb.y - 2, left_x, thumb.y + thumb.h + 2);
+
+    if (transport_timeline_hovered_ || transport_timeline_dragging_) {
+      const float hover_fraction = show_pending_seek_preview ? clamp_range(transport_pending_seek_fraction_, 0.0F, 1.0F) : transport_seek_fraction_from_window_x(mouse_x_);
+      const std::string tooltip = format_position(hover_fraction * static_cast<float>(duration_), true);
+      int tooltip_w = 0;
+      int tooltip_h = 0;
+      SDL_Texture* texture = get_cached_text_texture(transport_font_, tooltip, SDL_Color{20, 22, 24, 0}, false, 0, tooltip_w, tooltip_h);
+      if (texture != nullptr) {
+        const int hover_x = track.x + static_cast<int>(std::lround(static_cast<float>(track.w) * hover_fraction));
+        SDL_Rect bubble = {clamp_range(hover_x - tooltip_w / 2 - 7, margin_x, drawable_width_ - margin_x - tooltip_w - 14), std::max(0, track.y - tooltip_h - 13), tooltip_w + 14, tooltip_h + 6};
+        SDL_SetRenderDrawColor(renderer_, 238, 241, 244, 240);
+        SDL_RenderFillRect(renderer_, &bubble);
+        SDL_Rect text_rect = {bubble.x + 7, bubble.y + 3, tooltip_w, tooltip_h};
+        SDL_RenderCopy(renderer_, texture, nullptr, &text_rect);
+      }
+    }
+  }
+
+  std::vector<TransportButton> buttons;
+  layout_transport_buttons(buttons);
+  for (const TransportButton& button : buttons) {
+    const bool mouse_over_button = window_point_in_drawable_rect(mouse_x_, mouse_y_, button.rect);
+    const bool hovered = button.enabled && mouse_over_button;
+    const bool pressed = button.enabled && transport_button_pressed_ && transport_pressed_command_ == button.command;
+    if (mouse_over_button && !button.tooltip.empty()) {
+      control_tooltip = button.tooltip;
+      control_tooltip_anchor = button.rect;
+    }
+
+    const bool art_button = button.icon == TransportButtonIcon::Loop || button.icon == TransportButtonIcon::AutoSync;
+    // The settings button is amber while the dialog is open; the other highlighted buttons are green.
+    const bool amber_button = button.highlighted && button.icon == TransportButtonIcon::Settings;
+    SDL_Color fill = button.highlighted ? (amber_button ? SDL_Color{58, 46, 24, 0} : SDL_Color{38, 78, 52, 0}) : TRANSPORT_BUTTON_COLOR;
+    if (hovered) {
+      fill = button.highlighted ? (amber_button ? SDL_Color{74, 58, 30, 0} : SDL_Color{51, 104, 68, 0}) : TRANSPORT_BUTTON_HOVER_COLOR;
+    }
+    if (pressed) {
+      fill = SDL_Color{26, 32, 36, 0};
+    }
+    SDL_SetRenderDrawColor(renderer_, fill.r, fill.g, fill.b, button.enabled ? 230 : 130);
+    SDL_RenderFillRect(renderer_, &button.rect);
+
+    if (art_button) {
+      draw_transport_labeled_button(button, pressed ? 1 : 0, scale);
+      continue;
+    }
+
+    const SDL_Color button_border = button.highlighted ? (amber_button ? SDL_Color{168, 120, 46, 0} : TRANSPORT_PROGRESS_COLOR) : TRANSPORT_PANEL_BORDER_COLOR;
+    SDL_SetRenderDrawColor(renderer_, button_border.r, button_border.g, button_border.b, button.enabled ? (pressed || button.highlighted ? 255 : 210) : 90);
+    SDL_RenderDrawRect(renderer_, &button.rect);
+
+    // SDL_RenderGeometry (loop ring, arrowheads) takes the alpha of the vertex colour, not of SDL_SetRenderDrawColor:
+    // the colour must carry its real alpha or those shapes are fully transparent.
+    const Uint8 icon_alpha = button.enabled ? 255 : 110;
+    SDL_Color icon_color =
+        button.enabled ? (button.highlighted ? (amber_button ? SDL_Color{242, 182, 90, 0} : SDL_Color{205, 230, 210, 0}) : SDL_Color{172, 176, 180, 0}) : TRANSPORT_MUTED_TEXT_COLOR;
+    icon_color.a = icon_alpha;
+    SDL_SetRenderDrawColor(renderer_, icon_color.r, icon_color.g, icon_color.b, button.enabled ? 230 : 110);
+    draw_transport_button_icon(renderer_, button.rect, button.icon, pressed ? 1 : 0, icon_color);
+  }
+
+  const int transport_font_h = transport_text_block_height();
+  const int status_bottom_padding = std::max(5, static_cast<int>(std::lround(6.0F * scale)));
+  const int status_y = panel.y + panel.h - transport_font_h - status_bottom_padding;
+  const float visible_position = (duration_ > 0 && (transport_timeline_dragging_ || transport_seek_preview_active_)) ? transport_pending_seek_fraction_ * static_cast<float>(duration_) : left_position;
+  const std::string time_status = duration_ > 0 ? string_sprintf("%s / %s", format_position(visible_position, true).c_str(), format_position(static_cast<float>(duration_), true).c_str()) : "";
+  int time_width = 0;
+  int time_height = 0;
+  if (!time_status.empty()) {
+    TTF_SizeText(transport_font_, time_status.c_str(), &time_width, &time_height);
+  }
+
+  const int status_right = drawable_width_ - margin_x - (time_width > 0 ? time_width + std::max(18, static_cast<int>(std::lround(22.0F * scale))) : 0);
+  int status_x = margin_x;
+  layout_transport_chips(transport_chips_, status_y, status_right, status_x);
+  for (const TransportChip& chip : transport_chips_) {
+    const bool mouse_over_chip = window_point_in_drawable_rect(mouse_x_, mouse_y_, chip.rect);
+    const bool hovered = chip.enabled && mouse_over_chip;
+    const bool control_chip = chip.command != TransportChipCommand::None;
+    const bool framed_chip = control_chip || chip.highlighted;
+    if (mouse_over_chip && !chip.tooltip.empty()) {
+      control_tooltip = chip.tooltip;
+      control_tooltip_anchor = chip.rect;
+    }
+    if (framed_chip) {
+      const SDL_Color chip_fill = chip.highlighted ? (hovered ? SDL_Color{51, 104, 68, 0} : SDL_Color{38, 78, 52, 0}) : (hovered ? TRANSPORT_BUTTON_HOVER_COLOR : TRANSPORT_BUTTON_COLOR);
+      SDL_SetRenderDrawColor(renderer_, chip_fill.r, chip_fill.g, chip_fill.b, chip.enabled ? (chip.highlighted ? (hovered ? 235 : 205) : (hovered ? 215 : 160)) : 90);
+      SDL_RenderFillRect(renderer_, &chip.rect);
+      const SDL_Color chip_border = chip.highlighted ? TRANSPORT_PROGRESS_COLOR : TRANSPORT_PANEL_BORDER_COLOR;
+      SDL_SetRenderDrawColor(renderer_, chip_border.r, chip_border.g, chip_border.b, chip.enabled ? (chip.highlighted ? 240 : (hovered ? 230 : 150)) : 90);
+      SDL_RenderDrawRect(renderer_, &chip.rect);
+    }
+    const int text_x = framed_chip ? chip.rect.x + std::max(4, static_cast<int>(std::lround(5.0F * scale))) : chip.rect.x;
+    const int text_max_w = framed_chip ? chip.rect.w - std::max(8, static_cast<int>(std::lround(10.0F * scale))) : chip.rect.w;
+    render_transport_text(chip.fixed_width ? transport_font_ : ui_transport_font_, chip.label, text_x, status_y, chip.enabled ? TEXT_COLOR : TRANSPORT_MUTED_TEXT_COLOR, false, text_max_w);
+  }
+
+  render_transport_text(transport_font_, time_status, drawable_width_ - margin_x, status_y, TEXT_COLOR, true);
+
+  if (!control_tooltip.empty() && !(transport_timeline_hovered_ || transport_timeline_dragging_)) {
+    const int max_tooltip_w = std::max(220, static_cast<int>(std::lround(520.0F * scale)));
+    int tooltip_w = 0;
+    int tooltip_h = 0;
+    SDL_Texture* texture = get_cached_text_texture(ui_transport_font_, control_tooltip, TEXT_COLOR, true, static_cast<Uint32>(max_tooltip_w), tooltip_w, tooltip_h);
+    if (texture != nullptr) {
+      const int pad_x = std::max(7, static_cast<int>(std::lround(8.0F * scale)));
+      const int pad_y = std::max(4, static_cast<int>(std::lround(5.0F * scale)));
+      const int bubble_w = tooltip_w + pad_x * 2;
+      const int bubble_h = tooltip_h + pad_y * 2;
+      const int anchor_center = control_tooltip_anchor.x + control_tooltip_anchor.w / 2;
+      const int bubble_x = clamp_range(anchor_center - bubble_w / 2, margin_x, std::max(margin_x, drawable_width_ - margin_x - bubble_w));
+      const int bubble_y = std::max(0, panel.y - bubble_h - std::max(6, static_cast<int>(std::lround(7.0F * scale))));
+      SDL_Rect bubble = {bubble_x, bubble_y, bubble_w, bubble_h};
+      SDL_SetRenderDrawColor(renderer_, 20, 23, 26, 244);
+      SDL_RenderFillRect(renderer_, &bubble);
+      SDL_SetRenderDrawColor(renderer_, TRANSPORT_PANEL_BORDER_COLOR.r, TRANSPORT_PANEL_BORDER_COLOR.g, TRANSPORT_PANEL_BORDER_COLOR.b, 220);
+      SDL_RenderDrawRect(renderer_, &bubble);
+      SDL_Rect text_rect = {bubble.x + pad_x, bubble.y + pad_y, tooltip_w, tooltip_h};
+      SDL_RenderCopy(renderer_, texture, nullptr, &text_rect);
+    }
+  }
+}
+
+bool Display::handle_transport_command(const TransportCommand command) {
+  switch (command) {
+    case TransportCommand::PlayPause:
+      play_ = !play_;
+      buffer_play_loop_mode_ = Loop::Off;
+      tick_playback_ = play_;
+      return true;
+    case TransportCommand::Play:
+      play_ = true;
+      buffer_play_loop_mode_ = Loop::Off;
+      tick_playback_ = true;
+      return true;
+    case TransportCommand::PlayBackward:
+      set_buffer_play_loop_mode(Loop::ReverseOnly);
+      return true;
+    case TransportCommand::Pause:
+      play_ = false;
+      buffer_play_loop_mode_ = Loop::Off;
+      tick_playback_ = false;
+      return true;
+    case TransportCommand::PreviousFrame:
+      // Stepping pauses first, then goes back one frame (same as key A).
+      play_ = false;
+      buffer_play_loop_mode_ = Loop::Off;
+      tick_playback_ = false;
+      frame_buffer_offset_delta_++;
+      return true;
+    case TransportCommand::NextFrame:
+      // Stepping pauses first; the main loop decides between D (newer buffered frame) and Shift+D (decode next frame).
+      play_ = false;
+      buffer_play_loop_mode_ = Loop::Off;
+      tick_playback_ = false;
+      frame_step_forward_requested_ = true;
+      return true;
+    case TransportCommand::SeekBackward10:
+      seek_relative_ -= 10.0F;
+      return true;
+    case TransportCommand::SeekBackward1:
+      seek_relative_ -= 1.0F;
+      return true;
+    case TransportCommand::SeekForward1:
+      seek_relative_ += 1.0F;
+      return true;
+    case TransportCommand::SeekForward10:
+      seek_relative_ += 10.0F;
+      return true;
+    case TransportCommand::CycleLoop:
+      if (buffer_play_loop_mode_ == Loop::Off) {
+        set_buffer_play_loop_mode(Loop::ForwardOnly);
+      } else if (buffer_play_loop_mode_ == Loop::ForwardOnly) {
+        set_buffer_play_loop_mode(Loop::ReverseOnly);
+      } else if (buffer_play_loop_mode_ == Loop::ReverseOnly) {
+        set_buffer_play_loop_mode(Loop::PingPong);
+      } else {
+        set_buffer_play_loop_mode(Loop::Off);
+      }
+      return true;
+    case TransportCommand::AutoVideoSync:
+      PerfMetrics::instance().set_gauge("display.auto_sync.playback_was_active", (play_ || buffer_play_loop_mode_ != Loop::Off) ? 1.0 : 0.0, "bool");
+      play_ = false;
+      buffer_play_loop_mode_ = Loop::Off;
+      tick_playback_ = false;
+      PerfMetrics::instance().set_gauge("display.auto_sync.playback_paused", 1.0, "bool");
+      auto_video_sync_requested_ = true;
+      auto_sync_ui_state_ = AutoSyncUiState::Searching;
+      notify_user("Auto video sync...");
+      return true;
+    case TransportCommand::NextRightVideo:
+      if (num_right_videos_ > 1) {
+        active_right_index_ = (active_right_index_ + 1) % num_right_videos_;
+        record_active_right_video_switch();
+        notify_user(string_sprintf("Active right video: %d/%d", active_right_index_ + 1, num_right_videos_));
+      }
+      return true;
+    case TransportCommand::Settings:
+      toggle_settings_dialog();
+      return true;
+    default:
+      break;
+  }
+
+  return false;
+}
+
+bool Display::handle_transport_chip_command(const TransportChipCommand command, const int direction) {
+  switch (command) {
+    case TransportChipCommand::ToggleSeekMode:
+      toggle_seek_mode_requested_ = true;
+      return true;
+    case TransportChipCommand::CycleSeekAccuracy:
+      seek_accuracy_delta_ += 1;
+      return true;
+    case TransportChipCommand::CycleToneMapping:
+      tone_mapping_delta_ += direction;
+      return true;
+    case TransportChipCommand::CycleToneExposure:
+      tone_exposure_delta_ += direction;
+      return true;
+    case TransportChipCommand::ToggleBitDepth:
+      bit_depth_toggle_requested_ = true;
+      return true;
+    case TransportChipCommand::ToggleDither:
+      dither_toggle_requested_ = true;
+      return true;
+    case TransportChipCommand::CycleLoop:
+      return handle_transport_command(TransportCommand::CycleLoop);
+    case TransportChipCommand::None:
+    default:
+      break;
+  }
+  return false;
+}
+
+bool Display::handle_transport_mouse_down(const int window_x, const int window_y) {
+  if (!is_transport_visible()) {
+    return false;
+  }
+
+  const SDL_Rect panel = transport_panel_rect_drawable();
+  if (!window_point_in_drawable_rect(window_x, window_y, panel)) {
+    return false;
+  }
+
+  const SDL_Rect timeline = transport_timeline_hit_rect_drawable();
+  if (duration_ > 0 && window_point_in_drawable_rect(window_x, window_y, timeline)) {
+    transport_timeline_dragging_ = true;
+    transport_pending_seek_fraction_ = transport_seek_fraction_from_window_x(window_x);
+    return true;
+  }
+
+  std::vector<TransportButton> buttons;
+  layout_transport_buttons(buttons);
+  for (const TransportButton& button : buttons) {
+    if (window_point_in_drawable_rect(window_x, window_y, button.rect)) {
+      if (button.enabled) {
+        transport_button_pressed_ = true;
+        transport_pressed_command_ = button.command;
+        handle_transport_command(button.command);
+      }
+      return true;
+    }
+  }
+
+  for (const TransportChip& chip : transport_chips_) {
+    if (chip.enabled && window_point_in_drawable_rect(window_x, window_y, chip.rect)) {
+      handle_transport_chip_command(chip.command, (SDL_GetModState() & KMOD_SHIFT) != 0 ? -1 : 1);
+      return true;
+    }
+  }
+
+  return true;
+}
+
+bool Display::handle_transport_chip_right_click(const int window_x, const int window_y) {
+  if (!is_transport_visible()) {
+    return false;
+  }
+  for (const TransportChip& chip : transport_chips_) {
+    if (chip.enabled && window_point_in_drawable_rect(window_x, window_y, chip.rect)) {
+      return handle_transport_chip_command(chip.command, -1);
+    }
+  }
+  return false;
+}
+
+bool Display::is_mouse_in_transport_panel() const {
+  return is_transport_visible() && window_point_in_drawable_rect(mouse_x_, mouse_y_, transport_panel_rect_drawable());
+}
+
 SDL_Texture* Display::get_video_texture() const {
   return bilinear_texture_filtering_ ? video_texture_linear_ : video_texture_nn_;
 }
 
+void Display::invalidate_video_texture_upload_state() {
+  video_texture_upload_state_ = VideoTextureUploadState{};
+  video_texture_upload_state_.split_x = 0;
+}
+
 void Display::update_texture(const SDL_Rect* rect, const void* pixels, int pitch, const std::string& message) {
+  if (PerfMetrics::instance().enabled()) {
+    PerfMetrics::instance().increment_counter("display.video_texture_updates");
+    if (rect != nullptr) {
+      const int bytes_per_pixel = use_10_bpc_ ? static_cast<int>(sizeof(uint32_t)) : 3;
+      const int64_t bytes = static_cast<int64_t>(std::max(0, rect->w)) * static_cast<int64_t>(std::max(0, rect->h)) * bytes_per_pixel;
+      PerfMetrics::instance().record_value("display.video_texture_update_bytes", static_cast<double>(bytes), "bytes");
+    }
+    PerfMetrics::instance().record_value("display.video_texture_update_pitch", static_cast<double>(pitch), "bytes");
+  }
+
   check_sdl(SDL_UpdateTexture(get_video_texture(), rect, pixels, pitch) == 0, "video texture - " + message);
 }
 
@@ -1694,9 +3219,9 @@ const std::array<int, 3> Display::get_rgb_pixel(uint8_t* rgb_plane, const size_t
   if (use_10_bpc_) {
     uint16_t* rgb_pixel = reinterpret_cast<uint16_t*>(rgb_plane + x * 6 + y * pitch);
 
-    r = *(rgb_pixel) >> 6;
-    g = *(rgb_pixel + 1) >> 6;
-    b = *(rgb_pixel + 2) >> 6;
+    r = static_cast<int>(rgb48_to_10_bpc(*(rgb_pixel)));
+    g = static_cast<int>(rgb48_to_10_bpc(*(rgb_pixel + 1)));
+    b = static_cast<int>(rgb48_to_10_bpc(*(rgb_pixel + 2)));
 
   } else {
     uint8_t* rgb_pixel = rgb_plane + x * 3 + y * pitch;
@@ -1736,9 +3261,7 @@ const std::array<int, 3> Display::convert_rgb_to_yuv(const std::array<int, 3> rg
   if (use_10_bpc_) {
     uint16_t* rgb_data = reinterpret_cast<uint16_t*>(rgb_pixel_frame->data[0]);
 
-    auto extend_10_to_16_bit = [](const int value) {
-      return (value * 1025) >> 4;  // 1023->65535
-    };
+    auto extend_10_to_16_bit = [](const int value) { return static_cast<int>(expand_10_bpc_to_16_bit(static_cast<uint32_t>(value))); };
 
     rgb_data[0] = extend_10_to_16_bit(rgb[0]);
     rgb_data[1] = extend_10_to_16_bit(rgb[1]);
@@ -1821,9 +3344,9 @@ float* Display::rgb_to_grayscale(const uint8_t* plane, const size_t pitch, const
     for (int y = 0; y < height; y++) {
       const uint16_t* row = reinterpret_cast<const uint16_t*>(plane + y * pitch);
       for (int x = 0; x < (width * 3); x += 3) {
-        const float r = row[x] >> 6;
-        const float g = row[x + 1] >> 6;
-        const float b = row[x + 2] >> 6;
+        const float r = static_cast<float>(rgb48_to_10_bpc(row[x]));
+        const float g = static_cast<float>(rgb48_to_10_bpc(row[x + 1]));
+        const float b = static_cast<float>(rgb48_to_10_bpc(row[x + 2]));
         *(p_out++) = to_grayscale(r, g, b, 1.f / 1023.f);
       }
     }
@@ -1957,6 +3480,152 @@ void Display::render_help() {
   }
 }
 
+static bool get_content_light_metadata_from_frame(const AVFrame* frame, unsigned* max_cll, unsigned* max_fall) {
+  if (max_cll != nullptr) {
+    *max_cll = 0;
+  }
+  if (max_fall != nullptr) {
+    *max_fall = 0;
+  }
+
+  if (frame == nullptr) {
+    return false;
+  }
+
+  AVFrameSideData* frame_side_data = av_frame_get_side_data(frame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
+  if (frame_side_data == nullptr || static_cast<size_t>(frame_side_data->size) < sizeof(AVContentLightMetadata)) {
+    return false;
+  }
+
+  const AVContentLightMetadata* cll_metadata = reinterpret_cast<const AVContentLightMetadata*>(frame_side_data->data);
+  if (max_cll != nullptr) {
+    *max_cll = cll_metadata->MaxCLL;
+  }
+  if (max_fall != nullptr) {
+    *max_fall = cll_metadata->MaxFALL;
+  }
+  return cll_metadata->MaxCLL > 0 || cll_metadata->MaxFALL > 0;
+}
+
+static std::string format_frame_content_light_value(const char* value) {
+  if (value == nullptr || value[0] == '\0') {
+    return "";
+  }
+
+  const std::string text = value;
+  return text.find_first_not_of("0123456789") == std::string::npos ? text + " nits" : text;
+}
+
+static std::string get_frame_content_light_value(const AVFrame* frame, const char* metadata_key, const bool use_max_cll) {
+  if (frame == nullptr) {
+    return "";
+  }
+
+  const AVDictionaryEntry* entry = av_dict_get(frame->metadata, metadata_key, nullptr, 0);
+  const std::string metadata_value = entry != nullptr ? format_frame_content_light_value(entry->value) : "";
+  if (!metadata_value.empty()) {
+    return metadata_value;
+  }
+
+  unsigned max_cll = 0;
+  unsigned max_fall = 0;
+  if (!get_content_light_metadata_from_frame(frame, &max_cll, &max_fall)) {
+    return "";
+  }
+
+  const unsigned value = use_max_cll ? max_cll : max_fall;
+  return value > 0 ? string_sprintf("%u nits", value) : "";
+}
+
+void Display::render_content_light_osd(const AVFrame* left_frame, const AVFrame* right_frame) {
+  auto content_light_label = [](const VideoMetadata& metadata, const AVFrame* frame) -> std::string {
+    std::string max_cll = get_frame_content_light_value(frame, "content_light_max_cll", true);
+    std::string max_fall = get_frame_content_light_value(frame, "content_light_max_fall", false);
+
+    if (max_cll.empty()) {
+      max_cll = metadata.get(MetadataProperties::MAX_CLL, "");
+    }
+    if (max_fall.empty()) {
+      max_fall = metadata.get(MetadataProperties::MAX_FALL, "");
+    }
+
+    if (max_cll.empty() && max_fall.empty()) {
+      return "";
+    }
+    if (max_cll.empty()) {
+      max_cll = "unknown";
+    }
+    if (max_fall.empty()) {
+      max_fall = "unknown";
+    }
+
+    return string_sprintf("MaxCLL %s | MaxFALL %s", max_cll.c_str(), max_fall.c_str());
+  };
+
+  auto metadata_for_side = [&](const Side& side) -> const VideoMetadata& { return side.is_left() ? left_metadata_ : right_metadata_; };
+  auto frame_for_side = [&](const Side& side) -> const AVFrame* { return side.is_left() ? left_frame : right_frame; };
+
+  const std::string left_label = show_left_ ? content_light_label(metadata_for_side(displayed_left_side_), frame_for_side(displayed_left_side_)) : "";
+  const std::string right_label = show_right_ ? content_light_label(metadata_for_side(displayed_right_side_), frame_for_side(displayed_right_side_)) : "";
+
+  if (left_label.empty() && right_label.empty()) {
+    return;
+  }
+
+  const int content_x = static_cast<int>(std::lround(static_cast<float>(content_window_.x) * drawable_to_window_width_factor_));
+  const int content_y = static_cast<int>(std::lround(static_cast<float>(content_window_.y) * drawable_to_window_height_factor_));
+  const int content_w = std::max(1, static_cast<int>(std::lround(static_cast<float>(content_window_.w) * drawable_to_window_width_factor_)));
+  const int content_h = std::max(1, std::min(transport_content_bottom_drawable() - content_y, static_cast<int>(std::lround(static_cast<float>(content_window_.h) * drawable_to_window_height_factor_))));
+
+  SDL_Rect left_area{content_x, content_y, content_w, content_h};
+  SDL_Rect right_area{content_x, content_y, content_w, content_h};
+
+  if (mode_ == Mode::HStack) {
+    left_area.w = content_w / 2;
+    right_area.x = content_x + left_area.w;
+    right_area.w = content_w - left_area.w;
+  } else if (mode_ == Mode::VStack) {
+    left_area.h = content_h / 2;
+    right_area.y = content_y + left_area.h;
+    right_area.h = content_h - left_area.h;
+  }
+
+  const int margin = std::max(5, line1_y_);
+  constexpr int hud_scanline_gap = 2;
+  const int lower_hud_gap = std::max(0, TTF_FontHeight(small_font_) + double_border_extension_ + hud_scanline_gap);
+  const int extra_bottom_offset = mode_ == Mode::VStack ? 0 : lower_hud_gap;
+
+  auto draw_label = [&](const std::string& label, const SDL_Rect& area, const bool align_right) {
+    if (label.empty() || area.w <= 0 || area.h <= 0) {
+      return;
+    }
+
+    int text_w = 0;
+    int text_h = 0;
+    SDL_Texture* texture = get_cached_text_texture(small_font_, label, TEXT_COLOR, false, 0, text_w, text_h);
+    if (texture == nullptr || text_w <= 0 || text_h <= 0) {
+      return;
+    }
+
+    const int max_label_w = std::max(1, area.w - 2 * margin - double_border_extension_);
+    const int visible_w = std::min(text_w, max_label_w);
+    const int x = align_right ? area.x + area.w - margin - visible_w : area.x + margin;
+    const int y = std::max(area.y + margin, area.y + area.h - margin - text_h - extra_bottom_offset);
+
+    SDL_Rect fill_rect{x - border_extension_, y - border_extension_, visible_w + double_border_extension_, text_h + double_border_extension_};
+    SDL_Rect src_rect{align_right && text_w > visible_w ? text_w - visible_w : 0, 0, visible_w, text_h};
+    SDL_Rect text_rect{x, y, visible_w, text_h};
+
+    SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(renderer_, 0, 0, 0, BACKGROUND_ALPHA * 2);
+    SDL_RenderFillRect(renderer_, &fill_rect);
+    SDL_RenderCopy(renderer_, texture, &src_rect, &text_rect);
+  };
+
+  draw_label(left_label, left_area, false);
+  draw_label(right_label, right_area, true);
+}
+
 void Display::render_metadata_overlay() {
   ensure_metadata_textures_current();
 
@@ -2013,7 +3682,7 @@ void Display::build_metadata_textures(const VideoMetadata& left_metadata, const 
 
     // render text with word wrapping to fit available width
     SDL_Surface* surface = TTF_RenderUTF8_Blended_Wrapped(font, text.c_str(), text_color, drawable_width_ - HELP_TEXT_HORIZONTAL_MARGIN * 2);
-    SDL_Texture* texture = SDL_CreateTextureFromSurface(renderer_, surface);
+    SDL_Texture* texture = create_texture_from_surface_counted(renderer_, surface);
     SDL_FreeSurface(surface);
 
     // get texture dimensions and accumulate total height for scrolling calculations
@@ -2144,29 +3813,28 @@ void Display::update_metadata(const VideoMetadata left_metadata, const VideoMeta
   metadata_dirty_ = true;
 }
 
+void Display::set_frame_rates(const double left_frame_rate, const double right_frame_rate) {
+  left_frame_rate_ = left_frame_rate;
+  right_frame_rate_ = right_frame_rate;
+}
+
 void Display::update_right_video(const std::string& right_file_name, const VideoMetadata right_metadata) {
   right_metadata_ = right_metadata;
   right_file_name_ = right_file_name;
 
   side_ui_[RIGHT.as_simple_index()].file_stem = strip_ffmpeg_patterns(get_file_stem(right_file_name));
 
-  const bool font_family_changed = (font_selection_.mode == FontMode::Auto) && resolve_embedded_font_for_current_labels();
+  metadata_dirty_ = true;
 
-  if (font_family_changed) {
-    rebuild_font_dependent_ui();
-  } else {
-    metadata_dirty_ = true;
-
-    if (side_ui_[RIGHT.as_simple_index()].text_texture != nullptr) {
-      SDL_DestroyTexture(side_ui_[RIGHT.as_simple_index()].text_texture);
-    }
-
-    SDL_Surface* text_surface = render_text_with_fallback(format_right_file_label(left_file_name_, right_file_name, active_right_index_ + 1));
-    side_ui_[RIGHT.as_simple_index()].text_texture = SDL_CreateTextureFromSurface(renderer_, text_surface);
-    side_ui_[RIGHT.as_simple_index()].text_width = text_surface->w;
-    side_ui_[RIGHT.as_simple_index()].text_height = text_surface->h;
-    SDL_FreeSurface(text_surface);
+  if (side_ui_[RIGHT.as_simple_index()].text_texture != nullptr) {
+    SDL_DestroyTexture(side_ui_[RIGHT.as_simple_index()].text_texture);
   }
+
+  SDL_Surface* text_surface = render_text_with_fallback(format_right_file_label(left_file_name_, right_file_name, active_right_index_ + 1));
+  side_ui_[RIGHT.as_simple_index()].text_texture = create_texture_from_surface_counted(renderer_, text_surface);
+  side_ui_[RIGHT.as_simple_index()].text_width = text_surface->w;
+  side_ui_[RIGHT.as_simple_index()].text_height = text_surface->h;
+  SDL_FreeSurface(text_surface);
 
   update_window_title_with_current_roi();
 }
@@ -2485,7 +4153,29 @@ void Display::save_selected_area(const AVFrame* left_frame, const AVFrame* right
   }
 }
 
-bool Display::possibly_refresh(const AVFrame* left_frame, const AVFrame* right_frame, const std::string& current_total_browsable) {
+namespace {
+// Opt-in refresh section timers (VIDEO_COMPARE_PERF_LOG); one bool test per mark when disabled.
+struct RefreshSectionClock {
+  const bool on;
+  int64_t last;
+  RefreshSectionClock() : on(PerfMetrics::instance().enabled()), last(on ? PerfMetrics::now_us() : 0) {}
+  void mark(const char* name) {
+    if (!on) {
+      return;
+    }
+    const int64_t now = PerfMetrics::now_us();
+    PerfMetrics::instance().record_value(name, static_cast<double>(now - last), "us");
+    last = now;
+  }
+};
+}  // namespace
+
+bool Display::possibly_refresh(const AVFrame* left_frame, const AVFrame* right_frame) {
+  PerfScopedTimer refresh_timer("display.possibly_refresh_us");
+  RefreshSectionClock refresh_sections;
+  clear_temporary_text_textures();
+  maybe_auto_switch_right_video();
+
   const std::string left_frame_key = FrameMetadata::require_key(left_frame);
   const std::string right_frame_key = FrameMetadata::require_key(right_frame);
 
@@ -2495,11 +4185,18 @@ bool Display::possibly_refresh(const AVFrame* left_frame, const AVFrame* right_f
   // Callers pass visual-left/right after Swap. Recover the original left-input (seek master)
   // for Dynamic DAR; do not use visual-left.
   const AVFrame* reference_frame = swap_left_right_ ? right_frame : left_frame;
+  const std::string& reference_frame_key = swap_left_right_ ? right_frame_key : left_frame_key;
 
   bool dynamic_layout_changed = false;
   AVRational reference_dar{};
 
-  if (FrameMetadata::try_display_aspect_ratio(reference_frame, &reference_dar)) {
+  // A frame's DAR cannot change without its key (pts:filter generation) changing: only a new reference frame is read.
+  const bool reference_frame_changed = reference_frame_key != reference_display_aspect_frame_key_;
+  if (reference_frame_changed) {
+    reference_display_aspect_frame_key_ = reference_frame_key;
+  }
+
+  if (reference_frame_changed && FrameMetadata::try_display_aspect_ratio(reference_frame, &reference_dar)) {
     const bool dar_changed = !has_reference_display_aspect_ || av_cmp_q(reference_dar, reference_display_aspect_) != 0;
     if (dar_changed) {
       reference_display_aspect_ = reference_dar;
@@ -2512,7 +4209,11 @@ bool Display::possibly_refresh(const AVFrame* left_frame, const AVFrame* right_f
     }
   }
 
-  if (!input_received_ && !has_updated_left_frame && !has_updated_right_frame && !timer_based_update_performed_ && pending_message_.empty() && !dynamic_layout_changed) {
+  // Redraw only while the Auto sync button is animating (Searching) or when its result expires: false when idle.
+  const bool auto_sync_ui_redraw = auto_sync_ui_needs_redraw();
+
+  if (!input_received_ && !has_updated_left_frame && !has_updated_right_frame && !timer_based_update_performed_ && pending_message_.empty() && !dynamic_layout_changed && !auto_sync_ui_redraw) {
+    PerfMetrics::instance().increment_counter("display.refresh_skipped_no_change");
     return false;
   }
 
@@ -2652,6 +4353,10 @@ bool Display::possibly_refresh(const AVFrame* left_frame, const AVFrame* right_f
     print_image_similarity_metrics_ = false;
   }
 
+  // Build missing transport icon textures now, while no command is queued (see transport_button_art::prepare_*).
+  warm_transport_icon_textures();
+
+  refresh_sections.mark("display.refresh.pre_us");
   // clear everything
   SDL_SetRenderDrawColor(renderer_, BACKGROUND_COLOR.r, BACKGROUND_COLOR.g, BACKGROUND_COLOR.b, BACKGROUND_COLOR.a);
   SDL_RenderClear(renderer_);
@@ -2667,44 +4372,100 @@ bool Display::possibly_refresh(const AVFrame* left_frame, const AVFrame* right_f
   // the nearest texel border to the mouse x-position in window coordinates
   const float video_texel_clamped_mouse_x = static_cast<float>(content_window_.x) + (std::round(video_mouse_x) * zoom_rect.size.x() / static_cast<float>(video_width_) + zoom_rect.start.x()) / video_to_window_width_factor_;
 
-  // During paused split comparisons, moving the slider often exposes pixels
-  // already present in the shared texture. This applies to both RGB24 and
-  // packed 10-bpc uploads; retain the original playback, subtraction and
-  // stacked-mode paths.
-  const bool cache_split_uploads = !play_ && mode_ == Mode::Split && !subtraction_mode_;
-  if (!cache_split_uploads) {
-    if (cached_split_texture_ != nullptr) {
-      cached_split_texture_ = nullptr;
-      split_texture_upload_cache_.reset(video_width_);
-    }
-  } else {
-    SDL_Texture* texture = get_video_texture();
-    if (cached_split_texture_ != texture) {
-      cached_split_texture_ = texture;
-      split_texture_upload_cache_.reset(video_width_);
-    }
-    split_texture_upload_cache_.set_frames(left_frame, left_frame_key, right_frame, right_frame_key);
-  }
-
   if (show_left_ || show_right_) {
     const int split_x = (compare_mode && mode_ == Mode::Split) ? clamp_range(std::round(video_mouse_x), 0.0F, float(video_width_)) : show_left_ ? video_width_ : 0;
+    const std::string left_texture_key = "video|" + left_frame_key;
+    std::string right_texture_key = "video|" + right_frame_key;
+    if (subtraction_mode_) {
+      right_texture_key = "diff|" + left_frame_key + "|" + right_frame_key + "|" + std::to_string(static_cast<int>(diff_mode_)) + "|" + (diff_luma_only_ ? "1" : "0");
+    }
+
+    const bool video_upload_cache_enabled = !disable_video_texture_upload_cache_;
+    const bool upload_state_usable = video_upload_cache_enabled && video_texture_upload_state_.valid && video_texture_upload_state_.mode == mode_;
+    const int previous_split_x = upload_state_usable ? clamp_range(video_texture_upload_state_.split_x, 0, video_width_) : 0;
+    bool next_left_region_uploaded = upload_state_usable && video_texture_upload_state_.left_region_uploaded && video_texture_upload_state_.left_key == left_texture_key;
+    bool next_right_region_uploaded = upload_state_usable && video_texture_upload_state_.right_region_uploaded && video_texture_upload_state_.right_key == right_texture_key;
+    auto& metrics = PerfMetrics::instance();
+
+    auto record_upload_skip = [&](const std::string& side) {
+      if (metrics.enabled()) {
+        metrics.increment_counter("display.video_texture_upload_skipped_" + side);
+      }
+    };
+
+    auto record_delta_upload = [&](const std::string& side) {
+      if (metrics.enabled()) {
+        metrics.increment_counter("display.video_texture_upload_delta_" + side);
+      }
+    };
+
+    auto upload_left_region = [&](const SDL_Rect& texture_rect, const SDL_Rect& roi, const std::string& message) {
+      if (texture_rect.w <= 0 || texture_rect.h <= 0 || roi.w <= 0 || roi.h <= 0) {
+        return;
+      }
+
+      if (use_10_bpc_) {
+        convert_to_packed_10_bpc(planes_left, pitches_left, left_planes_, pitches_left, roi);
+        update_texture(&texture_rect, left_planes_[0] + roi.x, pitches_left[0], message);
+      } else {
+        update_texture(&texture_rect, planes_left[0] + roi.x * 3, pitches_left[0], message);
+      }
+    };
+
+    auto upload_right_region = [&](const SDL_Rect& texture_rect, const SDL_Rect& roi, const std::string& message) {
+      if (texture_rect.w <= 0 || texture_rect.h <= 0 || roi.w <= 0 || roi.h <= 0) {
+        return;
+      }
+
+      if (subtraction_mode_) {
+        update_difference(planes_left, pitches_left, planes_right, pitches_right, roi.x);
+
+        if (use_10_bpc_) {
+          convert_to_packed_10_bpc(diff_planes_, diff_pitches_, right_planes_, pitches_right, roi, true);
+          update_texture(&texture_rect, right_planes_[0] + roi.x, pitches_right[0], message);
+        } else {
+          update_texture(&texture_rect, diff_planes_[0] + roi.x * 3, diff_pitches_[0], message);
+        }
+      } else {
+        if (use_10_bpc_) {
+          convert_to_packed_10_bpc(planes_right, pitches_right, right_planes_, pitches_right, roi);
+          update_texture(&texture_rect, right_planes_[0] + roi.x, pitches_right[0], message);
+        } else {
+          update_texture(&texture_rect, planes_right[0] + roi.x * 3, pitches_right[0], message);
+        }
+      }
+    };
 
     // update video
     if (show_left_ && (split_x > 0)) {
       const SDL_Rect tex_render_quad_left = {0, 0, split_x, video_height_};
       const SDL_FRect screen_render_quad_left = video_rect_to_drawable_transform(video_to_zoom_space(tex_render_quad_left, zoom_rect));
 
-      const bool need_left_upload = cache_split_uploads ? split_texture_upload_cache_.needs_left_upload(split_x) : (input_received_ || has_updated_left_frame);
-      if (need_left_upload) {
-        if (use_10_bpc_) {
-          convert_to_packed_10_bpc(planes_left, pitches_left, left_planes_, pitches_left, tex_render_quad_left);
-
-          update_texture(&tex_render_quad_left, left_planes_[0], pitches_left[0], "left update (10 bpc, video mode)");
-        } else {
-          update_texture(&tex_render_quad_left, planes_left[0], pitches_left[0], "left update (video mode)");
+      const bool left_key_changed = !upload_state_usable || video_texture_upload_state_.left_key != left_texture_key;
+      if (!video_upload_cache_enabled) {
+        if (input_received_ || has_updated_left_frame) {
+          const SDL_Rect roi = {0, 0, split_x, video_height_};
+          upload_left_region(tex_render_quad_left, roi, "left update (upload cache disabled)");
         }
-        if (cache_split_uploads) {
-          split_texture_upload_cache_.left_uploaded(split_x);
+      } else if (mode_ == Mode::Split) {
+        if (left_key_changed) {
+          const SDL_Rect roi = {0, 0, split_x, video_height_};
+          upload_left_region(tex_render_quad_left, roi, "left update (new frame, split mode)");
+        } else if (split_x > previous_split_x) {
+          const SDL_Rect delta = {previous_split_x, 0, split_x - previous_split_x, video_height_};
+          upload_left_region(delta, delta, "left update (split delta)");
+          record_delta_upload("left");
+        } else {
+          record_upload_skip("left");
+        }
+      } else {
+        const bool left_region_uploaded = upload_state_usable && video_texture_upload_state_.left_region_uploaded && video_texture_upload_state_.left_key == left_texture_key;
+        if (!left_region_uploaded) {
+          const SDL_Rect roi = {0, 0, video_width_, video_height_};
+          upload_left_region(tex_render_quad_left, roi, "left update (video mode)");
+          next_left_region_uploaded = true;
+        } else {
+          record_upload_skip("left");
         }
       }
 
@@ -2719,41 +4480,61 @@ bool Display::possibly_refresh(const AVFrame* left_frame, const AVFrame* right_f
       const SDL_Rect roi = {start_right, 0, (video_width_ - start_right), video_height_};
       const SDL_FRect screen_render_quad_right = video_rect_to_drawable_transform(video_to_zoom_space(tex_render_quad_right, zoom_rect));
 
-      const bool need_right_upload = cache_split_uploads ? split_texture_upload_cache_.needs_right_upload(start_right) : (input_received_ || has_updated_right_frame);
-      if (need_right_upload) {
-        if (subtraction_mode_) {
-          update_difference(planes_left, pitches_left, planes_right, pitches_right, start_right);
-
-          if (use_10_bpc_) {
-            convert_to_packed_10_bpc(diff_planes_, diff_pitches_, right_planes_, pitches_right, roi);
-
-            update_texture(&tex_render_quad_right, right_planes_[0] + start_right, pitches_right[0], "right update (10 bpc, subtraction mode)");
-          } else {
-            update_texture(&tex_render_quad_right, diff_planes_[0] + start_right * 3, diff_pitches_[0], "right update (subtraction mode)");
-          }
-        } else {
-          if (use_10_bpc_) {
-            convert_to_packed_10_bpc(planes_right, pitches_right, right_planes_, pitches_right, roi);
-
-            update_texture(&tex_render_quad_right, right_planes_[0] + start_right, pitches_right[0], "right update (10 bpc, video mode)");
-          } else {
-            update_texture(&tex_render_quad_right, planes_right[0] + start_right * 3, pitches_right[0], "right update (video mode)");
-          }
+      const bool right_key_changed = !upload_state_usable || video_texture_upload_state_.right_key != right_texture_key;
+      if (!video_upload_cache_enabled) {
+        if (input_received_ || has_updated_right_frame || (subtraction_mode_ && has_updated_left_frame)) {
+          upload_right_region(tex_render_quad_right, roi, subtraction_mode_ ? "right update (subtraction mode, upload cache disabled)" : "right update (upload cache disabled)");
         }
-        if (cache_split_uploads) {
-          split_texture_upload_cache_.right_uploaded(start_right);
+      } else if (mode_ == Mode::Split) {
+        const bool split_changed = upload_state_usable && split_x != previous_split_x;
+        if (right_key_changed || (subtraction_mode_ && split_changed)) {
+          upload_right_region(tex_render_quad_right, roi, right_key_changed ? "right update (new frame, split mode)" : "right update (subtraction split refresh)");
+        } else if (split_x < previous_split_x) {
+          const SDL_Rect delta_texture_rect = {split_x, 0, previous_split_x - split_x, video_height_};
+          const SDL_Rect delta_roi = {split_x, 0, previous_split_x - split_x, video_height_};
+          upload_right_region(delta_texture_rect, delta_roi, "right update (split delta)");
+          record_delta_upload("right");
+        } else {
+          record_upload_skip("right");
+        }
+      } else {
+        const bool right_region_uploaded = upload_state_usable && video_texture_upload_state_.right_region_uploaded && video_texture_upload_state_.right_key == right_texture_key;
+        if (!right_region_uploaded) {
+          upload_right_region(tex_render_quad_right, roi, subtraction_mode_ ? "right update (subtraction mode)" : "right update (video mode)");
+          next_right_region_uploaded = true;
+        } else {
+          record_upload_skip("right");
         }
       }
 
       check_sdl(SDL_RenderCopyF(renderer_, get_video_texture(), &tex_render_quad_right, &screen_render_quad_right) == 0, "right video texture render copy");
     }
-  }
 
+    if (video_upload_cache_enabled) {
+      video_texture_upload_state_.valid = true;
+      video_texture_upload_state_.mode = mode_;
+      video_texture_upload_state_.left_key = left_texture_key;
+      video_texture_upload_state_.right_key = right_texture_key;
+      video_texture_upload_state_.split_x = split_x;
+      if (mode_ == Mode::Split) {
+        video_texture_upload_state_.left_region_uploaded = false;
+        video_texture_upload_state_.right_region_uploaded = false;
+      } else {
+        video_texture_upload_state_.left_region_uploaded = next_left_region_uploaded;
+        video_texture_upload_state_.right_region_uploaded = next_right_region_uploaded;
+      }
+    } else {
+      invalidate_video_texture_upload_state();
+    }
+  }
   const int mouse_drawable_x = std::round(video_texel_clamped_mouse_x * drawable_to_window_width_factor_);
   const int mouse_drawable_y = std::round(static_cast<float>(mouse_y_) * drawable_to_window_height_factor_);
 
+  const int drawable_content_bottom = transport_content_bottom_drawable();
+
+  refresh_sections.mark("display.refresh.video_us");
   // zoomed area
-  const int dst_zoomed_size = static_cast<int>(std::round(std::min(drawable_width_, drawable_height_) * 0.5F)) & -2;  // size must be an even number of pixels
+  const int dst_zoomed_size = static_cast<int>(std::round(std::min(drawable_width_, drawable_content_bottom) * 0.5F)) & -2;  // size must be an even number of pixels
   const int dst_half_zoomed_size = dst_zoomed_size / 2;
 
   if (zoom_left_ || zoom_right_) {
@@ -2765,14 +4546,14 @@ bool Display::possibly_refresh(const AVFrame* left_frame, const AVFrame* right_f
 
     SDL_Surface* render_surface = SDL_CreateRGBSurface(0, src_zoomed_size, src_zoomed_size, 32, 0, 0, 0, 0);
     SDL_RenderReadPixels(renderer_, &src_zoomed_area, render_surface->format->format, render_surface->pixels, render_surface->pitch);
-    SDL_Texture* render_texture = SDL_CreateTextureFromSurface(renderer_, render_surface);
+    SDL_Texture* render_texture = create_texture_from_surface_counted(renderer_, render_surface);
 
     if (zoom_left_) {
-      const SDL_Rect dst_zoomed_area = {0, drawable_height_ - dst_zoomed_size, dst_zoomed_size, dst_zoomed_size};
+      const SDL_Rect dst_zoomed_area = {0, drawable_content_bottom - dst_zoomed_size, dst_zoomed_size, dst_zoomed_size};
       SDL_RenderCopy(renderer_, render_texture, nullptr, &dst_zoomed_area);
     }
     if (zoom_right_) {
-      const SDL_Rect dst_zoomed_area = {drawable_width_ - dst_zoomed_size, drawable_height_ - dst_zoomed_size, dst_zoomed_size, dst_zoomed_size};
+      const SDL_Rect dst_zoomed_area = {drawable_width_ - dst_zoomed_size, drawable_content_bottom - dst_zoomed_size, dst_zoomed_size, dst_zoomed_size};
       SDL_RenderCopy(renderer_, render_texture, nullptr, &dst_zoomed_area);
     }
 
@@ -2786,11 +4567,14 @@ bool Display::possibly_refresh(const AVFrame* left_frame, const AVFrame* right_f
   SDL_Rect text_rect;
   SDL_Surface* text_surface;
 
+  refresh_sections.mark("display.refresh.zoom_us");
   if (show_hud_) {
     static constexpr int HUD_SCANLINE_GAP = 2;
 
     const float left_position = ffmpeg::pts_in_secs(left_frame);
     const float right_position = ffmpeg::pts_in_secs(right_frame);
+    const float left_sync_position = sync_pts_in_secs(left_frame);
+    const float right_sync_position = sync_pts_in_secs(right_frame);
     const float left_progress = left_position + ffmpeg::frame_duration_in_secs(left_frame);
     const float right_progress = right_position + ffmpeg::frame_duration_in_secs(right_frame);
 
@@ -2801,69 +4585,84 @@ bool Display::possibly_refresh(const AVFrame* left_frame, const AVFrame* right_f
     if (show_left_) {
       // file name and current position of left video
       const std::string left_picture_type(1, av_get_picture_type_char(left_frame->pict_type));
-      const std::string left_pos_str = format_position(left_position, true) + " " + left_picture_type + format_position_difference(left_position, right_position);
-      const HudTextCache& left_pos_text = cached_hud_text(HudLabel::LeftPosition, left_pos_str, POSITION_COLOR);
-      SDL_Texture* left_position_text_texture = left_pos_text.texture();
-      const int left_position_text_width = left_pos_text.width();
-      const int left_position_text_height = left_pos_text.height();
+      const std::string left_pos_str = format_position(left_position, true) + " " + left_picture_type + format_position_difference(left_sync_position, right_sync_position);
+      int left_position_text_width = 0;
+      int left_position_text_height = 0;
+      SDL_Texture* left_position_text_texture = get_cached_text_texture(small_font_, left_pos_str, POSITION_COLOR, false, 0, left_position_text_width, left_position_text_height);
+      int left_frame_text_width = 0;
+      int left_frame_text_height = 0;
+      SDL_Texture* left_frame_text_texture = get_cached_text_texture(small_font_, hud_frame_number_text(left_frame, displayed_left_side_.is_left() ? left_frame_rate_ : right_frame_rate_), POSITION_COLOR, false, 0, left_frame_text_width,
+                                                                     left_frame_text_height);
 
       if (mode_ == Mode::VStack) {
-        render_text(line1_y_, line1_y_, left_position_text_texture, left_position_text_width, left_position_text_height, border_extension_, true);
-        const int left_file_row_y = line1_y_ + left_position_text_height + double_border_extension_ + HUD_SCANLINE_GAP;
+        if (left_position_text_texture != nullptr) {
+          render_text(line1_y_, line1_y_, left_position_text_texture, left_position_text_width, left_position_text_height, border_extension_, true);
+        }
+        const int left_frame_row_y = line1_y_ + left_position_text_height + double_border_extension_ + HUD_SCANLINE_GAP;
+        if (left_frame_text_texture != nullptr) {
+          render_text(line1_y_, left_frame_row_y, left_frame_text_texture, left_frame_text_width, left_frame_text_height, border_extension_, true);
+        }
+        const int left_file_row_y = left_frame_row_y + left_frame_text_height + double_border_extension_ + HUD_SCANLINE_GAP;
         render_text(line1_y_, left_file_row_y, side_ui_[displayed_left_side_.as_simple_index()].text_texture, side_ui_[displayed_left_side_.as_simple_index()].text_width, side_ui_[displayed_left_side_.as_simple_index()].text_height,
                     border_extension_, true);
       } else {
         render_text(line1_y_, line1_y_, side_ui_[displayed_left_side_.as_simple_index()].text_texture, side_ui_[displayed_left_side_.as_simple_index()].text_width, side_ui_[displayed_left_side_.as_simple_index()].text_height,
                     border_extension_, true);
         const int left_position_row_y = line1_y_ + side_ui_[displayed_left_side_.as_simple_index()].text_height + double_border_extension_ + HUD_SCANLINE_GAP;
-        render_text(line1_y_, left_position_row_y, left_position_text_texture, left_position_text_width, left_position_text_height, border_extension_, true);
+        if (left_position_text_texture != nullptr) {
+          render_text(line1_y_, left_position_row_y, left_position_text_texture, left_position_text_width, left_position_text_height, border_extension_, true);
+        }
+        if (left_frame_text_texture != nullptr) {
+          const int left_frame_row_y = left_position_row_y + left_position_text_height + double_border_extension_ + HUD_SCANLINE_GAP;
+          render_text(line1_y_, left_frame_row_y, left_frame_text_texture, left_frame_text_width, left_frame_text_height, border_extension_, true);
+        }
       }
     }
     if (show_right_) {
       // file name and current position of right video
       const std::string right_picture_type(1, av_get_picture_type_char(right_frame->pict_type));
-      const std::string right_pos_str = format_position(right_position, true) + " " + right_picture_type + format_position_difference(right_position, left_position);
-      const HudTextCache& right_pos_text = cached_hud_text(HudLabel::RightPosition, right_pos_str, POSITION_COLOR);
-      SDL_Texture* right_position_text_texture = right_pos_text.texture();
-      int right_position_text_width = right_pos_text.width();
-      int right_position_text_height = right_pos_text.height();
+      const std::string right_pos_str = format_position(right_position, true) + " " + right_picture_type + format_position_difference(right_sync_position, left_sync_position);
+      int right_position_text_width = 0;
+      int right_position_text_height = 0;
+      SDL_Texture* right_position_text_texture = get_cached_text_texture(small_font_, right_pos_str, POSITION_COLOR, false, 0, right_position_text_width, right_position_text_height);
+      int right_frame_text_width = 0;
+      int right_frame_text_height = 0;
+      SDL_Texture* right_frame_text_texture = get_cached_text_texture(small_font_, hud_frame_number_text(right_frame, displayed_right_side_.is_left() ? left_frame_rate_ : right_frame_rate_), POSITION_COLOR, false, 0,
+                                                                      right_frame_text_width, right_frame_text_height);
 
       int text1_x;
       int text1_y;
       int text2_x;
       int text2_y;
+      int text3_x;
+      int text3_y;
 
       if (mode_ == Mode::VStack) {
+        // Bottom-left block: file name, frame number, time (time stays on the outer edge).
         text1_x = line1_y_;
         text2_x = line1_y_;
-        text2_y = drawable_height_ - line1_y_ - side_ui_[displayed_right_side_.as_simple_index()].text_height;
-        text1_y = text2_y - side_ui_[displayed_right_side_.as_simple_index()].text_height - double_border_extension_ - HUD_SCANLINE_GAP;
+        text3_x = line1_y_;
+        text2_y = drawable_content_bottom - line1_y_ - side_ui_[displayed_right_side_.as_simple_index()].text_height;
+        text3_y = text2_y - right_frame_text_height - double_border_extension_ - HUD_SCANLINE_GAP;
+        text1_y = text3_y - side_ui_[displayed_right_side_.as_simple_index()].text_height - double_border_extension_ - HUD_SCANLINE_GAP;
       } else {
         text1_x = drawable_width_ - line1_y_ - side_ui_[displayed_right_side_.as_simple_index()].text_width;
         text1_y = line1_y_;
         text2_x = drawable_width_ - line1_y_ - right_position_text_width;
         text2_y = line1_y_ + side_ui_[displayed_right_side_.as_simple_index()].text_height + double_border_extension_ + HUD_SCANLINE_GAP;
+        text3_x = drawable_width_ - line1_y_ - right_frame_text_width;
+        text3_y = text2_y + right_position_text_height + double_border_extension_ + HUD_SCANLINE_GAP;
       }
 
       render_text(text1_x, text1_y, side_ui_[displayed_right_side_.as_simple_index()].text_texture, side_ui_[displayed_right_side_.as_simple_index()].text_width, side_ui_[displayed_right_side_.as_simple_index()].text_height,
                   border_extension_, false);
-      render_text(text2_x, text2_y, right_position_text_texture, right_position_text_width, right_position_text_height, border_extension_, false);
+      if (right_position_text_texture != nullptr) {
+        render_text(text2_x, text2_y, right_position_text_texture, right_position_text_width, right_position_text_height, border_extension_, false);
+      }
+      if (right_frame_text_texture != nullptr) {
+        render_text(text3_x, text3_y, right_frame_text_texture, right_frame_text_width, right_frame_text_height, border_extension_, false);
+      }
     }
-    if (mouse_is_inside_window_ && duration_ > 0) {
-      // target seek position
-      float target_position = static_cast<float>(mouse_x_) / static_cast<float>(window_width_) * duration_;
-
-      const std::string target_pos_str = format_position(target_position, true);
-      const HudTextCache& target_pos_text = cached_hud_text(HudLabel::SeekTarget, target_pos_str, TARGET_COLOR);
-      SDL_Texture* target_position_text_texture = target_pos_text.texture();
-      const int target_position_text_width = target_pos_text.width();
-      const int target_position_text_height = target_pos_text.height();
-
-      SDL_SetRenderDrawColor(renderer_, 0, 0, 0, BACKGROUND_ALPHA * 2);
-      render_text(drawable_width_ - line1_y_ - target_position_text_width, drawable_height_ - line1_y_ - target_position_text_height, target_position_text_texture, target_position_text_width, target_position_text_height, border_extension_,
-                  false);
-    }
-
     // zoom factor
     std::string zoom_factor_str;
     const uint64_t global_zoom_factor_rounded = lrintf(global_zoom_factor_ * 1000);
@@ -2881,110 +4680,37 @@ bool Display::possibly_refresh(const AVFrame* left_frame, const AVFrame* right_f
       zoom_factor_str = string_sprintf("x%1.0f", global_zoom_factor_);
     }
 
-    const HudTextCache& zoom_text = cached_hud_text(HudLabel::ZoomFactor, zoom_factor_str, ZOOM_COLOR);
-    SDL_Texture* zoom_position_text_texture = zoom_text.texture();
-    const int zoom_position_text_width = zoom_text.width();
-    const int zoom_position_text_height = zoom_text.height();
+    int zoom_position_text_width = 0;
+    int zoom_position_text_height = 0;
+    SDL_Texture* zoom_position_text_texture = get_cached_text_texture(small_font_, zoom_factor_str, ZOOM_COLOR, false, 0, zoom_position_text_width, zoom_position_text_height);
 
     SDL_SetRenderDrawColor(renderer_, 0, 0, 0, BACKGROUND_ALPHA * 2);
 
     int text_x = (mode_ == Mode::VStack) ? drawable_width_ - line1_y_ - zoom_position_text_width : line1_y_;
-    int text_y = (mode_ == Mode::VStack) ? line1_y_ : drawable_height_ - line1_y_ - zoom_position_text_height;
+    int text_y = (mode_ == Mode::VStack) ? line1_y_ : drawable_content_bottom - line1_y_ - zoom_position_text_height;
 
-    render_text(text_x, text_y, zoom_position_text_texture, zoom_position_text_width, zoom_position_text_height, border_extension_, false);
-
-    // playback speed
-    std::string playback_speed_str;
-    std::string playback_speed_factor_str;
-
-    const float playback_speed = 1000000.0f * playback_speed_factor_ / float(std::max(ffmpeg::frame_duration(left_frame), ffmpeg::frame_duration(right_frame)));
-    const uint64_t playback_speed_rounded = lrintf(playback_speed * 1000);
-
-    if (playback_speed_rounded < 1000) {
-      playback_speed_str = string_sprintf("%1.2f", playback_speed);
-    } else if (playback_speed_rounded % 1000 && playback_speed_rounded < 240000) {
-      if (playback_speed_rounded % 100 && playback_speed_rounded < 60000) {
-        playback_speed_str = string_sprintf("%1.2f", playback_speed);
-      } else {
-        playback_speed_str = string_sprintf("%1.1f", playback_speed);
-      }
-    } else {
-      playback_speed_str = string_sprintf("%1.0f", playback_speed);
+    if (zoom_position_text_texture != nullptr) {
+      render_text(text_x, text_y, zoom_position_text_texture, zoom_position_text_width, zoom_position_text_height, border_extension_, false);
     }
 
-    if (playback_speed_level_ != 0) {
-      if (lrintf(playback_speed_factor_ * 100) < 10) {
-        playback_speed_factor_str = string_sprintf("|%1.1f%%", playback_speed_factor_ * 100);
-      } else {
-        playback_speed_factor_str = string_sprintf("|%1.0f%%", playback_speed_factor_ * 100);
-      }
-    } else {
-      playback_speed_factor_str = "";
-    }
+    render_content_light_osd(left_frame, right_frame);
 
-    const std::string united_playback_speed_str = string_sprintf("@%s%s", playback_speed_str.c_str(), playback_speed_factor_str.c_str());
-    const HudTextCache& speed_text = cached_hud_text(HudLabel::PlaybackSpeed, united_playback_speed_str, PLAYBACK_SPEED_COLOR);
-    SDL_Texture* playack_speed_text_texture = speed_text.texture();
-    const int playack_speed_text_width = speed_text.width();
-    const int playack_speed_text_height = speed_text.height();
-
-    text_x = drawable_width_ / 2 - playack_speed_text_width / 2 - border_extension_;
-    text_y = drawable_height_ - line1_y_ - zoom_position_text_height;
-
-    render_text(text_x, text_y, playack_speed_text_texture, playack_speed_text_width, playack_speed_text_height, border_extension_, false);
-
-    // current frame / number of frames in history buffer
-    const HudTextCache& buffer_text = cached_hud_text(HudLabel::BufferCount, current_total_browsable, BUFFER_COLOR);
-    SDL_Texture* current_total_browsable_text_texture = buffer_text.texture();
-    const int current_total_browsable_text_width = buffer_text.width();
-    const int current_total_browsable_text_height = buffer_text.height();
-
-    text_y = (mode_ == Mode::VStack) ? line1_y_ : line2_y_;
-
-    // blink label in loop mode
-    fill_rect = {drawable_width_ / 2 - current_total_browsable_text_width / 2 - border_extension_, text_y - border_extension_, current_total_browsable_text_width + double_border_extension_,
-                 current_total_browsable_text_height + double_border_extension_};
-
-    SDL_Color label_color = LOOP_OFF_LABEL_COLOR;
-    int label_alpha = BACKGROUND_ALPHA;
-
-    if (buffer_play_loop_mode_ != Display::Loop::Off) {
-      label_alpha *= 1.0 + sin(float(SDL_GetTicks()) / 180.0) * 0.6;
-
-      switch (buffer_play_loop_mode_) {
-        case Display::Loop::ForwardOnly:
-          label_color = LOOP_FW_LABEL_COLOR;
-          break;
-        case Display::Loop::PingPong:
-          label_color = LOOP_PP_LABEL_COLOR;
-          break;
-        default:
-          break;
-      }
-
-      timer_based_update_performed_ = true;
-    }
-
-    SDL_SetRenderDrawColor(renderer_, label_color.r, label_color.g, label_color.b, label_alpha);
-    SDL_RenderFillRect(renderer_, &fill_rect);
-
-    text_rect = {drawable_width_ / 2 - current_total_browsable_text_width / 2, text_y, current_total_browsable_text_width, current_total_browsable_text_height};
-    SDL_RenderCopy(renderer_, current_total_browsable_text_texture, nullptr, &text_rect);
-
-    // display progress as dot lines
-    render_progress_dots(left_position, left_progress, true);
-    render_progress_dots(right_position, right_progress, false);
+    const float left_timeline_position = std::max(0.0F, left_sync_position - static_cast<float>(timeline_start_));
+    const float right_timeline_position = std::max(0.0F, right_sync_position - static_cast<float>(timeline_start_));
+    refresh_sections.mark("display.refresh.hud_text_us");
+    render_transport_bar(left_timeline_position, right_timeline_position);
+    refresh_sections.mark("display.refresh.transport_us");
   }
-
+  refresh_sections.mark("display.refresh.hud_tail_us");
   // render (optional) message
   if (!pending_message_.empty()) {
     message_shown_at_ = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch());
-    text_surface = TTF_RenderText_Blended(big_font_, pending_message_.c_str(), TEXT_COLOR);
+    text_surface = TTF_RenderText_Blended(pending_message_fixed_width_ ? big_font_ : ui_big_font_, pending_message_.c_str(), TEXT_COLOR);
 
     if (message_texture_ != nullptr) {
       SDL_DestroyTexture(message_texture_);
     }
-    message_texture_ = SDL_CreateTextureFromSurface(renderer_, text_surface);
+    message_texture_ = create_texture_from_surface_counted(renderer_, text_surface);
 
     message_width_ = text_surface->w;
     message_height_ = text_surface->h;
@@ -3010,13 +4736,13 @@ bool Display::possibly_refresh(const AVFrame* left_frame, const AVFrame* right_f
   if (mode_ == Mode::Split && show_hud_ && compare_mode) {
     // render movable slider(s)
     SDL_SetRenderDrawColor(renderer_, 255, 255, 255, SDL_ALPHA_OPAQUE);
-    SDL_RenderDrawLine(renderer_, mouse_drawable_x, 0, mouse_drawable_x, drawable_height_);
+    SDL_RenderDrawLine(renderer_, mouse_drawable_x, 0, mouse_drawable_x, drawable_content_bottom);
 
     if (zoom_left_) {
-      SDL_RenderDrawLine(renderer_, dst_half_zoomed_size, drawable_height_ - dst_zoomed_size, dst_half_zoomed_size, drawable_height_);
+      SDL_RenderDrawLine(renderer_, dst_half_zoomed_size, drawable_content_bottom - dst_zoomed_size, dst_half_zoomed_size, drawable_content_bottom);
     }
     if (zoom_right_) {
-      SDL_RenderDrawLine(renderer_, drawable_width_ - dst_half_zoomed_size - 1, drawable_height_ - dst_zoomed_size, drawable_width_ - dst_half_zoomed_size - 1, drawable_height_);
+      SDL_RenderDrawLine(renderer_, drawable_width_ - dst_half_zoomed_size - 1, drawable_content_bottom - dst_zoomed_size, drawable_width_ - dst_half_zoomed_size - 1, drawable_content_bottom);
     }
   }
 
@@ -3028,6 +4754,11 @@ bool Display::possibly_refresh(const AVFrame* left_frame, const AVFrame* right_f
 
   if (show_help_) {
     render_help();
+  }
+
+  if (settings_dialog_ != nullptr && settings_dialog_->is_open()) {
+    settings_dialog_->set_scale(std::max(1.0F, font_scale_ * ui_scale_));
+    settings_dialog_->render(build_settings_snapshot());
   }
 
   if (save_image_frames_) {
@@ -3042,7 +4773,10 @@ bool Display::possibly_refresh(const AVFrame* left_frame, const AVFrame* right_f
     possibly_apply_crop();
   }
 
+  refresh_sections.mark("display.refresh.overlay_us");
   SDL_RenderPresent(renderer_);
+  refresh_sections.mark("display.refresh.present_us");
+  PerfMetrics::instance().increment_counter("display.refresh_presented");
 
   input_received_ = false;
   previous_left_frame_pts_ = left_frame->pts;
@@ -3053,17 +4787,80 @@ bool Display::possibly_refresh(const AVFrame* left_frame, const AVFrame* right_f
   return true;
 }
 
-void Display::set_pending_message(const std::string& message) {
+void Display::set_pending_message(const std::string& message, const bool fixed_width) {
   pending_message_ = message;
+  pending_message_fixed_width_ = fixed_width;
+}
+
+void Display::clear_pending_message() {
+  pending_message_.clear();
+  if (message_texture_ != nullptr) {
+    SDL_DestroyTexture(message_texture_);
+    message_texture_ = nullptr;
+  }
+  message_width_ = 0;
+  message_height_ = 0;
 }
 
 void Display::notify_user(const std::string& message) {
   if (!is_fullscreen_) {
-    // Avoid cluttering the screen with messages in windowed mode
     std::cout << message << std::endl;
-  } else {
-    set_pending_message(message);
   }
+  set_pending_message(message);
+}
+
+void Display::update_transport_status(const std::string& seek_mode,
+                                      const std::string& seek_accuracy,
+                                      const std::string& tone_mapping,
+                                      const std::string& tone_exposure,
+                                      const std::string& bit_depth,
+                                      const std::string& dither,
+                                      const std::string& right_offset) {
+  transport_status_.seek_mode = seek_mode;
+  transport_status_.seek_accuracy = seek_accuracy;
+  transport_status_.tone_mapping = tone_mapping;
+  transport_status_.tone_exposure = tone_exposure;
+  transport_status_.bit_depth = bit_depth;
+  transport_status_.dither = dither;
+  transport_status_.right_offset = right_offset;
+}
+
+void Display::clear_transport_seek_preview() {
+  transport_seek_preview_active_ = false;
+}
+
+bool Display::set_use_10_bpc(const bool use_10_bpc) {
+  if (use_10_bpc_ == use_10_bpc) {
+    return false;
+  }
+
+  use_10_bpc_ = use_10_bpc;
+  recreate_video_textures_for_current_mode();
+
+  if (diff_buffer_ != nullptr) {
+    delete[] diff_buffer_;
+    diff_buffer_ = nullptr;
+  }
+  diff_buffer_ = new uint8_t[video_width_ * video_height_ * 3 * (use_10_bpc_ ? sizeof(uint16_t) : sizeof(uint8_t))];
+  diff_planes_ = {diff_buffer_, nullptr, nullptr};
+  diff_pitches_ = {video_width_ * 3 * (use_10_bpc_ ? sizeof(uint16_t) : sizeof(uint8_t)), 0, 0};
+
+  if (left_buffer_ != nullptr) {
+    delete[] left_buffer_;
+    left_buffer_ = nullptr;
+  }
+  if (right_buffer_ != nullptr) {
+    delete[] right_buffer_;
+    right_buffer_ = nullptr;
+  }
+  left_planes_ = {nullptr, nullptr, nullptr};
+  right_planes_ = {nullptr, nullptr, nullptr};
+
+  previous_left_frame_key_.clear();
+  previous_right_frame_key_.clear();
+  input_received_ = true;
+
+  return true;
 }
 
 void Display::focus_main_window() {
@@ -3262,13 +5059,64 @@ void Display::update_playback_speed(const float playback_speed_level_delta) {
 void Display::begin_input_frame() {
   seek_relative_ = 0.0F;
   seek_from_start_ = false;
+  seek_exact_requested_ = false;
   frame_buffer_offset_delta_ = 0;
   frame_navigation_delta_ = 0;
+  frame_step_forward_requested_ = false;
   keyframe_navigation_delta_ = 0;
   shift_right_frames_ = 0;
   tick_playback_ = false;
   possibly_tick_playback_ = false;
+  seek_accuracy_delta_ = 0;
+  toggle_seek_mode_requested_ = false;
+  auto_video_sync_requested_ = false;
+  tone_mapping_delta_ = 0;
+  tone_exposure_delta_ = 0;
+  bit_depth_toggle_requested_ = false;
+  dither_toggle_requested_ = false;
   toggle_scope_window_requested_.fill(false);
+  if (has_deferred_seek_request_) {
+    seek_relative_ = deferred_seek_relative_;
+    seek_from_start_ = deferred_seek_from_start_;
+    seek_exact_requested_ = deferred_seek_exact_requested_;
+    frame_navigation_delta_ = deferred_frame_navigation_delta_;
+    shift_right_frames_ = deferred_shift_right_frames_;
+    has_deferred_seek_request_ = false;
+    deferred_seek_relative_ = 0.0F;
+    deferred_seek_from_start_ = false;
+    deferred_seek_exact_requested_ = false;
+    deferred_frame_navigation_delta_ = 0;
+    deferred_shift_right_frames_ = 0;
+  }
+  maybe_auto_request_video_sync();
+}
+
+bool Display::has_pending_seek_request() const {
+  return seek_relative_ != 0.0F || seek_from_start_ || frame_navigation_delta_ < 0 || shift_right_frames_ != 0;
+}
+
+void Display::defer_seek_request() {
+  if (seek_from_start_) {
+    // a later absolute seek replaces whatever was deferred before it
+    deferred_seek_relative_ = seek_relative_;
+    deferred_seek_from_start_ = true;
+    deferred_seek_exact_requested_ = seek_exact_requested_;
+  } else {
+    deferred_seek_relative_ += seek_relative_;
+  }
+  deferred_frame_navigation_delta_ += frame_navigation_delta_;
+  deferred_shift_right_frames_ += shift_right_frames_;
+  has_deferred_seek_request_ = true;
+
+  clear_seek_request();
+}
+
+void Display::clear_seek_request() {
+  seek_relative_ = 0.0F;
+  seek_from_start_ = false;
+  seek_exact_requested_ = false;
+  frame_navigation_delta_ = 0;
+  shift_right_frames_ = 0;
 }
 
 void Display::mark_input_received() {
@@ -3278,6 +5126,11 @@ void Display::mark_input_received() {
 void Display::handle_event(const SDL_Event& event) {
   event_ = event;
   input_received_ = true;
+
+  // The settings dialog is modal: while it is open it takes every mouse, wheel and key press before the handlers below.
+  if (handle_settings_dialog_event(event)) {
+    return;
+  }
 
   auto update_cursor = [&]() {
     SDL_Cursor* cursor;
@@ -3300,9 +5153,20 @@ void Display::handle_event(const SDL_Event& event) {
   };
 
   switch (event_.type) {
+    case SDL_RENDER_TARGETS_RESET:
+      // Render-target contents are lost; the transport icon textures are rebuilt on the next refresh.
+      release_transport_icon_textures();
+      if (settings_dialog_ != nullptr) {
+        settings_dialog_->release_textures();
+      }
+      break;
     case SDL_RENDER_DEVICE_RESET:
+      if (settings_dialog_ != nullptr) {
+        settings_dialog_->release_textures();
+      }
       // SDL reports that textures must be recreated. Reuse the display's
       // existing asset builders, including the persistent HUD text cache.
+      release_transport_icon_textures();
       clear_hud_text_caches();
       recreate_video_textures_for_current_mode();
       rebuild_side_ui_textures();
@@ -3329,11 +5193,14 @@ void Display::handle_event(const SDL_Event& event) {
         }
         case SDL_WINDOWEVENT_LEAVE:
           mouse_is_inside_window_ = false;
+          transport_timeline_hovered_ = false;
+          transport_button_pressed_ = false;
           break;
         case SDL_WINDOWEVENT_ENTER:
           mouse_is_inside_window_ = true;
           break;
         case SDL_WINDOWEVENT_SHOWN:
+        case SDL_WINDOWEVENT_MOVED:
         case SDL_WINDOWEVENT_RESIZED:
         case SDL_WINDOWEVENT_SIZE_CHANGED:
         case SDL_WINDOWEVENT_MAXIMIZED:
@@ -3351,7 +5218,7 @@ void Display::handle_event(const SDL_Event& event) {
       }
       break;
     case SDL_MOUSEWHEEL:
-      if (mouse_is_inside_window_ && event_.wheel.y != 0) {
+      if (mouse_is_inside_window_ && event_.wheel.y != 0 && !is_mouse_in_transport_panel()) {
         float delta_zoom = wheel_sensitivity_ * event_.wheel.y * (event_.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -1 : 1);
         if (delta_zoom > 0) {
           delta_zoom /= 2.0F;
@@ -3373,8 +5240,14 @@ void Display::handle_event(const SDL_Event& event) {
     case SDL_MOUSEMOTION:
       mouse_x_ = event_.motion.x;
       mouse_y_ = event_.motion.y;
+      transport_timeline_hovered_ = is_transport_visible() && window_point_in_drawable_rect(mouse_x_, mouse_y_, transport_timeline_hit_rect_drawable());
 
       refresh_selection_end_from_mouse();
+
+      if (transport_timeline_dragging_) {
+        transport_pending_seek_fraction_ = transport_seek_fraction_from_window_x(mouse_x_);
+        break;
+      }
 
       if (event_.motion.state & SDL_BUTTON_RMASK) {
         // SDL mouse deltas are in logical window coordinates, not drawable pixels.
@@ -3393,7 +5266,12 @@ void Display::handle_event(const SDL_Event& event) {
     case SDL_MOUSEBUTTONDOWN:
       mouse_x_ = event_.button.x;
       mouse_y_ = event_.button.y;
-      if (event_.button.button == SDL_BUTTON_LEFT && (save_selected_area_ || crop_mode_) && selection_state_ == SelectionState::None) {
+      transport_timeline_hovered_ = is_transport_visible() && window_point_in_drawable_rect(mouse_x_, mouse_y_, transport_timeline_hit_rect_drawable());
+      if (event_.button.button == SDL_BUTTON_RIGHT && handle_transport_chip_right_click(mouse_x_, mouse_y_)) {
+        // Right click on a transport chip steps it backward (Tone, Expo).
+      } else if (event_.button.button == SDL_BUTTON_LEFT && handle_transport_mouse_down(mouse_x_, mouse_y_)) {
+        // Transport clicks are fully handled by the bottom bar.
+      } else if (event_.button.button == SDL_BUTTON_LEFT && (save_selected_area_ || crop_mode_) && selection_state_ == SelectionState::None) {
         selection_state_ = SelectionState::Started;
         selection_start_ = window_to_video_position(mouse_x_, mouse_y_, compute_zoom_rect());
 
@@ -3405,18 +5283,30 @@ void Display::handle_event(const SDL_Event& event) {
         }
 
         selection_end_ = selection_start_;
-      } else if (event_.button.button != SDL_BUTTON_RIGHT) {
-        seek_relative_ = static_cast<float>(mouse_x_) / static_cast<float>(window_width_);
+      } else if (event_.button.button == SDL_BUTTON_LEFT && duration_ > 0 && !is_mouse_in_transport_panel() && mouse_x_ >= content_window_.x && mouse_x_ < content_window_.x + content_window_.w && mouse_y_ >= content_window_.y &&
+                 mouse_y_ < content_window_.y + content_window_.h) {
+        seek_relative_ = clamp_range(static_cast<float>(mouse_x_ - content_window_.x) / static_cast<float>(std::max(1, content_window_.w)), 0.0F, 1.0F);
         seek_from_start_ = true;
+        transport_pending_seek_fraction_ = seek_relative_;
+        transport_seek_preview_active_ = true;
       }
       update_cursor();
       break;
     case SDL_MOUSEBUTTONUP:
       mouse_x_ = event_.button.x;
       mouse_y_ = event_.button.y;
-      if (event_.button.button == SDL_BUTTON_LEFT && selection_state_ == SelectionState::Started) {
+      if (event_.button.button == SDL_BUTTON_LEFT && transport_timeline_dragging_) {
+        transport_pending_seek_fraction_ = transport_seek_fraction_from_window_x(mouse_x_);
+        seek_relative_ = transport_pending_seek_fraction_;
+        seek_from_start_ = true;
+        transport_seek_preview_active_ = true;
+        transport_timeline_dragging_ = false;
+      } else if (event_.button.button == SDL_BUTTON_LEFT && selection_state_ == SelectionState::Started) {
         refresh_selection_end_from_mouse();
         selection_state_ = SelectionState::Completed;
+      }
+      if (event_.button.button == SDL_BUTTON_LEFT) {
+        transport_button_pressed_ = false;
       }
       update_cursor();
       break;
@@ -3481,11 +5371,21 @@ void Display::handle_event(const SDL_Event& event) {
 
         if (target_index != SIZE_MAX) {
           if (target_index < num_right_videos_) {
+            const size_t previous_active_right_index = active_right_index_;
             active_right_index_ = target_index;
+            if (active_right_index_ != previous_active_right_index) {
+              record_active_right_video_switch();
+            }
             notify_user(string_sprintf("Active right video: %d/%d", active_right_index_ + 1, num_right_videos_));
           }
           break;
         }
+      }
+
+      // Ctrl+, opens (and closes) the settings dialog.
+      if (is_ctrl_down && (keycode == SDLK_COMMA || keycode == SDLK_KP_COMMA)) {
+        toggle_settings_dialog();
+        break;
       }
 
       switch (keycode) {
@@ -3575,6 +5475,13 @@ void Display::handle_event(const SDL_Event& event) {
         case SDLK_F3:
           toggle_scope_window_requested_[ScopeWindow::index(ScopeWindow::Type::Waveform)] = true;
           break;
+        case SDLK_F4:
+          if (is_ctrl_down) {
+            toggle_seek_mode_requested_ = true;
+          } else {
+            seek_accuracy_delta_ += is_shift_down ? -1 : 1;
+          }
+          break;
         case SDLK_3:
         case SDLK_KP_3:
           if (is_shift_down) {
@@ -3582,6 +5489,7 @@ void Display::handle_event(const SDL_Event& event) {
             toggle_scope_window_requested_[ScopeWindow::index(ScopeWindow::Type::Waveform)] = true;
           } else {
             show_hud_ = !show_hud_;
+            handle_window_resize(true, true);
           }
           break;
         case SDLK_0:
@@ -3625,6 +5533,8 @@ void Display::handle_event(const SDL_Event& event) {
 
               seek_relative_ = parse_timestamp_for_seek_seconds(timestamp) / static_cast<float>(duration_);
               seek_from_start_ = true;
+              // A pasted timestamp must land on that exact frame, whatever the seek accuracy preference.
+              seek_exact_requested_ = true;
             } else {
               notify_user("No valid timestamp found in clipboard.");
             }
@@ -3652,12 +5562,17 @@ void Display::handle_event(const SDL_Event& event) {
           }
           break;
         case SDLK_i:
-          fast_input_alignment_ = !fast_input_alignment_;
-          notify_user(string_sprintf("Input alignment resizing filter set to '%s' (takes effect for the next decoded frame)", fast_input_alignment_ ? "BILINEAR (fast)" : "BICUBIC (high-quality)"));
+          set_fast_input_alignment(!fast_input_alignment_);
+          break;
+        case SDLK_g:
+          dither_toggle_requested_ = true;
           break;
         case SDLK_t:
-          bilinear_texture_filtering_ = !bilinear_texture_filtering_;
-          notify_user(string_sprintf("Video texture filter set to '%s'", bilinear_texture_filtering_ ? "BILINEAR" : "NEAREST NEIGHBOR"));
+          if (is_ctrl_down) {
+            tone_mapping_delta_ += is_shift_down ? -1 : 1;
+          } else {
+            set_bilinear_texture_filtering(!bilinear_texture_filtering_);
+          }
           break;
         case SDLK_s: {
           if (is_shift_down) {
@@ -3702,19 +5617,14 @@ void Display::handle_event(const SDL_Event& event) {
           } else {
             active_right_index_ = (active_right_index_ + 1) % num_right_videos_;
           }
+          record_active_right_video_switch();
           notify_user(string_sprintf("Active right video: %d/%d", active_right_index_ + 1, num_right_videos_));
           break;
         case SDLK_m:
           if (is_shift_down) {
             constexpr int kModeCount = 3;
             const int delta = is_ctrl_down ? -1 : 1;
-            mode_ = static_cast<Mode>((static_cast<int>(mode_) + delta + kModeCount) % kModeCount);
-
-            recreate_video_textures_for_current_mode();
-            resize_window_for_mode_switch();
-
-            const std::string mode_name = mode_to_string(mode_);
-            notify_user(string_sprintf("Display mode set to '%s'", to_upper_case(mode_name).c_str()));
+            set_display_mode(static_cast<Mode>((static_cast<int>(mode_) + delta + kModeCount) % kModeCount));
           } else {
             print_image_similarity_metrics_ = true;
           }
@@ -3732,8 +5642,18 @@ void Display::handle_event(const SDL_Event& event) {
         case SDLK_9:
         case SDLK_KP_9: {
           const int preset_index = (keycode >= SDLK_KP_4 && keycode <= SDLK_KP_9) ? (keycode - SDLK_KP_4) : (keycode - SDLK_4);
-          update_zoom_factor_and_move_offset(
-              display_pixel_scale::zoom_preset_viewport_factor(preset_index, is_shift_down, video_to_window_width_factor_, drawable_to_window_width_factor_, video_to_window_height_factor_, drawable_to_window_height_factor_));
+          if (is_shift_down) {
+            // Shift+4..9: physical magnification presets 25 %..800 % of 1:1 drawable pixels (upstream)
+            update_zoom_factor_and_move_offset(
+                display_pixel_scale::zoom_preset_viewport_factor(preset_index, true, video_to_window_width_factor_, drawable_to_window_width_factor_, video_to_window_height_factor_, drawable_to_window_height_factor_));
+          } else if (preset_index == 0) {
+            // 4: 1:1 video pixels to drawable pixels (fork mapping)
+            update_zoom_factor_and_move_offset(display_pixel_scale::physical_1to1_viewport_zoom_base(video_to_window_width_factor_, drawable_to_window_width_factor_, video_to_window_height_factor_, drawable_to_window_height_factor_));
+          } else {
+            // 5..9: 50 %, 100 %, 200 %, 400 %, 800 % viewport zoom (fork mapping)
+            static const float k_fork_zoom_presets[6] = {1.0F, 0.5F, 1.0F, 2.0F, 4.0F, 8.0F};
+            update_zoom_factor_and_move_offset(k_fork_zoom_presets[preset_index]);
+          }
           break;
         }
         case SDLK_e: {
@@ -3806,7 +5726,9 @@ void Display::handle_event(const SDL_Event& event) {
           }
           break;
         case SDLK_b:
-          if (is_shift_down) {
+          if (is_ctrl_down) {
+            tone_exposure_delta_ += is_shift_down ? -1 : 1;
+          } else if (is_shift_down) {
             toggle_crop_mode_for_side(CropTargetSide::Both);
           }
           break;
@@ -3923,12 +5845,312 @@ void Display::handle_event(const SDL_Event& event) {
   }
 }
 
+void Display::set_display_mode(const Mode mode) {
+  if (mode == mode_) {
+    return;
+  }
+  mode_ = mode;
+
+  recreate_video_textures_for_current_mode();
+  resize_window_for_mode_switch();
+
+  const std::string mode_name = mode_to_string(mode_);
+  notify_user(string_sprintf("Display mode set to '%s'", to_upper_case(mode_name).c_str()));
+}
+
+void Display::set_bilinear_texture_filtering(const bool enabled) {
+  if (enabled == bilinear_texture_filtering_) {
+    return;
+  }
+  bilinear_texture_filtering_ = enabled;
+  invalidate_video_texture_upload_state();
+  notify_user(string_sprintf("Video texture filter set to '%s'", bilinear_texture_filtering_ ? "BILINEAR" : "NEAREST NEIGHBOR"));
+}
+
+void Display::set_fast_input_alignment(const bool enabled) {
+  if (enabled == fast_input_alignment_) {
+    return;
+  }
+  fast_input_alignment_ = enabled;
+  notify_user(string_sprintf("Input alignment resizing filter set to '%s' (takes effect for the next decoded frame)", fast_input_alignment_ ? "BILINEAR (fast)" : "BICUBIC (high-quality)"));
+}
+
+void Display::set_aspect_lock_mode(const AspectLockMode mode) {
+  if (mode == aspect_lock_mode_) {
+    return;
+  }
+  aspect_lock_mode_ = mode;
+  if (mode == AspectLockMode::Window && window_width_ > 0 && window_height_ > 0) {
+    // WINDOW lock keeps the ratio the window has when the lock is chosen.
+    window_aspect_ratio_ = static_cast<float>(window_width_) / static_cast<float>(window_height_);
+  }
+  notify_user(string_sprintf("Aspect lock set to '%s'", to_upper_case(aspect_lock_mode_to_string(aspect_lock_mode_)).c_str()));
+}
+
+void Display::set_ui_scale(const float ui_scale) {
+  const float clamped = clamp_range(ui_scale, 0.1F, 10.0F);
+  if (std::abs(clamped - ui_scale_) < 1e-4F) {
+    return;
+  }
+  ui_scale_ = clamped;
+  // Fonts, text caches, transport icons and the layout all follow font_scale_ * ui_scale_: the forced refresh rebuilds them,
+  // the same path as a change of the display DPI.
+  handle_window_resize(true, true);
+}
+
+bool Display::set_font_selection(const FontSelection& selection) {
+  if (selection.mode == FontMode::CustomFile && selection.custom_file_path.empty()) {
+    return false;
+  }
+  // Open the fonts first: a file that cannot be opened must leave the current font (and the saved setting) alone.
+  try {
+    TTF_FontPtr probe_fixed{open_ui_font_at_size(selection, 16, "small text")};
+    TTF_FontPtr probe_interface{open_interface_font_at_size(selection, 16, FontWeight::Regular, "interface text")};
+    TTF_FontPtr probe_semibold{open_interface_font_at_size(selection, 16, FontWeight::SemiBold, "settings text")};
+  } catch (const std::exception& error) {
+    notify_user(string_sprintf("Could not use that font: %s", error.what()));
+    return false;
+  }
+  if (selection.mode == font_selection_.mode && selection.custom_file_path == font_selection_.custom_file_path) {
+    return true;
+  }
+  font_selection_ = selection;
+  if (settings_dialog_ != nullptr) {
+    settings_dialog_->set_font_selection(selection);
+  }
+  // Fonts, text caches, transport icons and the layout follow the fonts: the forced refresh rebuilds them, as for set_ui_scale.
+  handle_window_resize(true, true);
+  notify_user("Interface font set to '" + ui_font_display_name(font_selection_) + "'");
+  return true;
+}
+
+bool Display::apply_interface_font_change(SettingChange& change) {
+  std::string value = change.value;
+  if (!change.reset && value == "custom") {
+    value = pick_font_file(window_);
+    if (value.empty()) {
+      return false;  // cancelled
+    }
+  }
+  FontSelection selection;
+  try {
+    selection = parse_font_selection(value);
+  } catch (const std::exception& error) {
+    notify_user(string_sprintf("Could not use that font: %s", error.what()));
+    return false;
+  }
+  if (!set_font_selection(selection)) {
+    return false;
+  }
+  change.value = value;  // the spelling kept in the settings file (a path for a custom file)
+  return true;
+}
+
+void Display::set_wheel_sensitivity(const float wheel_sensitivity) {
+  wheel_sensitivity_ = wheel_sensitivity;
+}
+
+void Display::set_fps_pinned(const bool pinned) {
+  fps_pinned_ = pinned;
+}
+
+void Display::set_settings_store(std::shared_ptr<SettingsStore> store) {
+  settings_store_ = std::move(store);
+}
+
+void Display::set_settings_snapshot(const SettingsSnapshot& snapshot) {
+  external_settings_snapshot_ = snapshot;
+}
+
+std::vector<SettingChange> Display::take_pending_setting_changes() {
+  std::vector<SettingChange> result;
+  result.swap(pending_setting_changes_);
+  return result;
+}
+
+bool Display::is_settings_dialog_open() const {
+  return settings_dialog_ != nullptr && settings_dialog_->is_open();
+}
+
+SettingsDialog& Display::ensure_settings_dialog() {
+  if (settings_dialog_ == nullptr) {
+    settings_dialog_ = std::make_unique<SettingsDialog>(renderer_, font_selection_);
+  }
+  settings_dialog_->set_scale(std::max(1.0F, font_scale_ * ui_scale_));
+  return *settings_dialog_;
+}
+
+void Display::toggle_settings_dialog() {
+  SettingsDialog& dialog = ensure_settings_dialog();
+  if (dialog.is_open()) {
+    dialog.close();
+    return;
+  }
+  transport_timeline_dragging_ = false;
+  transport_button_pressed_ = false;
+  dialog.set_snapshot(build_settings_snapshot());
+  dialog.open();
+}
+
+SettingsSnapshot Display::build_settings_snapshot() const {
+  // Values owned by VideoCompare come from its once-per-loop snapshot; the ones Display owns are read here, so a shortcut
+  // that changed them is shown at once.
+  SettingsSnapshot snapshot = external_settings_snapshot_;
+  snapshot.set(SettingId::DisplayMode, mode_to_string(mode_));
+  snapshot.set(SettingId::AspectLock, aspect_lock_mode_to_string(aspect_lock_mode_));
+  snapshot.set(SettingId::UiScale, string_sprintf("%.2f", ui_scale_));
+  snapshot.set(SettingId::InterfaceFont, interface_font_choice_name(font_selection_));
+  if (font_selection_.mode == FontMode::CustomFile) {
+    snapshot.set_hint(SettingId::InterfaceFont, "Used for all text: " + get_file_name_and_extension(font_selection_.custom_file_path));
+  }
+  snapshot.set(SettingId::AppIcon, app_icon_name(app_icon_));
+  snapshot.set(SettingId::TextureFiltering, bilinear_texture_filtering_ ? "on" : "off");
+  snapshot.set(SettingId::InputAlignment, fast_input_alignment_ ? "on" : "off");
+  snapshot.set(SettingId::WheelSensitivity, string_sprintf("%.1f", wheel_sensitivity_));
+  snapshot.set(SettingId::ShowRates, fps_pinned_ ? "on" : "off");
+  return snapshot;
+}
+
+bool Display::handle_settings_dialog_event(const SDL_Event& event) {
+  if (settings_dialog_ == nullptr || !settings_dialog_->is_open()) {
+    return false;
+  }
+
+  SDL_Event local = event;
+  switch (event.type) {
+    case SDL_MOUSEMOTION:
+      mouse_x_ = event.motion.x;
+      mouse_y_ = event.motion.y;
+      local.motion.x = static_cast<Sint32>(std::lround(static_cast<float>(event.motion.x) * drawable_to_window_width_factor_));
+      local.motion.y = static_cast<Sint32>(std::lround(static_cast<float>(event.motion.y) * drawable_to_window_height_factor_));
+      break;
+    case SDL_MOUSEBUTTONDOWN:
+    case SDL_MOUSEBUTTONUP:
+      mouse_x_ = event.button.x;
+      mouse_y_ = event.button.y;
+      local.button.x = static_cast<Sint32>(std::lround(static_cast<float>(event.button.x) * drawable_to_window_width_factor_));
+      local.button.y = static_cast<Sint32>(std::lround(static_cast<float>(event.button.y) * drawable_to_window_height_factor_));
+      break;
+    case SDL_KEYDOWN:
+      if ((event.key.keysym.mod & KMOD_CTRL) != 0 && (event.key.keysym.sym == SDLK_COMMA || event.key.keysym.sym == SDLK_KP_COMMA)) {
+        settings_dialog_->close();
+        return true;
+      }
+      break;
+    default:
+      break;
+  }
+
+  settings_dialog_->set_scale(std::max(1.0F, font_scale_ * ui_scale_));
+  const bool consumed = settings_dialog_->handle_event(local);
+  apply_settings_dialog_changes();
+  return consumed;
+}
+
+void Display::apply_settings_dialog_changes() {
+  if (settings_dialog_ == nullptr) {
+    return;
+  }
+  std::vector<SettingChange> changes = settings_dialog_->take_changes();
+  if (changes.empty()) {
+    return;
+  }
+
+  // The font is applied before anything is saved: a cancelled picker or an unreadable file saves nothing.
+  for (auto it = changes.begin(); it != changes.end();) {
+    if (it->id == SettingId::InterfaceFont && !apply_interface_font_change(*it)) {
+      it = changes.erase(it);
+    } else {
+      ++it;
+    }
+  }
+
+  // A click in the dialog is a deliberate choice, so it is saved even when this run started with --no-settings-file.
+  if (settings_store_ != nullptr) {
+    for (const SettingChange& change : changes) {
+      if (change.reset) {
+        settings_store_->erase(change.key);
+      } else {
+        settings_store_->set(change.key, change.value);
+      }
+    }
+    if (!settings_store_->save()) {
+      notify_user("Could not save the settings: " + settings_store_->last_error());
+    }
+  }
+
+  for (const SettingChange& change : changes) {
+    const bool on = change.value == "on";
+    switch (change.id) {
+      case SettingId::DisplayMode:
+        if (change.value == "split") {
+          set_display_mode(Mode::Split);
+        } else if (change.value == "vstack") {
+          set_display_mode(Mode::VStack);
+        } else if (change.value == "hstack") {
+          set_display_mode(Mode::HStack);
+        }
+        break;
+      case SettingId::AspectLock:
+        if (change.value == "content") {
+          set_aspect_lock_mode(AspectLockMode::Content);
+        } else if (change.value == "window") {
+          set_aspect_lock_mode(AspectLockMode::Window);
+        } else if (change.value == "off") {
+          set_aspect_lock_mode(AspectLockMode::Off);
+        }
+        break;
+      case SettingId::UiScale: {
+        const double value = std::strtod(change.value.c_str(), nullptr);
+        if (value > 0.0) {
+          set_ui_scale(static_cast<float>(value));
+        }
+        break;
+      }
+      case SettingId::InterfaceFont:
+        break;  // applied above
+      case SettingId::AppIcon: {
+        AppIcon icon = AppIcon::Split;
+        if (parse_app_icon(change.value, &icon)) {
+          set_app_icon(icon);
+        }
+        break;
+      }
+      case SettingId::TextureFiltering:
+        set_bilinear_texture_filtering(on);
+        break;
+      case SettingId::InputAlignment:
+        set_fast_input_alignment(on);
+        break;
+      case SettingId::WheelSensitivity: {
+        const double value = std::strtod(change.value.c_str(), nullptr);
+        if (value != 0.0) {
+          set_wheel_sensitivity(static_cast<float>(value));
+        }
+        break;
+      }
+      case SettingId::ShowRates:
+        set_fps_pinned(on);
+        break;
+      default:
+        // Owned by VideoCompare: queued for it to apply (take_pending_setting_changes).
+        pending_setting_changes_.push_back(change);
+        break;
+    }
+  }
+}
+
 bool Display::get_quit() const {
   return quit_;
 }
 
 bool Display::get_play() const {
   return play_;
+}
+
+void Display::pause_playback() {
+  play_ = false;
+  tick_playback_ = false;
 }
 
 Display::Loop Display::get_buffer_play_loop_mode() const {
@@ -3942,6 +6164,8 @@ void Display::set_buffer_play_loop_mode(const Display::Loop& mode) {
 
   if (mode == Loop::ForwardOnly) {
     buffer_play_forward_ = true;
+  } else if (mode == Loop::ReverseOnly) {
+    buffer_play_forward_ = false;
   }
 }
 
@@ -3969,6 +6193,10 @@ bool Display::get_seek_from_start() const {
   return seek_from_start_;
 }
 
+bool Display::get_seek_exact_requested() const {
+  return seek_exact_requested_;
+}
+
 int Display::get_frame_buffer_offset_delta() const {
   return frame_buffer_offset_delta_;
 }
@@ -3977,12 +6205,44 @@ int Display::get_frame_navigation_delta() const {
   return frame_navigation_delta_;
 }
 
+bool Display::get_frame_step_forward_requested() const {
+  return frame_step_forward_requested_;
+}
+
 int Display::get_keyframe_navigation_delta() const {
   return keyframe_navigation_delta_;
 }
 
 int Display::get_shift_right_frames() const {
   return shift_right_frames_;
+}
+
+int Display::get_seek_accuracy_delta() const {
+  return seek_accuracy_delta_;
+}
+
+bool Display::get_toggle_seek_mode_requested() const {
+  return toggle_seek_mode_requested_;
+}
+
+bool Display::get_auto_video_sync_requested() const {
+  return auto_video_sync_requested_;
+}
+
+int Display::get_tone_mapping_delta() const {
+  return tone_mapping_delta_;
+}
+
+int Display::get_tone_exposure_delta() const {
+  return tone_exposure_delta_;
+}
+
+bool Display::get_bit_depth_toggle_requested() const {
+  return bit_depth_toggle_requested_;
+}
+
+bool Display::get_dither_toggle_requested() const {
+  return dither_toggle_requested_;
 }
 
 float Display::get_playback_speed_factor() const {
@@ -3998,7 +6258,7 @@ bool Display::get_possibly_tick_playback() const {
 }
 
 bool Display::get_show_fps() const {
-  return show_fps_;
+  return show_fps_ || fps_pinned_;
 }
 
 bool Display::get_toggle_scope_window_requested(const ScopeWindow::Type type) const {

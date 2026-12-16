@@ -61,12 +61,12 @@ Embedded variant: Source Code Pro Regular
 License: SIL Open Font License 1.1
 License file: licenses/LICENSE-Source-Code-Pro-OFL-1.1.txt
 
-Sarasa Mono SC Regular
-----------------------
-Upstream project: Sarasa Gothic (be5invis)
-Embedded variant: Sarasa Mono SC Regular
+Inter Regular and SemiBold
+--------------------------
+Upstream project: Inter (https://github.com/rsms/inter)
+Embedded variants: Inter Regular and Inter SemiBold (release 4.1)
 License: SIL Open Font License 1.1
-License file: licenses/LICENSE-Sarasa-Gothic-OFL-1.1.txt
+License file: licenses/LICENSE-Inter-OFL-1.1.txt
 
 Redistribution
 --------------

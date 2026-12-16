@@ -1,11 +1,24 @@
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+// Windows headers come before SDL's (which pull in windows.h with other settings and then hide SHGetKnownFolderPath).
+// commdlg.h (GetOpenFileNameW) and shlobj.h come after windows.h; knownfolders.h supplies FOLDERID_Fonts (its GUID lives in libuuid).
+#include <commdlg.h>
+#include <knownfolders.h>
+#include <shlobj.h>
+#endif
 #include "font_selection.h"
 #include <cstdint>
 #include <stdexcept>
-#include "sarasa_mono_sc_regular_ttf.h"
+#include "inter_regular_ttf.h"
+#include "inter_semibold_ttf.h"
 #include "source_code_pro_regular_ttf.h"
 #include "string_utils.h"
 extern "C" {
 #include <SDL2/SDL.h>
+#include <SDL2/SDL_syswm.h>
 }
 
 #if !SDL_TTF_VERSION_ATLEAST(2, 0, 18)
@@ -109,18 +122,8 @@ T check_sdl(T value, const char* context) {
   return value;
 }
 
-[[nodiscard]] TTF_Font* open_embedded_font(EmbeddedFont family, int point_size, const char* text_role) {
-  const char* family_name = embedded_font_display_name(family);
-  SDL_RWops* rw = nullptr;
-
-  switch (family) {
-    case EmbeddedFont::SourceCodePro:
-      rw = check_sdl(SDL_RWFromConstMem(SOURCE_CODE_PRO_REGULAR_TTF, SOURCE_CODE_PRO_REGULAR_TTF_LEN), "get pointer to font");
-      break;
-    case EmbeddedFont::Sarasa:
-      rw = check_sdl(SDL_RWFromConstMem(SARASA_MONO_SC_REGULAR_TTF, SARASA_MONO_SC_REGULAR_TTF_LEN), "get pointer to font");
-      break;
-  }
+[[nodiscard]] TTF_Font* open_embedded_font_data(const char* data, size_t length, const char* family_name, int point_size, const char* text_role) {
+  SDL_RWops* rw = check_sdl(SDL_RWFromConstMem(data, static_cast<int>(length)), "get pointer to font");
 
   TTF_Font* font = TTF_OpenFontRW(rw, 1, point_size);
   if (font == nullptr) {
@@ -131,40 +134,223 @@ T check_sdl(T value, const char* context) {
   return font;
 }
 
+[[nodiscard]] TTF_Font* open_embedded_font(int point_size, const char* text_role) {
+  return open_embedded_font_data(SOURCE_CODE_PRO_REGULAR_TTF, SOURCE_CODE_PRO_REGULAR_TTF_LEN, "Source Code Pro", point_size, text_role);
+}
+
+bool file_is_readable(const std::string& path) {
+  SDL_RWops* rw = SDL_RWFromFile(path.c_str(), "rb");
+  if (rw == nullptr) {
+    return false;
+  }
+  SDL_RWclose(rw);
+  return true;
+}
+
+#ifdef _WIN32
+std::string narrow_utf8(const std::wstring& text) {
+  if (text.empty()) {
+    return std::string();
+  }
+  const int count = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
+  std::string result(static_cast<size_t>(count), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), &result[0], count, nullptr, nullptr);
+  return result;
+}
+#endif
+
+std::string effective_fonts_dir(const std::string& fonts_dir) {
+  return fonts_dir.empty() ? windows_fonts_directory() : fonts_dir;
+}
+
 }  // namespace
 
-EmbeddedFont embedded_font_for_forced_mode(FontMode mode) {
-  switch (mode) {
-    case FontMode::SourceCodePro:
-      return EmbeddedFont::SourceCodePro;
-    case FontMode::Sarasa:
-      return EmbeddedFont::Sarasa;
+std::string windows_fonts_directory() {
+#ifdef _WIN32
+  static const std::string folder = []() -> std::string {
+    std::string result;
+    PWSTR known_folder = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Fonts, KF_FLAG_DEFAULT, nullptr, &known_folder)) && known_folder != nullptr) {
+      result = narrow_utf8(known_folder);
+    }
+    if (known_folder != nullptr) {
+      CoTaskMemFree(known_folder);
+    }
+    if (result.empty()) {
+      wchar_t windows_dir[MAX_PATH] = {0};
+      if (GetWindowsDirectoryW(windows_dir, MAX_PATH) > 0) {
+        result = narrow_utf8(std::wstring(windows_dir) + L"\\Fonts");
+      }
+    }
+    return result;
+  }();
+  return folder;
+#else
+  return std::string();
+#endif
+}
+
+bool find_segoe_ui_files(const std::string& fonts_dir, SegoeUiFiles* files_out) {
+  if (fonts_dir.empty()) {
+    return false;
+  }
+  const char last = fonts_dir.back();
+  const std::string prefix = (last == '/' || last == '\\') ? fonts_dir : fonts_dir + "/";
+  SegoeUiFiles files;
+  files.regular = prefix + "segoeui.ttf";
+  if (!file_is_readable(files.regular)) {
+    return false;
+  }
+  files.semibold = prefix + "seguisb.ttf";
+  if (!file_is_readable(files.semibold)) {
+    files.semibold = files.regular;
+  }
+  if (files_out != nullptr) {
+    *files_out = files;
+  }
+  return true;
+}
+
+bool segoe_ui_available(const std::string& fonts_dir) {
+  if (fonts_dir.empty()) {
+    // The system folder does not change while the program runs; the settings dialog asks every frame.
+    static const bool available = find_segoe_ui_files(windows_fonts_directory(), nullptr);
+    return available;
+  }
+  return find_segoe_ui_files(fonts_dir, nullptr);
+}
+
+FontMode resolve_font_mode(const FontSelection& selection, const std::string& fonts_dir) {
+  switch (selection.mode) {
     case FontMode::Auto:
-      throw std::logic_error{"embedded_font_for_forced_mode called with FontMode::Auto"};
+    case FontMode::SegoeUI:
+      return segoe_ui_available(fonts_dir) ? FontMode::SegoeUI : FontMode::SourceCodePro;
+    case FontMode::SourceCodePro:
+    case FontMode::Inter:
     case FontMode::CustomFile:
-      throw std::logic_error{"embedded_font_for_forced_mode called with FontMode::CustomFile"};
+      break;
   }
-  throw std::logic_error{"unknown FontMode"};
+  return selection.mode;
 }
 
-const char* embedded_font_display_name(EmbeddedFont font) {
-  switch (font) {
-    case EmbeddedFont::SourceCodePro:
+FontSelection parse_font_selection(const std::string& value) {
+  if (value.empty()) {
+    throw std::logic_error{"--font requires a non-empty value"};
+  }
+  if (value == "auto") {
+    return FontSelection{FontMode::Auto, {}};
+  }
+  if (value == "segoe") {
+    return FontSelection{FontMode::SegoeUI, {}};
+  }
+  if (value == "inter") {
+    return FontSelection{FontMode::Inter, {}};
+  }
+  if (value == "scp") {
+    return FontSelection{FontMode::SourceCodePro, {}};
+  }
+  if (value == "sarasa") {
+    throw std::logic_error{"The Sarasa Mono SC font is no longer bundled; pass the path of a font file to --font instead (e.g. --font C:/Windows/Fonts/msyh.ttc)"};
+  }
+  return FontSelection{FontMode::CustomFile, value};
+}
+
+std::string interface_font_choice_name(const FontSelection& selection, const std::string& fonts_dir) {
+  switch (resolve_font_mode(selection, fonts_dir)) {
+    case FontMode::SegoeUI:
+      return "segoe";
+    case FontMode::Inter:
+      return "inter";
+    case FontMode::CustomFile:
+      return "custom";
+    case FontMode::Auto:
+    case FontMode::SourceCodePro:
+    default:
+      return "scp";
+  }
+}
+
+std::string ui_font_display_name(const FontSelection& selection, const std::string& fonts_dir) {
+  switch (resolve_font_mode(selection, fonts_dir)) {
+    case FontMode::SegoeUI:
+      return "Segoe UI";
+    case FontMode::Inter:
+      return "Inter";
+    case FontMode::CustomFile:
+      return selection.custom_file_path;
+    case FontMode::Auto:
+    case FontMode::SourceCodePro:
+    default:
       return "Source Code Pro";
-    case EmbeddedFont::Sarasa:
-      return "Sarasa Mono SC";
   }
-  return "unknown font";
 }
 
-TTF_Font* open_ui_font_at_size(const FontSelection& selection, EmbeddedFont active_embedded_font, int point_size, const char* text_role) {
+TTF_Font* open_ui_font_at_size(const FontSelection& selection, int point_size, const char* text_role) {
   if (selection.mode == FontMode::CustomFile) {
     if (selection.custom_file_path.empty()) {
       throw std::logic_error{"CustomFile font mode requires a non-empty path"};
     }
     return open_custom_font_file(selection.custom_file_path, point_size, text_role);
   }
-  return open_embedded_font(active_embedded_font, point_size, text_role);
+  return open_embedded_font(point_size, text_role);
+}
+
+TTF_Font* open_interface_font_at_size(const FontSelection& selection, int point_size, FontWeight weight, const char* text_role, const std::string& fonts_dir) {
+  const bool semibold = weight == FontWeight::SemiBold;
+  switch (resolve_font_mode(selection, fonts_dir)) {
+    case FontMode::SegoeUI: {
+      SegoeUiFiles files;
+      if (find_segoe_ui_files(effective_fonts_dir(fonts_dir), &files)) {
+        return open_custom_font_file(semibold ? files.semibold : files.regular, point_size, text_role);
+      }
+      break;
+    }
+    case FontMode::Inter:
+      if (semibold) {
+        return open_embedded_font_data(INTER_SEMIBOLD_TTF, INTER_SEMIBOLD_TTF_LEN, "Inter SemiBold", point_size, text_role);
+      }
+      return open_embedded_font_data(INTER_REGULAR_TTF, INTER_REGULAR_TTF_LEN, "Inter", point_size, text_role);
+    case FontMode::CustomFile:
+      return open_ui_font_at_size(selection, point_size, text_role);
+    case FontMode::Auto:
+    case FontMode::SourceCodePro:
+    default:
+      break;
+  }
+  return open_embedded_font(point_size, text_role);
+}
+
+std::string pick_font_file(SDL_Window* parent) {
+#ifdef _WIN32
+  HWND owner = nullptr;
+  if (parent != nullptr) {
+    SDL_SysWMinfo info;
+    SDL_VERSION(&info.version);
+    if (SDL_GetWindowWMInfo(parent, &info) == SDL_TRUE && info.subsystem == SDL_SYSWM_WINDOWS) {
+      owner = info.info.win.window;
+    }
+  }
+  wchar_t buffer[4096] = {0};
+  // Filter pairs end with a double NUL.
+  static const wchar_t FILTER[] = L"Font files (*.ttf;*.otf;*.ttc)\0*.ttf;*.otf;*.ttc\0All files (*.*)\0*.*\0";
+  OPENFILENAMEW dialog;
+  ZeroMemory(&dialog, sizeof(dialog));
+  dialog.lStructSize = sizeof(dialog);
+  dialog.hwndOwner = owner;
+  dialog.lpstrFilter = FILTER;
+  dialog.nFilterIndex = 1;
+  dialog.lpstrFile = buffer;
+  dialog.nMaxFile = static_cast<DWORD>(sizeof(buffer) / sizeof(buffer[0]));
+  dialog.lpstrTitle = L"Choose the interface font";
+  dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_EXPLORER | OFN_NOCHANGEDIR;
+  if (GetOpenFileNameW(&dialog) == 0) {
+    return std::string();
+  }
+  return narrow_utf8(buffer);
+#else
+  (void)parent;
+  return std::string();
+#endif
 }
 
 namespace {
@@ -258,20 +444,15 @@ bool font_supports_utf8_text(TTF_Font* font, const std::string& text, bool* malf
   return all_glyphs_supported;
 }
 
-EmbeddedFont resolve_auto_embedded_font(TTF_Font* scp_probe_font, const std::string& left_label, const std::string& right_label, bool* malformed_utf8_out) {
-  if (malformed_utf8_out != nullptr) {
-    *malformed_utf8_out = false;
-  }
-
+AutoFontLabelReport inspect_auto_font_labels(TTF_Font* scp_probe_font, const std::string& left_label, const std::string& right_label) {
   bool left_malformed = false;
   bool right_malformed = false;
 
   const bool left_supported = font_supports_utf8_text(scp_probe_font, left_label, &left_malformed);
   const bool right_supported = font_supports_utf8_text(scp_probe_font, right_label, &right_malformed);
 
-  if (malformed_utf8_out != nullptr) {
-    *malformed_utf8_out = left_malformed || right_malformed;
-  }
-
-  return left_supported && right_supported ? EmbeddedFont::SourceCodePro : EmbeddedFont::Sarasa;
+  AutoFontLabelReport report;
+  report.malformed_utf8 = left_malformed || right_malformed;
+  report.missing_glyphs = (!left_supported && !left_malformed) || (!right_supported && !right_malformed);
+  return report;
 }

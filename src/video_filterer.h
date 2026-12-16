@@ -1,12 +1,13 @@
 #pragma once
 #include <algorithm>
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <utility>
 #include "core_types.h"
 #include "demuxer.h"
 #include "side_aware.h"
-#include "tone_mapping.h"
+#include "tone_map.h"
 #include "video_decoder.h"
 #include "video_filter_context.h"
 #include "video_filter_state.h"
@@ -53,9 +54,7 @@ class VideoFilterer : public SideAware {
   VideoFilterer(const Side& side,
                 const Demuxer* demuxer,
                 const VideoDecoder* video_decoder,
-                const ToneMapping tone_mapping_mode,
-                const ToneMapAlgorithm tone_map_algorithm,
-                const float boost_tone,
+                std::shared_ptr<const ToneMapState> tone_state,
                 const std::string& custom_video_filters,
                 const std::string& custom_color_space,
                 const std::string& custom_color_range,
@@ -89,9 +88,22 @@ class VideoFilterer : public SideAware {
   bool interactive_crop_supported() const;
 
   bool set_crop_rect(const CropRect* rect);
+  // Re-reads the shared tone state; when the SDR non-BT.709 normalisation must be switched (tone mode off <-> on), marks a
+  // filter change (applied by consume_filter_change) and returns true. HDR frames are never touched here: the shared display
+  // transform runs in FormatConverter.
+  bool sync_tone_state();
   bool set_crop_state(const CropState& state);
   CropState crop_state() const;
   bool consume_filter_change();
+  // Peeks at the pending filter change flag without consuming it.
+  bool has_pending_filter_change() const { return filter_changed_.load(std::memory_order_acquire); }
+
+  // True when the stream (or the user's --color-trc override) is PQ/HLG/HDR-flagged.
+  bool is_hdr() const;
+  // Dolby Vision profile 5 (IPT-PQ-c2): converted to PQ BT.2020 by libplacebo with the RPU and no tone mapping.
+  bool is_dolby_vision_profile5() const;
+  // Dolby Vision profile 5 without libplacebo: the colours are wrong (warned on the OSD).
+  bool dolby_vision_profile5_unconverted() const;
 
  private:
   int init_filters();
@@ -99,14 +111,26 @@ class VideoFilterer : public SideAware {
   void capture_interactive_crop_support();
 
   void mark_filter_changed();
+  void configure_tone_mapping_filters();
+  void rebuild_post_filter_description();
 
   const Demuxer* demuxer_;
   const VideoDecoder* video_decoder_;
-  const ToneMapping tone_mapping_mode_;
-  const ToneMapAlgorithm tone_map_algorithm_;
-  const float boost_tone_{1.0F};
+  std::shared_ptr<const ToneMapState> tone_state_;
+  bool sdr_normalization_enabled_{true};
+  std::atomic_bool pending_sdr_normalization_{true};
+  const bool user_overrode_color_trc_;
+  bool custom_color_space_given_{false};  // user-provided values reach zscale through setparams; the SDR normalisation must not override them
+  bool custom_color_range_given_{false};
+  bool custom_color_primaries_given_{false};
+  const int dolby_vision_profile_;
+  bool dolby_vision_p5_libplacebo_{false};
+  unsigned latest_max_cll_{0};
+  unsigned latest_max_fall_{0};
 
   std::string pre_filter_description_;
+  std::string tone_mapping_post_filter_description_;  // SDR non-BT.709 normalisation (zscale) or the DV profile 5 libplacebo step
+  std::string custom_post_filters_;
   std::string post_filter_description_;
 
   int width_;
@@ -117,6 +141,8 @@ class VideoFilterer : public SideAware {
   AVPixelFormat pixel_format_;
   AVColorSpace color_space_;
   AVColorRange color_range_;
+  AVColorPrimaries color_primaries_;
+  AVColorTransferCharacteristic color_trc_;
 #if LIBAVFILTER_VERSION_INT >= AV_VERSION_INT(12, 4, 102)
   AVChromaLocation chroma_location_;
 #endif
@@ -128,9 +154,7 @@ class VideoFilterer : public SideAware {
   AVFilterGraph* filter_graph_;
 
   DynamicRange dynamic_range_;
-  unsigned peak_luminance_nits_;
-  bool inject_auto_peak_nits_{false};
-  bool inject_auto_tonemap_peak_{false};
+  bool force_sdr_output_metadata_{false};
 
   CropState crop_{};
   CropState pending_crop_{};

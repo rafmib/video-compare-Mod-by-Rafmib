@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+<defs><linearGradient id="gW" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f6b650"/><stop offset="1" stop-color="#e2702f"/></linearGradient><linearGradient id="gC" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#46bccf"/><stop offset="1" stop-color="#1f5f7a"/></linearGradient><clipPath id="sq"><rect x="16" y="16" width="224" height="224" rx="52"/></clipPath><linearGradient id="gL" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f6e2c0"/><stop offset="0.55" stop-color="#eea05a"/><stop offset="1" stop-color="#b0452a"/></linearGradient></defs>
+<g clip-path="url(#sq)">
+<rect x="16" y="16" width="112" height="224" fill="url(#gL)"/>
+<rect x="128" y="16" width="112" height="28" fill="#f6e2c0"/><rect x="128" y="44" width="112" height="28" fill="#f3cf9c"/><rect x="128" y="72" width="112" height="28" fill="#f1b978"/><rect x="128" y="100" width="112" height="28" fill="#eea05a"/><rect x="128" y="128" width="112" height="28" fill="#e8873f"/><rect x="128" y="156" width="112" height="28" fill="#d86c33"/><rect x="128" y="184" width="112" height="28" fill="#c4562d"/><rect x="128" y="212" width="112" height="28" fill="#b0452a"/>
+<rect x="156" y="16" width="28" height="224" fill="#000000" opacity="0.08"/><rect x="212" y="16" width="28" height="224" fill="#000000" opacity="0.08"/>
+</g>
+<rect x="123" y="16" width="10" height="224" fill="#ffffff"/>
+<rect x="108" y="98" width="40" height="60" rx="12" fill="#ffffff"/>
+<path d="M121 114 V142 M135 114 V142" stroke="#1f2730" stroke-width="7" stroke-linecap="round"/>
+</svg>

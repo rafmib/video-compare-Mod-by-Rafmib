@@ -1,0 +1,598 @@
+// Tests of the settings dialog: hit-testing, keyboard and wheel handling,
+// and a software-rendered picture of every tab.
+//
+// Run with a folder argument (or the environment variable SETTINGS_DIALOG_PNG_DIR) to also write one PNG per tab and
+// window configuration into that folder, for a visual review.
+#define SDL_MAIN_HANDLED
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include <SDL2/SDL.h>
+#include <SDL2/SDL_ttf.h>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+#include "font_selection.h"
+#include "settings_dialog.h"
+#include "stb_image_write.h"
+
+namespace {
+
+int failures = 0;
+
+void check(const bool condition, const std::string& what) {
+  if (!condition) {
+    std::fprintf(stderr, "FAIL: %s\n", what.c_str());
+    ++failures;
+  }
+}
+
+struct Canvas {
+  SDL_Surface* surface{nullptr};
+  SDL_Renderer* renderer{nullptr};
+  int w{0};
+  int h{0};
+
+  Canvas(int width, int height) : w{width}, h{height} {
+    surface = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_ARGB8888);
+    renderer = surface != nullptr ? SDL_CreateSoftwareRenderer(surface) : nullptr;
+  }
+  ~Canvas() {
+    if (renderer != nullptr) {
+      SDL_DestroyRenderer(renderer);
+    }
+    if (surface != nullptr) {
+      SDL_FreeSurface(surface);
+    }
+  }
+  Canvas(const Canvas&) = delete;
+  Canvas& operator=(const Canvas&) = delete;
+};
+
+// A stand-in for the video and the transport bar behind the dialog.
+void paint_background(Canvas& canvas) {
+  SDL_SetRenderDrawBlendMode(canvas.renderer, SDL_BLENDMODE_NONE);
+  for (int y = 0; y < canvas.h; y += 4) {
+    const Uint8 v = static_cast<Uint8>(40 + (y * 120) / canvas.h);
+    SDL_SetRenderDrawColor(canvas.renderer, v, static_cast<Uint8>(v / 2 + 30), static_cast<Uint8>(200 - v), 255);
+    const SDL_Rect band{0, y, canvas.w, 4};
+    SDL_RenderFillRect(canvas.renderer, &band);
+  }
+  SDL_SetRenderDrawColor(canvas.renderer, 255, 255, 255, 255);
+  SDL_RenderDrawLine(canvas.renderer, canvas.w / 2, 0, canvas.w / 2, canvas.h - 92);
+  SDL_SetRenderDrawColor(canvas.renderer, 24, 28, 31, 255);
+  const SDL_Rect bar{0, canvas.h - 92, canvas.w, 92};
+  SDL_RenderFillRect(canvas.renderer, &bar);
+}
+
+bool write_png(Canvas& canvas, const std::string& path) {
+  std::vector<unsigned char> pixels(static_cast<size_t>(canvas.w) * static_cast<size_t>(canvas.h) * 4);
+  // ABGR8888 packed on a little-endian machine is the byte order R, G, B, A.
+  if (SDL_RenderReadPixels(canvas.renderer, nullptr, SDL_PIXELFORMAT_ABGR8888, pixels.data(), canvas.w * 4) != 0) {
+    return false;
+  }
+  return stbi_write_png(path.c_str(), canvas.w, canvas.h, 4, pixels.data(), canvas.w * 4) != 0;
+}
+
+SDL_Event mouse_down(int x, int y, Uint8 button = SDL_BUTTON_LEFT) {
+  SDL_Event e;
+  SDL_zero(e);
+  e.type = SDL_MOUSEBUTTONDOWN;
+  e.button.button = button;
+  e.button.x = x;
+  e.button.y = y;
+  return e;
+}
+
+SDL_Event mouse_up(int x, int y) {
+  SDL_Event e = mouse_down(x, y);
+  e.type = SDL_MOUSEBUTTONUP;
+  return e;
+}
+
+SDL_Event mouse_move(int x, int y) {
+  SDL_Event e;
+  SDL_zero(e);
+  e.type = SDL_MOUSEMOTION;
+  e.motion.x = x;
+  e.motion.y = y;
+  return e;
+}
+
+SDL_Event wheel(int y) {
+  SDL_Event e;
+  SDL_zero(e);
+  e.type = SDL_MOUSEWHEEL;
+  e.wheel.y = y;
+  e.wheel.direction = SDL_MOUSEWHEEL_NORMAL;
+  return e;
+}
+
+SDL_Event key_down(SDL_Keycode key) {
+  SDL_Event e;
+  SDL_zero(e);
+  e.type = SDL_KEYDOWN;
+  e.key.keysym.sym = key;
+  return e;
+}
+
+SDL_Event key_up(SDL_Keycode key) {
+  SDL_Event e = key_down(key);
+  e.type = SDL_KEYUP;
+  return e;
+}
+
+void click(SettingsDialog& dialog, const SDL_Rect& rect) {
+  const SDL_Event e = mouse_down(rect.x + rect.w / 2, rect.y + rect.h / 2);
+  dialog.handle_event(e);
+}
+
+SettingsSnapshot defaults_snapshot() {
+  SettingsSnapshot snapshot;
+  for (const SettingDescriptor& d : settings_descriptors()) {
+    snapshot.set(d.id, d.default_value);
+  }
+  return snapshot;
+}
+
+// Non-default values everywhere, so every control shows its "current" look.
+SettingsSnapshot varied_snapshot() {
+  SettingsSnapshot snapshot = defaults_snapshot();
+  snapshot.set(SettingId::DisplayMode, "vstack");
+  snapshot.set(SettingId::AspectLock, "window");
+  snapshot.set(SettingId::UiScale, "1.25");
+  snapshot.set(SettingId::InterfaceFont, "inter");
+  snapshot.set(SettingId::AppIcon, "split");
+  snapshot.set(SettingId::TextureFiltering, "on");
+  snapshot.set(SettingId::InputAlignment, "on");
+  snapshot.set(SettingId::ToneMode, "bt2390");
+  snapshot.set(SettingId::ToneExposure, "1.5");
+  snapshot.set(SettingId::TonePeakNits, "4000");
+  snapshot.set(SettingId::ToneLook, "on");
+  snapshot.set(SettingId::Dither, "off");
+  snapshot.set(SettingId::SeekMode, "legacy");
+  snapshot.set(SettingId::SeekAccuracy, "exact");
+  snapshot.set(SettingId::AutoLoop, "pp");
+  snapshot.set(SettingId::WheelSensitivity, "-1.0");
+  snapshot.set(SettingId::ShowRates, "on");
+  return snapshot;
+}
+
+FontSelection bundled_font() {
+  return FontSelection{FontMode::SourceCodePro, {}};
+}
+
+void test_hit_testing() {
+  Canvas canvas(1280, 720);
+  SettingsDialog dialog(canvas.renderer, bundled_font());
+  dialog.set_scale(1.0F);
+  dialog.open();
+  dialog.set_snapshot(defaults_snapshot());
+
+  // Dialog geometry: 900 x 620 centred at scale 1.
+  const SDL_Rect box = dialog.dialog_rect();
+  check(box.w == 900 && box.h == 620, "dialog is 900 x 620 at scale 1 in a large window");
+  check(box.x == (1280 - 900) / 2 && box.y == (720 - 620) / 2, "dialog is centred");
+  check(dialog.max_scroll() == 0, "the Display tab fits in the content area of a large window");
+
+  SDL_Rect rect{};
+  check(dialog.control_rect(SettingId::DisplayMode, 1, &rect), "display mode choice 1 is shown");
+  click(dialog, rect);
+  std::vector<SettingChange> changes = dialog.take_changes();
+  check(changes.size() == 1, "one click on a choice gives one change");
+  if (changes.size() == 1) {
+    check(changes[0].id == SettingId::DisplayMode && changes[0].key == "display-mode" && changes[0].value == "vstack" && !changes[0].reset, "clicking V-stack gives display-mode = vstack");
+  }
+
+  // The current value gives no change.
+  check(dialog.control_rect(SettingId::DisplayMode, 0, &rect), "display mode choice 0 is shown");
+  click(dialog, rect);
+  check(dialog.take_changes().empty(), "clicking the current choice gives no change");
+
+  // A choice written as on/off.
+  check(dialog.control_rect(SettingId::TextureFiltering, 1, &rect), "texture filtering choice 1 is shown");
+  click(dialog, rect);
+  changes = dialog.take_changes();
+  check(changes.size() == 1 && changes[0].key == "bilinear-texture" && changes[0].value == "on", "clicking Bilinear gives bilinear-texture = on");
+
+  // The interface font: Segoe UI only where its files exist, then Inter, Source Code Pro and the file picker.
+  {
+    const SettingDescriptor* font = find_setting_descriptor(SettingId::InterfaceFont);
+    check(font != nullptr && font->key == "font" && font->live && font->kind == SettingKind::Choice && font->tab == SettingsTab::Display, "the interface font is a Live choice of the Display tab with the key font");
+    if (font != nullptr) {
+      const bool segoe = segoe_ui_available();
+      const size_t expected_count = segoe ? 4U : 3U;
+      check(font->choices.size() == expected_count && font->choice_values.size() == expected_count, "the interface font has Segoe UI only when its files exist");
+      check(font->choices.back() == "Custom file\xE2\x80\xA6" && font->choice_values.back() == "custom" && font->reselect_value == "custom", "the last interface font choice is Custom file... and can be chosen again");
+      check(font->default_value == (segoe ? "segoe" : "scp"), "the interface font default is the platform default");
+      check((font->choice_values.front() == "segoe") == segoe, "Segoe UI is the first choice when offered");
+      const size_t inter_index = segoe ? 1U : 0U;
+      check(font->choice_values[inter_index] == "inter" && font->choices[inter_index] == "Inter" && font->choices[inter_index + 1] == "Source Code Pro" && font->choice_values[inter_index + 1] == "scp", "Inter and Source Code Pro are offered");
+
+      check(dialog.control_rect(SettingId::InterfaceFont, static_cast<int>(inter_index), &rect), "the Inter choice is shown");
+      click(dialog, rect);
+      changes = dialog.take_changes();
+      check(changes.size() == 1 && changes[0].key == "font" && changes[0].value == "inter" && !changes[0].reset, "clicking Inter gives font = inter");
+
+      // Custom file: a click always gives a change, even when a custom file is the current value (to pick another file).
+      SettingsSnapshot custom = defaults_snapshot();
+      custom.set(SettingId::InterfaceFont, "custom");
+      custom.set_hint(SettingId::InterfaceFont, "Used for all text: Noto.ttc");
+      dialog.set_snapshot(custom);
+      check(dialog.control_rect(SettingId::InterfaceFont, static_cast<int>(font->choices.size() - 1), &rect), "the Custom file choice is shown");
+      click(dialog, rect);
+      changes = dialog.take_changes();
+      check(changes.size() == 1 && changes[0].key == "font" && changes[0].value == "custom", "clicking Custom file again still gives a change");
+      check(dialog.control_rect(SettingId::InterfaceFont, static_cast<int>(inter_index), &rect), "the Inter choice is shown while custom is current");
+      click(dialog, rect);
+      changes = dialog.take_changes();
+      check(changes.size() == 1 && changes[0].value == "inter", "leaving a custom file for Inter gives a change");
+      dialog.set_snapshot(defaults_snapshot());
+    }
+  }
+
+  // The icon choice.
+  check(dialog.control_rect(SettingId::AppIcon, 2, &rect), "icon 2 is shown");
+  click(dialog, rect);
+  changes = dialog.take_changes();
+  check(changes.size() == 1 && changes[0].key == "app-icon" && changes[0].value == "pixels", "clicking the third icon gives app-icon = pixels");
+
+  // Stepper: plus, minus, and the limits.
+  check(dialog.control_rect(SettingId::UiScale, 2, &rect), "ui scale plus is shown");
+  click(dialog, rect);
+  changes = dialog.take_changes();
+  check(changes.size() == 1 && changes[0].key == "ui-scale" && changes[0].value == "1.25", "plus on UI scale 1.00 gives 1.25");
+  check(dialog.control_rect(SettingId::UiScale, 0, &rect), "ui scale minus is shown");
+  click(dialog, rect);
+  changes = dialog.take_changes();
+  check(changes.size() == 1 && changes[0].value == "0.75", "minus on UI scale 1.00 gives 0.75");
+  {
+    SettingsSnapshot at_max = defaults_snapshot();
+    at_max.set(SettingId::UiScale, "3.00");
+    dialog.set_snapshot(at_max);
+    dialog.control_rect(SettingId::UiScale, 2, &rect);
+    click(dialog, rect);
+    check(dialog.take_changes().empty(), "plus at the maximum UI scale gives no change");
+    SettingsSnapshot at_min = defaults_snapshot();
+    at_min.set(SettingId::UiScale, "0.50");
+    dialog.set_snapshot(at_min);
+    dialog.control_rect(SettingId::UiScale, 0, &rect);
+    click(dialog, rect);
+    check(dialog.take_changes().empty(), "minus at the minimum UI scale gives no change");
+    dialog.set_snapshot(defaults_snapshot());
+  }
+
+  // Controls of other tabs are not hit while this tab is shown.
+  check(!dialog.control_rect(SettingId::ToneMode, 0, &rect), "tone mode is not shown on the Display tab");
+
+  // Tabs.
+  click(dialog, dialog.tab_rect(SettingsTab::ToneColor));
+  check(dialog.current_tab() == SettingsTab::ToneColor, "clicking a tab selects it");
+  check(dialog.control_rect(SettingId::ToneMode, 1, &rect), "tone mode choice 1 is shown on the Tone tab");
+  click(dialog, rect);
+  changes = dialog.take_changes();
+  check(changes.size() == 1 && changes[0].key == "tone-map-mode" && changes[0].value == "bt2390", "clicking BT.2390 gives tone-map-mode = bt2390");
+
+  check(dialog.control_rect(SettingId::Dither, 0, &rect), "dither toggle is shown");
+  click(dialog, rect);
+  changes = dialog.take_changes();
+  check(changes.size() == 1 && changes[0].key == "dither" && changes[0].value == "off", "clicking the dither switch (on) gives dither = off");
+
+  // The saved spellings of the tone settings are mobius, bt2390, off and tone-look.
+  {
+    const SettingDescriptor* tone = find_setting_descriptor(SettingId::ToneMode);
+    const SettingDescriptor* look = find_setting_descriptor(SettingId::ToneLook);
+    check(tone != nullptr && tone->choices.size() == 3 && tone->choices[0] == "Mobius" && tone->choice_values[0] == "mobius" && tone->default_value == "mobius", "tone mode choice 0 is Mobius (mobius)");
+    check(look != nullptr && look->label == "Preview look" && look->hint == "Brightness, contrast and saturation tweak" && look->key == "tone-look", "preview look label, hint and key");
+  }
+
+  check(dialog.control_rect(SettingId::ToneExposure, 2, &rect), "exposure plus is shown");
+  click(dialog, rect);
+  changes = dialog.take_changes();
+  check(changes.size() == 1 && changes[0].key == "tone-exposure" && changes[0].value == "0.5", "plus on exposure 0.0 gives 0.5");
+
+  // The wheel sensitivity never lands on 0.
+  click(dialog, dialog.tab_rect(SettingsTab::Playback));
+  {
+    SettingsSnapshot snapshot = defaults_snapshot();
+    snapshot.set(SettingId::WheelSensitivity, "0.1");
+    dialog.set_snapshot(snapshot);
+    check(dialog.control_rect(SettingId::WheelSensitivity, 0, &rect), "wheel sensitivity minus is shown");
+    click(dialog, rect);
+    changes = dialog.take_changes();
+    check(changes.size() == 1 && changes[0].key == "wheel-sensitivity" && changes[0].value == "-0.1", "minus on wheel sensitivity 0.1 jumps over 0 to -0.1");
+    snapshot.set(SettingId::WheelSensitivity, "-0.1");
+    dialog.set_snapshot(snapshot);
+    dialog.control_rect(SettingId::WheelSensitivity, 2, &rect);
+    click(dialog, rect);
+    changes = dialog.take_changes();
+    check(changes.size() == 1 && changes[0].value == "0.1", "plus on wheel sensitivity -0.1 jumps over 0 to 0.1");
+    dialog.set_snapshot(defaults_snapshot());
+  }
+  check(dialog.control_rect(SettingId::AutoLoop, 2, &rect), "auto-loop choice 2 is shown");
+  click(dialog, rect);
+  changes = dialog.take_changes();
+  check(changes.size() == 1 && changes[0].key == "auto-loop-mode" && changes[0].value == "pp", "clicking Ping-pong gives auto-loop-mode = pp");
+
+  // Reset this tab: one reset change per setting of the tab, with the default value.
+  click(dialog, dialog.reset_button_rect());
+  changes = dialog.take_changes();
+  int playback_settings = 0;
+  for (const SettingDescriptor& d : settings_descriptors()) {
+    playback_settings += d.tab == SettingsTab::Playback ? 1 : 0;
+  }
+  check(static_cast<int>(changes.size()) == playback_settings && playback_settings == 4, "Reset this tab gives one change for each setting of the tab");
+  bool all_reset = true;
+  for (const SettingChange& c : changes) {
+    const SettingDescriptor* d = find_setting_descriptor(c.id);
+    all_reset = all_reset && c.reset && d != nullptr && c.value == d->default_value && c.key == d->key;
+  }
+  check(all_reset, "every reset change carries the key and the default value");
+  check(dialog.is_open(), "Reset this tab leaves the dialog open");
+
+  // A click on the overlay outside the dialog is swallowed and changes nothing.
+  const SDL_Event outside = mouse_down(2, 2);
+  check(dialog.handle_event(outside), "a click outside the dialog is consumed");
+  check(dialog.take_changes().empty() && dialog.is_open(), "a click outside the dialog changes nothing");
+  // A right click is consumed and changes nothing.
+  dialog.control_rect(SettingId::SeekMode, 1, &rect);
+  const SDL_Event right = mouse_down(rect.x + 2, rect.y + 2, SDL_BUTTON_RIGHT);
+  check(dialog.handle_event(right) && dialog.take_changes().empty(), "a right click is consumed and changes nothing");
+}
+
+void test_closing() {
+  Canvas canvas(1280, 720);
+  SettingsDialog dialog(canvas.renderer, bundled_font());
+  dialog.set_snapshot(defaults_snapshot());
+
+  const SDL_Event escape = key_down(SDLK_ESCAPE);
+  check(!dialog.handle_event(escape), "a closed dialog consumes nothing");
+  check(!dialog.handle_event(mouse_down(10, 10)), "a closed dialog consumes no click");
+
+  dialog.open();
+  check(dialog.is_open(), "open() opens");
+  check(dialog.handle_event(escape) && !dialog.is_open(), "Escape closes the dialog and is consumed");
+
+  dialog.open();
+  check(dialog.handle_event(key_down(SDLK_a)), "other key presses are consumed while open");
+  check(!dialog.handle_event(key_up(SDLK_x)), "key releases are not consumed");
+  check(!dialog.handle_event(mouse_up(100, 100)), "button releases are not consumed");
+  check(dialog.handle_event(mouse_move(100, 100)), "mouse motion is consumed");
+  check(dialog.handle_event(wheel(1)), "the wheel is consumed even without overflow");
+
+  click(dialog, dialog.close_cross_rect());
+  check(!dialog.is_open(), "the close cross closes the dialog");
+  dialog.open();
+  click(dialog, dialog.close_button_rect());
+  check(!dialog.is_open(), "the Close button closes the dialog");
+
+  // The window and quit events are not the dialog's business.
+  dialog.open();
+  SDL_Event quit;
+  SDL_zero(quit);
+  quit.type = SDL_QUIT;
+  check(!dialog.handle_event(quit), "quit events are not consumed");
+  SDL_Event window_event;
+  SDL_zero(window_event);
+  window_event.type = SDL_WINDOWEVENT;
+  check(!dialog.handle_event(window_event), "window events are not consumed");
+}
+
+void test_scrolling() {
+  {
+    Canvas canvas(1280, 720);
+    SettingsDialog dialog(canvas.renderer, bundled_font());
+    dialog.set_scale(1.0F);
+    dialog.open();
+    dialog.set_snapshot(defaults_snapshot());
+    for (int i = 0; i < SETTINGS_TAB_COUNT; ++i) {
+      dialog.select_tab(static_cast<SettingsTab>(i));
+      check(dialog.max_scroll() == 0, std::string("no overflow on tab ") + settings_tab_title(static_cast<SettingsTab>(i)) + " in a 1280 x 720 window at scale 1");
+      dialog.handle_event(wheel(-3));
+      check(dialog.scroll_offset() == 0, "the wheel does not scroll without overflow");
+    }
+  }
+  {
+    // A very short window: the dialog cannot shrink below half scale, so the Tone & color tab (five rows) overflows.
+    Canvas canvas(900, 220);
+    SettingsDialog dialog(canvas.renderer, bundled_font());
+    dialog.set_scale(1.0F);
+    dialog.open();
+    dialog.set_snapshot(defaults_snapshot());
+    dialog.select_tab(SettingsTab::ToneColor);
+    const SDL_Rect box = dialog.dialog_rect();
+    check(box.x >= 24 && box.y >= 24 && box.x + box.w <= 900 - 24 && box.y + box.h <= 220 - 24, "the dialog keeps a 24 pixel margin in a small window");
+    const int max_scroll = dialog.max_scroll();
+    check(max_scroll > 0, "the content overflows in a short window");
+    check(dialog.scroll_offset() == 0, "the dialog starts at the top");
+    SDL_Rect rect{};
+    check(!dialog.control_rect(SettingId::Dither, 0, &rect), "a row below the content area is not hit-testable");
+    dialog.handle_event(wheel(-1));
+    check(dialog.scroll_offset() > 0, "wheel down scrolls");
+    dialog.handle_event(wheel(1));
+    check(dialog.scroll_offset() == 0, "wheel up scrolls back");
+    dialog.handle_event(wheel(1));
+    check(dialog.scroll_offset() == 0, "the scroll position does not go above the top");
+    for (int i = 0; i < 20; ++i) {
+      dialog.handle_event(wheel(-1));
+    }
+    check(dialog.scroll_offset() == max_scroll, "the scroll position stops at the end of the content");
+    check(dialog.control_rect(SettingId::Dither, 0, &rect), "after scrolling down the last row is hit-testable");
+    click(dialog, rect);
+    const std::vector<SettingChange> changes = dialog.take_changes();
+    check(changes.size() == 1 && changes[0].key == "dither", "a click on a scrolled row reaches the right setting");
+    dialog.handle_event(key_down(SDLK_HOME));
+    check(dialog.scroll_offset() == 0, "Home scrolls to the top");
+    dialog.handle_event(key_down(SDLK_END));
+    check(dialog.scroll_offset() == max_scroll, "End scrolls to the bottom");
+    dialog.select_tab(SettingsTab::Display);
+    check(dialog.scroll_offset() == 0, "changing tab goes back to the top");
+  }
+}
+
+struct Config {
+  const char* name;
+  int w;
+  int h;
+  float scale;
+};
+
+struct FontCase {
+  const char* name;
+  FontSelection selection;
+};
+
+// Renders every tab with one interface font. The picture names start with the font name.
+void render_with_font(const FontCase& font_case, const std::string& png_dir) {
+  const Config configs[] = {
+      {"1280x720_ui1.0", 1280, 720, 1.0F},
+      {"1920x1080_ui2.0", 1920, 1080, 2.0F},
+      {"1024x600_ui1.0", 1024, 600, 1.0F},
+      {"1024x600_ui2.0", 1024, 600, 2.0F},
+  };
+  const char* tab_names[SETTINGS_TAB_COUNT] = {"display", "tone", "playback", "performance", "windows", "about"};
+
+  for (const Config& config : configs) {
+    const std::string label = std::string(font_case.name) + " " + config.name;
+    Canvas canvas(config.w, config.h);
+    check(canvas.renderer != nullptr, "software renderer");
+    if (canvas.renderer == nullptr) {
+      continue;
+    }
+    SettingsDialog dialog(canvas.renderer, font_case.selection);
+    dialog.set_scale(config.scale);
+    dialog.open();
+    for (int variant = 0; variant < 2; ++variant) {
+      const SettingsSnapshot snapshot = variant == 0 ? varied_snapshot() : defaults_snapshot();
+      for (int t = 0; t < SETTINGS_TAB_COUNT; ++t) {
+        dialog.select_tab(static_cast<SettingsTab>(t));
+        paint_background(canvas);
+        dialog.render(snapshot);
+
+        const SDL_Rect box = dialog.dialog_rect();
+        check(box.x >= 24 && box.y >= 24 && box.x + box.w <= config.w - 24 && box.y + box.h <= config.h - 24, "dialog inside the window margin: " + label);
+        check(dialog.max_scroll() == 0 || config.h < 700, "the tab fits without scrolling: " + label + " " + tab_names[t]);
+
+        // The panel colour (#20252b) is drawn at the dialog centre-left padding of an empty spot: sample just inside the dialog corner.
+        Uint32 pixel = 0;
+        SDL_Rect one{box.x + box.w - 6, box.y + box.h / 2, 1, 1};
+        SDL_RenderReadPixels(canvas.renderer, &one, SDL_PIXELFORMAT_ARGB8888, &pixel, 4);
+        check((pixel & 0x00FFFFFF) == 0x20252b || dialog.max_scroll() > 0, "panel colour at the right edge: " + label);
+
+        if (!png_dir.empty() && variant == 0) {
+          const std::string path = png_dir + "/" + font_case.name + "_" + config.name + "_" + std::to_string(t + 1) + "_" + tab_names[t] + ".png";
+          check(write_png(canvas, path), "write " + path);
+        }
+        // scrolled to the end, when there is something to scroll
+        if (variant == 0 && dialog.max_scroll() > 0) {
+          dialog.handle_event(key_down(SDLK_END));
+          paint_background(canvas);
+          dialog.render(snapshot);
+          if (!png_dir.empty()) {
+            const std::string path = png_dir + "/" + font_case.name + "_" + config.name + "_" + std::to_string(t + 1) + "_" + tab_names[t] + "_scrolled.png";
+            check(write_png(canvas, path), "write " + path);
+          }
+          dialog.handle_event(key_down(SDLK_HOME));
+        }
+      }
+    }
+    // Hover look: pointer over a choice and over a tab.
+    dialog.select_tab(SettingsTab::Display);
+    SDL_Rect rect{};
+    if (dialog.control_rect(SettingId::DisplayMode, 2, &rect)) {
+      dialog.handle_event(mouse_move(rect.x + rect.w / 2, rect.y + rect.h / 2));
+      paint_background(canvas);
+      dialog.render(varied_snapshot());
+      if (!png_dir.empty() && config.w == 1280) {
+        check(write_png(canvas, png_dir + "/" + font_case.name + "_" + config.name + "_hover.png"), "write hover png");
+      }
+    }
+  }
+}
+
+void test_rendering(const std::string& png_dir) {
+  std::vector<FontCase> fonts = {
+      {"scp", FontSelection{FontMode::SourceCodePro, {}}},
+      {"inter", FontSelection{FontMode::Inter, {}}},
+  };
+  if (segoe_ui_available()) {
+    fonts.insert(fonts.begin(), FontCase{"segoe", FontSelection{FontMode::SegoeUI, {}}});
+  }
+  for (const FontCase& font_case : fonts) {
+    render_with_font(font_case, png_dir);
+  }
+
+  // The gear icon at the transport bar size and enlarged, in grey and amber.
+  if (!png_dir.empty()) {
+    Canvas canvas(260, 80);
+    SDL_SetRenderDrawColor(canvas.renderer, 38, 42, 46, 255);
+    SDL_RenderClear(canvas.renderer);
+    draw_gear_icon(canvas.renderer, 24, 24, 9, SDL_Color{172, 176, 180, 255});
+    draw_gear_icon(canvas.renderer, 64, 24, 9, SDL_Color{242, 182, 90, 255});
+    draw_gear_icon(canvas.renderer, 120, 40, 28, SDL_Color{172, 176, 180, 255});
+    draw_gear_icon(canvas.renderer, 200, 40, 16, SDL_Color{242, 182, 90, 255});
+    check(write_png(canvas, png_dir + "/gear.png"), "write gear png");
+  }
+}
+
+// Changing the font of an open dialog (the settings row does it) reopens the fonts at the next draw; the layout stays valid.
+void test_font_change_while_open() {
+  Canvas canvas(1280, 720);
+  SettingsDialog dialog(canvas.renderer, FontSelection{FontMode::SourceCodePro, {}});
+  dialog.set_scale(1.0F);
+  dialog.open();
+  paint_background(canvas);
+  dialog.render(varied_snapshot());
+  const SDL_Rect before = dialog.dialog_rect();
+  SDL_Rect first_choice{};
+  check(dialog.control_rect(SettingId::DisplayMode, 0, &first_choice), "display mode choice 0 is shown before the font change");
+  for (const FontMode mode : {FontMode::Inter, FontMode::SegoeUI, FontMode::SourceCodePro}) {
+    dialog.set_font_selection(FontSelection{mode, {}});
+    paint_background(canvas);
+    dialog.render(varied_snapshot());
+    SDL_Rect after_choice{};
+    const SDL_Rect after = dialog.dialog_rect();
+    check(after.x == before.x && after.y == before.y && after.w == before.w && after.h == before.h, "the dialog keeps its size when the font changes");
+    check(dialog.control_rect(SettingId::DisplayMode, 0, &after_choice), "display mode choice 0 is shown after the font change");
+  }
+  // A custom file is a font for the dialog too (any font file works; the bundled one is not a file, so use the system's when present).
+  if (segoe_ui_available()) {
+    SegoeUiFiles files;
+    check(find_segoe_ui_files(windows_fonts_directory(), &files), "the Segoe UI files are found");
+    dialog.set_font_selection(FontSelection{FontMode::CustomFile, files.regular});
+    paint_background(canvas);
+    dialog.render(varied_snapshot());
+    check(dialog.max_scroll() == 0, "the dialog draws with a custom font file");
+  }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  SDL_setenv("SDL_VIDEODRIVER", "dummy", 1);
+  if (SDL_Init(SDL_INIT_VIDEO) != 0 || TTF_Init() != 0) {
+    std::fprintf(stderr, "SDL initialization failed: %s\n", SDL_GetError());
+    return EXIT_FAILURE;
+  }
+  std::string png_dir;
+  if (argc > 1) {
+    png_dir = argv[1];
+  } else if (const char* env = std::getenv("SETTINGS_DIALOG_PNG_DIR")) {
+    png_dir = env;
+  }
+
+  test_hit_testing();
+  test_closing();
+  test_scrolling();
+  test_rendering(png_dir);
+  test_font_change_while_open();
+
+  TTF_Quit();
+  SDL_Quit();
+  if (failures != 0) {
+    std::fprintf(stderr, "test_settings_dialog: %d check(s) failed\n", failures);
+    return EXIT_FAILURE;
+  }
+  std::printf("test_settings_dialog: all checks passed\n");
+  return EXIT_SUCCESS;
+}

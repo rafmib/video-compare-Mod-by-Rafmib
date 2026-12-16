@@ -30,6 +30,7 @@ class ScopeManager {
 
   // Start/stop workers to match windows and destroy windows that requested close
   void reconcile();
+  void set_use_10_bpc(bool use_10_bpc);
 
   // Submit current pair of frames to all active scope workers
   void submit_jobs(const AVFrame* left_frame, const AVFrame* right_frame);
@@ -67,7 +68,7 @@ class ScopeManager {
   void set_fatal_error(const std::string& message);
 
  private:
-  const bool use_10_bpc_;
+  bool use_10_bpc_;
   const int display_number_;
   const ScopesConfig config_;
 

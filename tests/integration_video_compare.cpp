@@ -773,7 +773,11 @@ int read_seek_sync_marker(const std::string& filename) {
   VideoDecoder decoder(Side::Left(), "", "", demuxer.video_codec_parameters(), UNSET_PEAK_LUMINANCE, nullptr, nullptr);
   AVPacketUniquePtr packet(av_packet_alloc(), [](AVPacket* p) { av_packet_free(&p); });
   AVFrameUniquePtr frame(av_frame_alloc(), [](AVFrame* f) { av_frame_free(&f); });
-  if (!packet || !frame || !demuxer(*packet) || !decoder.send(packet.get()) || !decoder.receive(frame.get(), &demuxer)) {
+  if (!packet || !frame || !demuxer(*packet) || !decoder.send(packet.get())) {
+    throw std::runtime_error("cannot decode seek-sync snapshot " + filename);
+  }
+  // Mod by Rafmib: the decoder uses frame threading by default, so a single-picture input only comes out after a flush.
+  if (!decoder.receive(frame.get(), &demuxer) && !(decoder.send(nullptr) && decoder.receive(frame.get(), &demuxer))) {
     throw std::runtime_error("cannot decode seek-sync snapshot " + filename);
   }
   if (frame->format != AV_PIX_FMT_RGB24 || frame->width != 128 || frame->height != 96) {
@@ -1519,11 +1523,20 @@ int run_scenario(const Scenario scenario, const std::vector<std::string>& files)
   if (scenario == Scenario::InteractiveCrop) {
     config.left.video_filters = "scale=160:90";
     config.right_videos[0].video_filters = "hflip";
+    // Mod by Rafmib: the transport panel takes the bottom of the window, so the 320x180 video area the drag
+    // coordinates assume needs a window 320x(180 + panel). That content area is 16:9 like the canvas, so the
+    // default content aspect lock keeps this size.
+    config.window_size = std::make_tuple(320, 180 + Display::TRANSPORT_PANEL_BASE_HEIGHT);
   }
   if (scenario == Scenario::DynamicSwap) {
     // Keep pre-canvas sizes at 320x240 and 640x360. Dynamic letterboxes from the left DAR.
     config.disable_auto_filters = true;
     config.aspect_view_mode = Display::AspectViewMode::Dynamic;
+    // Mod by Rafmib: the default content aspect lock reshapes the window to the Dynamic reference (4:3), which
+    // leaves no pillarbox to observe. This scenario checks the pillarbox inside a fixed 16:9 video area: lock off
+    // (upstream's default) and a window holding a 320x180 video area above the transport panel.
+    config.aspect_lock_mode = Display::AspectLockMode::Off;
+    config.window_size = std::make_tuple(320, 180 + Display::TRANSPORT_PANEL_BASE_HEIGHT);
   }
   if (scenario == Scenario::BufferForwardOnly || scenario == Scenario::BufferPingPong) {
     // 3 slots: newest / middle / oldest. Smallest history that still has
@@ -2560,7 +2573,9 @@ int run_scenario(const Scenario scenario, const std::vector<std::string>& files)
       const bool window_ok = parse_window_size(before.window, &window_before) && parse_window_size(after.window, &window_after);
       const bool content_ok = parse_content_viewport(before.content, &content_before) && parse_content_viewport(after.content, &content_after);
       const bool dar_ok = parse_dar(before.ref_dar, &dar_before_num, &dar_before_den) && parse_dar(after.ref_dar, &dar_after_num, &dar_after_den);
-      const ContentViewport pillar_43 = window_ok ? viewport_for_aspect(window_before, 4.0F / 3.0F) : ContentViewport{};
+      // Mod by Rafmib: the video area is the window minus the transport panel at its bottom.
+      const WindowSize video_area_before{window_before.w, window_before.h - Display::TRANSPORT_PANEL_BASE_HEIGHT};
+      const ContentViewport pillar_43 = window_ok ? viewport_for_aspect(video_area_before, 4.0F / 3.0F) : ContentViewport{};
 
       if (before.aspect != "dynamic" || after.aspect != "dynamic") {
         fail_dynamic("Shift+X did not report aspect=dynamic");
@@ -2580,7 +2595,7 @@ int run_scenario(const Scenario scenario, const std::vector<std::string>& files)
         fail_dynamic("Swap changed the Dynamic reference away from the original left 4:3 input");
       } else if (!window_ok || window_before.w != window_after.w || window_before.h != window_after.h) {
         fail_dynamic("Swap changed the OS window size");
-      } else if (!(window_before.w * 3 > window_before.h * 4)) {
+      } else if (!(video_area_before.w * 3 > video_area_before.h * 4)) {
         fail_dynamic("window is not wider than 4:3, so letterboxing would not show a 16:9 policy change");
       } else if (!content_ok || !same_viewport(content_before, content_after)) {
         fail_dynamic("Swap changed the letterbox viewport");

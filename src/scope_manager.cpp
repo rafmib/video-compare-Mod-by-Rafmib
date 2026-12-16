@@ -2,6 +2,7 @@
 #include <SDL2/SDL.h>
 #include <algorithm>
 #include <utility>
+#include "perf_metrics.h"
 #include "scope_window.h"
 #include "sdl_event_info.h"
 
@@ -123,11 +124,37 @@ void ScopeManager::reconcile() {
   }
 }
 
+void ScopeManager::set_use_10_bpc(const bool use_10_bpc) {
+  if (use_10_bpc_ == use_10_bpc) {
+    return;
+  }
+
+  std::array<bool, ScopeWindow::kNumScopes> reopen{};
+  for (size_t idx = 0; idx < windows_.size(); ++idx) {
+    reopen[idx] = windows_[idx] != nullptr;
+    if (reopen[idx]) {
+      stop_worker(idx);
+      destroy_window(idx);
+    }
+  }
+
+  use_10_bpc_ = use_10_bpc;
+
+  for (size_t idx = 0; idx < reopen.size(); ++idx) {
+    if (reopen[idx]) {
+      create_window(idx);
+      start_worker(idx);
+    }
+  }
+}
+
 void ScopeManager::submit_jobs(const AVFrame* left_frame, const AVFrame* right_frame) {
+  PerfScopedTimer timer("scope.submit_jobs_us");
   for (size_t idx = 0; idx < windows_.size(); ++idx) {
     auto& window = windows_[idx];
     auto& worker = workers_[idx];
     if (window && worker) {
+      PerfMetrics::instance().increment_counter(std::string("scope.") + ScopeWindow::type_to_string(ScopeWindow::type_for_index(idx)) + ".jobs_submitted");
       std::lock_guard<std::mutex> lk(worker->mutex_);
       worker->left_frame_ = left_frame;
       worker->right_frame_ = right_frame;
@@ -142,6 +169,7 @@ void ScopeManager::submit_jobs(const AVFrame* left_frame, const AVFrame* right_f
 }
 
 void ScopeManager::wait_all() {
+  PerfScopedTimer timer("scope.wait_all_us");
   for (size_t idx = 0; idx < workers_.size(); ++idx) {
     auto& worker = workers_[idx];
     const uint64_t target_seq = last_submitted_seq_[idx];
@@ -153,6 +181,7 @@ void ScopeManager::wait_all() {
 }
 
 void ScopeManager::render_all() {
+  PerfScopedTimer timer("scope.render_all_us");
   for (auto& window : windows_) {
     if (window) {
       window->render();
@@ -213,6 +242,7 @@ void ScopeManager::start_worker(const size_t idx) {
       if (win) {
         try {
           if (!win->close_requested()) {
+            PerfScopedTimer timer(std::string("scope.") + ScopeWindow::type_to_string(win->get_type()) + ".prepare_us");
             win->prepare(left_frame_local, right_frame_local);
           }
         } catch (const std::exception& e) {

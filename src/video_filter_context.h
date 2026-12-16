@@ -25,6 +25,12 @@ class VideoFilterContext {
   // (used for relative tone mapping)
   unsigned get_max_peak_luminance_excluding(const Side& side) const;
 
+  // True if any compared input has a Dolby Vision enhancement layer.
+  bool has_dolby_vision_enhancement_layer() const;
+
+  // Avoid applying Dolby Vision on only a subset of compared inputs.
+  bool should_apply_dolby_vision_metadata() const;
+
  private:
   static bool is_interlaced(const VideoDecoder* decoder);
 
