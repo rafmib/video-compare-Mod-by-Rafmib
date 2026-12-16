@@ -37,14 +37,21 @@ const SDL_Color SWITCH_ON_COLOR{168, 120, 46, 255};      // #a8782e
 const SDL_Color KNOB_COLOR{227, 232, 237, 255};
 const SDL_Color DISABLED_TEXT_COLOR{110, 119, 128, 255};
 
+// The file picker and "open folder" exist on Windows only (see shell_actions.h); elsewhere the About tab hides the Open folder button.
+#ifdef _WIN32
+constexpr bool NATIVE_SHELL_ACTIONS = true;
+#else
+constexpr bool NATIVE_SHELL_ACTIONS = false;
+#endif
+
 constexpr int DIALOG_W = 900;
 constexpr int DIALOG_H = 620;
 constexpr int HEADER_H = 48;
 constexpr int TAB_COLUMN_W = 180;
 constexpr int FOOTER_H = 52;
 constexpr int SCREEN_MARGIN = 24;  // pixels, not scaled
-constexpr int ROW_H = 56;
-constexpr int SECTION_H = 30;
+constexpr int ROW_H = 50;
+constexpr int SECTION_H = 28;
 constexpr int NOTE_H = 36;
 
 SDL_Color with_alpha(SDL_Color color, Uint8 alpha) {
@@ -92,6 +99,35 @@ std::vector<SettingDescriptor> build_descriptors() {
     d.default_value = default_value;
     list.push_back(d);
   };
+  auto group_toggle = [&](SettingId id, SettingsTab tab, const char* section, const char* group, const char* group_label, const char* group_hint, const char* button_label, const char* key, bool live) {
+    SettingDescriptor d;
+    d.id = id;
+    d.tab = tab;
+    d.section = section;
+    d.label = button_label;
+    d.kind = SettingKind::Toggle;
+    d.key = key;
+    d.choice_values = {"off", "on"};
+    d.default_value = "off";
+    d.live = live;
+    d.group = group;
+    d.group_label = group_label;
+    d.group_hint = group_hint;
+    d.button_label = button_label;
+    list.push_back(d);
+  };
+  auto action = [&](SettingId id, const char* section, const char* label, const char* hint, const std::string& button_label) {
+    SettingDescriptor d;
+    d.id = id;
+    d.tab = SettingsTab::About;
+    d.section = section;
+    d.label = label;
+    d.hint = hint;
+    d.kind = SettingKind::Button;
+    d.live = false;
+    d.button_label = button_label;
+    list.push_back(d);
+  };
   auto stepper = [&](SettingId id, SettingsTab tab, const char* section, const char* label, const char* hint, const char* key, double step, double min_value, double max_value, int decimals, const char* unit, bool skip_zero,
                      const char* default_value) {
     SettingDescriptor d;
@@ -115,6 +151,8 @@ std::vector<SettingDescriptor> build_descriptors() {
   // Display tab
   choice(SettingId::DisplayMode, SettingsTab::Display, "LAYOUT", "Display mode", "Split line, or the videos stacked", "display-mode", {"Split", "V-stack", "H-stack"}, {"split", "vstack", "hstack"}, "split");
   choice(SettingId::AspectLock, SettingsTab::Display, "LAYOUT", "Aspect lock while resizing", "What keeps its ratio when you resize", "aspect-lock", {"Content", "Window", "Off"}, {"content", "window", "off"}, "content");
+  group_toggle(SettingId::WindowFitDisplay, SettingsTab::Display, "LAYOUT", "window-at-start", "Window at start", "Applies at the next launch", "Fit to display", "window-fit-display", false);
+  group_toggle(SettingId::StartFullscreen, SettingsTab::Display, "LAYOUT", "window-at-start", "Window at start", "Applies at the next launch", "Fullscreen", "fullscreen", false);
   stepper(SettingId::UiScale, SettingsTab::Display, "INTERFACE", "UI scale", "Size of text and buttons", "ui-scale", 0.25, 0.5, 3.0, 2, "x", false, "1.00");
   {
     // Segoe UI is offered only where its files exist (Windows); the picker button comes last.
@@ -156,7 +194,9 @@ std::vector<SettingDescriptor> build_descriptors() {
   stepper(SettingId::ToneExposure, SettingsTab::ToneColor, "HDR TO SDR", "Exposure", "Brightness of the SDR picture", "tone-exposure", 0.5, TONE_EXPOSURE_MIN_EV, TONE_EXPOSURE_MAX_EV, 1, " EV", false, "0.0");
   stepper(SettingId::TonePeakNits, SettingsTab::ToneColor, "HDR TO SDR", "Source peak for BT.2390", "Peak brightness of the HDR source", "tone-peak-nits", 100.0, 100.0, 10000.0, 0, " nits", false, "1000");
   toggle(SettingId::ToneLook, SettingsTab::ToneColor, "HDR TO SDR", "Preview look", "Brightness, contrast and saturation tweak", "tone-look", "off");
-  toggle(SettingId::Dither, SettingsTab::ToneColor, "8-BIT OUTPUT", "Blue-noise dither to 8 bits", "Hides banding when reducing to 8 bits", "dither", "on");
+  toggle(SettingId::TenBpc, SettingsTab::ToneColor, "BIT DEPTH", "10 bits per component", "Use a 10-bit display path instead of 8 bits", "10-bpc", "off");
+  list.back().live = false;
+  toggle(SettingId::Dither, SettingsTab::ToneColor, "BIT DEPTH", "Blue-noise dither to 8 bits", "Hides banding when reducing to 8 bits", "dither", "on");
 
   // Playback & seek tab
   choice(SettingId::SeekMode, SettingsTab::Playback, "SEEKING", "Seek mode", "Responsive, or the original behaviour", "seek-mode", {"Responsive", "Legacy"}, {"responsive", "legacy"}, "responsive");
@@ -164,14 +204,37 @@ std::vector<SettingDescriptor> build_descriptors() {
   choice(SettingId::AutoLoop, SettingsTab::Playback, "LOOPING", "Auto-loop when buffer fills", "What happens when the buffer is full", "auto-loop-mode", {"Off", "Forward", "Ping-pong"}, {"off", "on", "pp"}, "off");
   stepper(SettingId::WheelSensitivity, SettingsTab::Playback, "MOUSE", "Mouse wheel zoom sensitivity", "Negative values invert the wheel", "wheel-sensitivity", 0.1, -5.0, 5.0, 1, "", true, "1.0");
 
+  choice(SettingId::AutoCrop, SettingsTab::Playback, "BLACK BARS", "Automatic black bar crop", "Detects black bars and crops them", "auto-crop", {"Auto", "Dimension", "Off"}, {"auto", "dimension", "off"}, "auto");
+  list.back().live = false;
+
   // Performance tab
   toggle(SettingId::ShowRates, SettingsTab::Performance, "STATISTICS", "Show frame and UI rates", "Keeps the X key message on screen", "show-rates", "off");
+  stepper(SettingId::FrameBufferSize, SettingsTab::Performance, "FRAME BUFFER", "Frame buffer size", "Frames kept for stepping back and looping", "frame-buffer-size", 10.0, 10.0, 500.0, 0, "", false, "50");
+  list.back().live = false;
+  toggle(SettingId::FrameBufferOnDemand, SettingsTab::Performance, "FRAME BUFFER", "Rebuild history on demand", "Keeps one frame in RAM and re-decodes to step back", "frame-buffer-on-demand", "off");
+  list.back().live = false;
+  choice(SettingId::HwAccel, SettingsTab::Performance, "DECODING", "Hardware decoding", "Decode on the GPU; None decodes in software", "hwaccel", {"None", "CUDA", "D3D11VA"}, {"none", "cuda", "d3d11va"}, "none");
+  list.back().live = false;
+  group_toggle(SettingId::HistogramWindow, SettingsTab::Performance, "SCOPES", "scope-windows", "Scope windows at start", "Always-on-top windows, applies at the next launch", "Histogram", "histogram-window", false);
+  group_toggle(SettingId::VectorscopeWindow, SettingsTab::Performance, "SCOPES", "scope-windows", "Scope windows at start", "Always-on-top windows, applies at the next launch", "Vectorscope", "vectorscope-window", false);
+  group_toggle(SettingId::WaveformWindow, SettingsTab::Performance, "SCOPES", "scope-windows", "Scope windows at start", "Always-on-top windows, applies at the next launch", "Waveform", "waveform-window", false);
+
+  // About tab: the texts of the first three rows come from the snapshot (version, libraries, settings file path).
+  action(SettingId::AboutCopyVersion, "VERSION", "video-compare", "", "Copy");
+  action(SettingId::AboutSettingsFolder, "SETTINGS FILE", "Settings file", "", NATIVE_SHELL_ACTIONS ? "Open folder" : "");
+  list.back().hint_is_path = true;
+  action(SettingId::AboutExport, "SETTINGS FILE", "Export as options file" "…", NATIVE_SHELL_ACTIONS ? "One option per line, for --options-file" : "Writes video-compare.opt in the current folder", "Export" "…");
+  action(SettingId::AboutResetAll, "RESET", "Reset all settings", "Erases every saved setting and restores the defaults", "Reset all");
   return list;
 }
 
 const char* TAB_TITLES[SETTINGS_TAB_COUNT] = {"Display", "Tone & color", "Playback & seek", "Performance", "Windows integration", "About"};
 
 }  // namespace
+
+bool is_action_setting(SettingId id) {
+  return id == SettingId::AboutCopyVersion || id == SettingId::AboutSettingsFolder || id == SettingId::AboutExport || id == SettingId::AboutResetAll;
+}
 
 const std::vector<SettingDescriptor>& settings_descriptors() {
   static const std::vector<SettingDescriptor> descriptors = build_descriptors();
@@ -256,10 +319,12 @@ SettingsDialog::~SettingsDialog() {
 void SettingsDialog::open() {
   open_ = true;
   scroll_ = 0;
+  reset_all_armed_ = false;
 }
 
 void SettingsDialog::close() {
   open_ = false;
+  reset_all_armed_ = false;
 }
 
 void SettingsDialog::set_scale(float scale) {
@@ -277,6 +342,7 @@ void SettingsDialog::select_tab(SettingsTab tab) {
     tab_ = tab;
     scroll_ = 0;
   }
+  reset_all_armed_ = false;
 }
 
 std::vector<SettingChange> SettingsDialog::take_changes() {
@@ -375,8 +441,43 @@ std::string SettingsDialog::fit_text(Role role, const std::string& text, int max
   return "";
 }
 
-int SettingsDialog::draw_text(Role role, const std::string& raw_text, int x, int y, SDL_Color color, int max_width) {
-  const std::string text = fit_text(role, raw_text, max_width);
+std::string SettingsDialog::fit_text_middle(Role role, const std::string& text, int max_width) {
+  if (max_width <= 0 || text_width(role, text) <= max_width) {
+    return text;
+  }
+  // Keep the start and the end (a path ends with the file name): drop whole characters from the middle.
+  size_t head = text.size() / 2;
+  size_t tail = text.size() - head;
+  auto utf8_start = [&](size_t pos) {
+    while (pos < text.size() && (static_cast<unsigned char>(text[pos]) & 0xC0) == 0x80) {
+      ++pos;
+    }
+    return pos;
+  };
+  auto utf8_head_end = [&](size_t pos) {
+    while (pos > 0 && (static_cast<unsigned char>(text[pos]) & 0xC0) == 0x80) {
+      --pos;
+    }
+    return pos;
+  };
+  while (head > 0 || tail > 0) {
+    if (head >= tail && head > 0) {
+      --head;
+    } else if (tail > 0) {
+      --tail;
+    }
+    const size_t head_end = utf8_head_end(head);
+    const size_t tail_start = utf8_start(text.size() - tail);
+    const std::string candidate = text.substr(0, head_end) + "..." + text.substr(tail_start);
+    if (text_width(role, candidate) <= max_width) {
+      return candidate;
+    }
+  }
+  return "...";
+}
+
+int SettingsDialog::draw_text(Role role, const std::string& raw_text, int x, int y, SDL_Color color, int max_width, bool middle) {
+  const std::string text = middle ? fit_text_middle(role, raw_text, max_width) : fit_text(role, raw_text, max_width);
   if (text.empty() || font(role) == nullptr) {
     return 0;
   }
@@ -497,13 +598,32 @@ int SettingsDialog::max_scroll() {
 bool SettingsDialog::control_rect(SettingId id, int index, SDL_Rect* rect) {
   compute_layout();
   for (const Item& item : layout_.items) {
-    if (item.type != Item::Type::Row || item.descriptor == nullptr || item.descriptor->id != id) {
+    if (item.type != Item::Type::Row || item.descriptor == nullptr) {
       continue;
     }
-    if (index < 0 || index >= static_cast<int>(item.parts.size())) {
+    int part_index = index;
+    if (!item.members.empty()) {
+      // A row of joined toggle buttons: the setting names its button, index must be 0.
+      int found = -1;
+      for (size_t m = 0; m < item.members.size(); ++m) {
+        if (item.members[m]->id == id) {
+          found = static_cast<int>(m);
+        }
+      }
+      if (found < 0) {
+        continue;
+      }
+      if (index != 0) {
+        return false;
+      }
+      part_index = found;
+    } else if (item.descriptor->id != id) {
+      continue;
+    }
+    if (part_index < 0 || part_index >= static_cast<int>(item.parts.size())) {
       return false;
     }
-    const SDL_Rect part = item.parts[static_cast<size_t>(index)];
+    const SDL_Rect part = item.parts[static_cast<size_t>(part_index)];
     // visible part inside the content area
     if (part.y < layout_.content.y || part.y + part.h > layout_.content.y + layout_.content.h) {
       return false;
@@ -581,7 +701,9 @@ void SettingsDialog::compute_layout() {
     L.items.push_back(item);
   };
 
-  for (const SettingDescriptor& d : settings_descriptors()) {
+  const std::vector<SettingDescriptor>& all = settings_descriptors();
+  for (size_t index = 0; index < all.size(); ++index) {
+    const SettingDescriptor& d = all[index];
     if (d.tab != tab_) {
       continue;
     }
@@ -592,13 +714,47 @@ void SettingsDialog::compute_layout() {
     Item item;
     item.type = Item::Type::Row;
     item.descriptor = &d;
-    item.rect = {x0, y, x1 - x0, px(ROW_H)};
-    y += px(ROW_H);
+
+    // A group of toggles is one row of joined buttons, led by its first member.
+    const bool grouped = d.kind == SettingKind::Toggle && !d.group.empty();
+    if (grouped) {
+      item.members.push_back(&d);
+      while (index + 1 < all.size() && all[index + 1].tab == d.tab && all[index + 1].kind == SettingKind::Toggle && all[index + 1].group == d.group) {
+        ++index;
+        item.members.push_back(&all[index]);
+      }
+    }
+
+    // Label, hint lines and disabled state (the snapshot may replace the texts).
+    const auto label_override = snapshot_.labels.find(d.id);
+    item.label = label_override != snapshot_.labels.end() ? label_override->second : (grouped ? d.group_label : d.label);
+    const auto disabled_it = snapshot_.disabled.find(d.id);
+    item.disabled = disabled_it != snapshot_.disabled.end();
+    const auto hint_override = snapshot_.hints.find(d.id);
+    std::string hint = item.disabled ? disabled_it->second : (hint_override != snapshot_.hints.end() ? hint_override->second : (grouped ? d.group_hint : d.hint));
+    {
+      size_t start = 0;
+      while (true) {
+        const size_t end = hint.find('\n', start);
+        item.hint_lines.push_back(hint.substr(start, end == std::string::npos ? std::string::npos : end - start));
+        if (end == std::string::npos) {
+          break;
+        }
+        start = end + 1;
+      }
+    }
+    const int extra_lines = static_cast<int>(item.hint_lines.size()) - 1;
+    const int hint_h = font(Role::Hint) != nullptr ? TTF_FontHeight(font(Role::Hint)) : px(14);
+    item.rect = {x0, y, x1 - x0, px(ROW_H) + std::max(0, extra_lines) * (hint_h + px(1))};
+    y += item.rect.h;
 
     const int control_h = px(28);
     const int row_mid = item.rect.y + item.rect.h / 2;
-    item.badge = {x1 - badge_w, row_mid - badge_h / 2, badge_w, badge_h};
-    const int control_right = item.badge.x - px(14);
+    const bool has_badge = d.kind != SettingKind::Button;
+    if (has_badge) {
+      item.badge = {x1 - badge_w, row_mid - badge_h / 2, badge_w, badge_h};
+    }
+    const int control_right = has_badge ? item.badge.x - px(14) : x1;
     int control_left = control_right;
 
     switch (d.kind) {
@@ -632,10 +788,27 @@ void SettingsDialog::compute_layout() {
         break;
       }
       case SettingKind::Toggle: {
-        const int w = px(38);
-        const int h = px(22);
-        item.parts.push_back({control_right - w, row_mid - h / 2, w, h});
-        control_left = control_right - w;
+        if (grouped) {
+          std::vector<int> widths;
+          int total = 0;
+          for (const SettingDescriptor* member : item.members) {
+            const int w = std::max(px(52), text_width(Role::Control, member->button_label) + px(24));
+            widths.push_back(w);
+            total += w;
+          }
+          total -= px(1) * static_cast<int>(item.members.size() - 1);
+          int x = control_right - total;
+          control_left = x;
+          for (const int w : widths) {
+            item.parts.push_back({x, row_mid - control_h / 2, w, control_h});
+            x += w - px(1);
+          }
+        } else {
+          const int w = px(38);
+          const int h = px(22);
+          item.parts.push_back({control_right - w, row_mid - h / 2, w, h});
+          control_left = control_right - w;
+        }
         break;
       }
       case SettingKind::Stepper: {
@@ -650,21 +823,26 @@ void SettingsDialog::compute_layout() {
         control_left = minus_x;
         break;
       }
-      case SettingKind::Button:
+      case SettingKind::Button: {
+        if (!d.button_label.empty()) {
+          // The Reset all button grows to hold its confirming text.
+          int w = text_width(Role::Control, shown_text(Role::Control, d.button_label));
+          if (d.id == SettingId::AboutResetAll) {
+            w = std::max(w, text_width(Role::Control, "Click again to confirm"));
+          }
+          w += px(28);
+          item.parts.push_back({control_right - w, row_mid - control_h / 2, w, control_h});
+          control_left = control_right - w;
+        }
         break;
+      }
     }
     item.label_area = {x0, item.rect.y, std::max(px(40), control_left - px(16) - x0), item.rect.h};
     L.items.push_back(item);
   }
 
-  if (tab_ == SettingsTab::Performance) {
-    add_section("FRAME BUFFER AND DECODING");
-    add_note("Coming in a later version");
-  } else if (tab_ == SettingsTab::Windows) {
+  if (tab_ == SettingsTab::Windows) {
     add_section("EXPLORER MENU");
-    add_note("Coming in a later version");
-  } else if (tab_ == SettingsTab::About) {
-    add_section("ABOUT");
     add_note("Coming in a later version");
   }
   y += px(12);
@@ -712,24 +890,35 @@ void SettingsDialog::draw_item(const Item& item) {
 
   const SettingDescriptor& d = *item.descriptor;
   const std::string value = current_value(d);
+  const bool disabled = item.disabled;
 
   // separator under the row
   fill({item.rect.x, item.rect.y + item.rect.h - 1, item.rect.w, 1}, SEPARATOR_COLOR);
 
   const int label_h = TTF_FontHeight(font(Role::Label));
   const int hint_h = TTF_FontHeight(font(Role::Hint));
-  const int text_block = label_h + px(3) + hint_h;
+  const int lines = static_cast<int>(item.hint_lines.size());
+  const int text_block = label_h + px(3) + lines * hint_h + std::max(0, lines - 1) * px(1);
   const int text_y = item.rect.y + (item.rect.h - text_block) / 2;
-  draw_text(Role::Label, d.label, item.label_area.x, text_y, LABEL_COLOR, item.label_area.w);
-  const auto hint_override = snapshot_.hints.find(d.id);
-  draw_text(Role::Hint, hint_override != snapshot_.hints.end() ? hint_override->second : d.hint, item.label_area.x, text_y + label_h + px(3), HINT_COLOR, item.label_area.w);
+  draw_text(Role::Label, shown_text(Role::Label, item.label), item.label_area.x, text_y, disabled ? DISABLED_TEXT_COLOR : LABEL_COLOR, item.label_area.w);
+  for (int i = 0; i < lines; ++i) {
+    draw_text(Role::Hint, item.hint_lines[static_cast<size_t>(i)], item.label_area.x, text_y + label_h + px(3) + i * (hint_h + px(1)), disabled ? DISABLED_TEXT_COLOR : HINT_COLOR, item.label_area.w, d.hint_is_path);
+  }
 
+  const SDL_Color idle_text = disabled ? DISABLED_TEXT_COLOR : CHOICE_TEXT_COLOR;
   switch (d.kind) {
     case SettingKind::Choice: {
       for (size_t i = 0; i < item.parts.size(); ++i) {
         const SDL_Rect& r = item.parts[i];
         const bool current = d.choice_values[i] == value;
-        const bool hovered = inside(r, mouse_x_, mouse_y_);
+        const bool hovered = !disabled && inside(r, mouse_x_, mouse_y_);
+        if (disabled) {
+          // Greyed, but the current choice stays readable.
+          fill(r, current ? TAB_SELECTED_COLOR : CHOICE_BG_COLOR);
+          outline(r, CHOICE_BORDER_COLOR);
+          draw_text_centered(Role::Control, shown_text(Role::Control, d.choices[i]), r, current ? HINT_COLOR : DISABLED_TEXT_COLOR);
+          continue;
+        }
         fill(r, current ? CURRENT_BG_COLOR : (hovered ? CHOICE_HOVER_COLOR : CHOICE_BG_COLOR));
         outline(r, current ? CURRENT_BORDER_COLOR : CHOICE_BORDER_COLOR);
         draw_text_centered(Role::Control, shown_text(Role::Control, d.choices[i]), r, current ? AMBER_TEXT_COLOR : CHOICE_TEXT_COLOR);
@@ -757,13 +946,32 @@ void SettingsDialog::draw_item(const Item& item) {
       break;
     }
     case SettingKind::Toggle: {
+      if (!item.members.empty()) {
+        // Joined buttons; each is on (amber, like the current choice of a Choice) or off.
+        for (size_t i = 0; i < item.parts.size() && i < item.members.size(); ++i) {
+          const SDL_Rect& r = item.parts[i];
+          const auto member_value = snapshot_.values.find(item.members[i]->id);
+          const bool on = (member_value != snapshot_.values.end() ? member_value->second : item.members[i]->default_value) == "on";
+          const bool hovered = !disabled && inside(r, mouse_x_, mouse_y_);
+          if (disabled) {
+            fill(r, on ? TAB_SELECTED_COLOR : CHOICE_BG_COLOR);
+            outline(r, CHOICE_BORDER_COLOR);
+            draw_text_centered(Role::Control, item.members[i]->button_label, r, on ? HINT_COLOR : DISABLED_TEXT_COLOR);
+            continue;
+          }
+          fill(r, on ? CURRENT_BG_COLOR : (hovered ? CHOICE_HOVER_COLOR : CHOICE_BG_COLOR));
+          outline(r, on ? CURRENT_BORDER_COLOR : CHOICE_BORDER_COLOR);
+          draw_text_centered(Role::Control, item.members[i]->button_label, r, on ? AMBER_TEXT_COLOR : CHOICE_TEXT_COLOR);
+        }
+        break;
+      }
       const SDL_Rect& r = item.parts[0];
       const bool on = value == "on";
-      fill(r, on ? SWITCH_ON_COLOR : SWITCH_OFF_COLOR);
+      fill(r, disabled ? (on ? SDL_Color{88, 74, 50, 255} : SDL_Color{44, 50, 57, 255}) : (on ? SWITCH_ON_COLOR : SWITCH_OFF_COLOR));
       const int pad = px(3);
       const int knob_w = r.h - 2 * pad;
       const SDL_Rect knob{on ? r.x + r.w - pad - knob_w : r.x + pad, r.y + pad, knob_w, knob_w};
-      fill(knob, KNOB_COLOR);
+      fill(knob, disabled ? SDL_Color{120, 128, 136, 255} : KNOB_COLOR);
       break;
     }
     case SettingKind::Stepper: {
@@ -784,10 +992,22 @@ void SettingsDialog::draw_item(const Item& item) {
       draw_text_centered(Role::Label, "+", plus, at_max ? DISABLED_TEXT_COLOR : CHOICE_TEXT_COLOR);
       break;
     }
-    case SettingKind::Button:
+    case SettingKind::Button: {
+      if (item.parts.empty()) {
+        break;
+      }
+      const SDL_Rect& r = item.parts[0];
+      const bool armed = d.id == SettingId::AboutResetAll && reset_all_armed_;
+      const bool hovered = inside(r, mouse_x_, mouse_y_);
+      fill(r, armed ? CURRENT_BG_COLOR : (hovered ? CHOICE_HOVER_COLOR : CHOICE_BG_COLOR));
+      outline(r, armed ? CURRENT_BORDER_COLOR : CHOICE_BORDER_COLOR);
+      draw_text_centered(Role::Control, armed ? "Click again to confirm" : shown_text(Role::Control, d.button_label), r, armed ? AMBER_TEXT_COLOR : idle_text);
       break;
+    }
   }
-  draw_badge(item.badge, d.live);
+  if (d.kind != SettingKind::Button) {
+    draw_badge(item.badge, d.live);
+  }
 }
 
 void SettingsDialog::render(const SettingsSnapshot& snapshot) {
@@ -882,9 +1102,10 @@ void SettingsDialog::render(const SettingsSnapshot& snapshot) {
     draw_text(Role::Hint, "next launch", L.legend_restart.x + L.legend_restart.w + px(8), L.legend_restart.y + (L.legend_restart.h - h) / 2, HINT_COLOR);
     for (int i = 0; i < 2; ++i) {
       const SDL_Rect& r = i == 0 ? L.reset_button : L.close_button;
-      fill(r, inside(r, mouse_x_, mouse_y_) ? CHOICE_HOVER_COLOR : CHOICE_BG_COLOR);
+      const bool enabled = i != 0 || tab_ != SettingsTab::About;  // the About tab has no settings to reset (it has Reset all)
+      fill(r, enabled && inside(r, mouse_x_, mouse_y_) ? CHOICE_HOVER_COLOR : CHOICE_BG_COLOR);
       outline(r, CHOICE_BORDER_COLOR);
-      draw_text_centered(Role::Control, i == 0 ? "Reset this tab" : "Close (Esc)", r, CHOICE_TEXT_COLOR);
+      draw_text_centered(Role::Control, i == 0 ? "Reset this tab" : "Close (Esc)", r, enabled ? CHOICE_TEXT_COLOR : DISABLED_TEXT_COLOR);
     }
   }
 
@@ -903,17 +1124,20 @@ void SettingsDialog::emit(const SettingDescriptor& descriptor, const std::string
 
 void SettingsDialog::reset_current_tab() {
   for (const SettingDescriptor& d : settings_descriptors()) {
-    if (d.tab == tab_) {
+    if (d.tab == tab_ && d.kind != SettingKind::Button) {
       emit(d, d.default_value, true);
     }
   }
 }
 
-bool SettingsDialog::click_item(const Item& item, int x, int y) {
+bool SettingsDialog::click_item(const Item& item, int x, int y, bool reset_all_was_armed) {
   if (item.type != Item::Type::Row || item.descriptor == nullptr) {
     return false;
   }
   const SettingDescriptor& d = *item.descriptor;
+  if (item.disabled) {
+    return false;
+  }
   const std::string value = current_value(d);
   switch (d.kind) {
     case SettingKind::Choice:
@@ -928,6 +1152,16 @@ bool SettingsDialog::click_item(const Item& item, int x, int y) {
       }
       return false;
     case SettingKind::Toggle: {
+      if (!item.members.empty()) {
+        for (size_t i = 0; i < item.parts.size() && i < item.members.size(); ++i) {
+          if (inside(item.parts[i], x, y)) {
+            const SettingDescriptor& member = *item.members[i];
+            emit(member, current_value(member) == "on" ? "off" : "on");
+            return true;
+          }
+        }
+        return false;
+      }
       SDL_Rect hit = item.parts[0];
       hit.x -= px(4);
       hit.y -= px(4);
@@ -960,8 +1194,20 @@ bool SettingsDialog::click_item(const Item& item, int x, int y) {
       }
       return true;
     }
-    case SettingKind::Button:
-      return false;
+    case SettingKind::Button: {
+      if (item.parts.empty() || !inside(item.parts[0], x, y)) {
+        return false;
+      }
+      if (d.id == SettingId::AboutResetAll) {
+        // The first click arms the button, the second one (right after it) resets.
+        if (!reset_all_was_armed) {
+          reset_all_armed_ = true;
+          return true;
+        }
+      }
+      changes_.push_back(SettingChange{d.id, std::string(), std::string(), false});
+      return true;
+    }
   }
   return false;
 }
@@ -969,12 +1215,16 @@ bool SettingsDialog::click_item(const Item& item, int x, int y) {
 bool SettingsDialog::handle_click(int x, int y) {
   compute_layout();
   const Layout& L = layout_;
+  const bool reset_all_was_armed = reset_all_armed_;
+  reset_all_armed_ = false;  // any other click cancels the confirmation
   if (inside(L.close_cross, x, y) || inside(L.close_button, x, y)) {
     close();
     return true;
   }
   if (inside(L.reset_button, x, y)) {
-    reset_current_tab();
+    if (tab_ != SettingsTab::About) {
+      reset_current_tab();
+    }
     return true;
   }
   for (int i = 0; i < SETTINGS_TAB_COUNT; ++i) {
@@ -985,7 +1235,7 @@ bool SettingsDialog::handle_click(int x, int y) {
   }
   if (inside(L.content, x, y)) {
     for (const Item& item : L.items) {
-      if (click_item(item, x, y)) {
+      if (click_item(item, x, y, reset_all_was_armed)) {
         return true;
       }
     }

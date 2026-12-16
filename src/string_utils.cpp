@@ -34,8 +34,17 @@ std::vector<std::string> tokenize_command_line_options(const std::string& input)
   bool in_single_quotes = false;
   bool in_double_quotes = false;
   bool escaping = false;
+  bool in_comment = false;
 
   for (char ch : input) {
+    if (in_comment) {
+      // A '#' comment runs to the end of its line, not of the whole input.
+      if (ch == '\n') {
+        in_comment = false;
+      }
+      continue;
+    }
+
     if (escaping) {
       current.push_back(ch);
       escaping = false;
@@ -66,7 +75,12 @@ std::vector<std::string> tokenize_command_line_options(const std::string& input)
     }
 
     if (ch == '#') {
-      break;
+      if (!current.empty()) {
+        tokens.push_back(current);
+        current.clear();
+      }
+      in_comment = true;
+      continue;
     }
 
     if (std::isspace(static_cast<unsigned char>(ch)) != 0) {

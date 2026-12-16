@@ -31,7 +31,26 @@ enum class SettingId {
   AutoLoop,
   WheelSensitivity,
   ShowRates,
+  // Restart settings (saved at once, applied at the next launch)
+  WindowFitDisplay,
+  StartFullscreen,
+  TenBpc,
+  AutoCrop,
+  FrameBufferSize,
+  FrameBufferOnDemand,
+  HwAccel,
+  HistogramWindow,
+  VectorscopeWindow,
+  WaveformWindow,
+  // Actions of the About tab: buttons, not settings (they have no key)
+  AboutCopyVersion,
+  AboutSettingsFolder,
+  AboutExport,
+  AboutResetAll,
 };
+
+// True for the buttons of the About tab; their SettingChange has an empty key and value.
+bool is_action_setting(SettingId id);
 
 enum class SettingKind { Choice, Toggle, Stepper, IconChoice, Button };
 
@@ -54,6 +73,13 @@ struct SettingDescriptor {
   bool live{true};                        // true: "Live" badge; false: "Restart" badge
   std::string default_value;              // built-in default, in the spelling of the settings file
   std::string reselect_value;             // Choice: a value that emits even when it is already the current one ("custom": pick another file)
+  // Toggle only: consecutive descriptors of one tab with the same non-empty group are drawn as one row of joined buttons, each of
+  // them switching its own key on or off. The row shows group_label and group_hint of the first one; button_label names each button.
+  std::string group;
+  std::string group_label;
+  std::string group_hint;
+  std::string button_label;               // Toggle in a group: the button text; Button: the text of the button
+  bool hint_is_path{false};               // the hint is a file path: it is shortened in the middle, not at the end
 };
 
 // Every setting the dialog can show, ordered by tab and section.
@@ -66,9 +92,13 @@ std::string format_stepper_value(const SettingDescriptor& descriptor, double val
 // The current values the dialog shows, in the spelling of the settings file. A missing entry shows the default.
 struct SettingsSnapshot {
   std::map<SettingId, std::string> values;
-  std::map<SettingId, std::string> hints;  // replaces the hint of a row (the name of the custom font file)
+  std::map<SettingId, std::string> hints;     // replaces the hint of a row (the name of the custom font file); a line feed starts a new line
+  std::map<SettingId, std::string> labels;    // replaces the label of a row (the version line of the About tab)
+  std::map<SettingId, std::string> disabled;  // the row is greyed and ignores clicks; the text replaces its hint and says why
   void set(SettingId id, const std::string& value) { values[id] = value; }
   void set_hint(SettingId id, const std::string& hint) { hints[id] = hint; }
+  void set_label(SettingId id, const std::string& label) { labels[id] = label; }
+  void set_disabled(SettingId id, const std::string& reason) { disabled[id] = reason; }
   std::string get(SettingId id) const;  // "" when missing
   bool has(SettingId id) const { return values.find(id) != values.end(); }
 };
@@ -120,6 +150,9 @@ class SettingsDialog {
   SettingsTab current_tab() const { return tab_; }
   void select_tab(SettingsTab tab);
 
+  // True while the first click on "Reset all" waits for the confirming second click.
+  bool reset_all_armed() const { return reset_all_armed_; }
+
   // Geometry of the last layout (recomputed on every call), for hit-testing in tests. Returns false when the control is not
   // shown (other tab, or scrolled out of the content area).
   // index: Choice and IconChoice: the option; Toggle: 0; Stepper: 0 minus, 2 plus.
@@ -146,7 +179,11 @@ class SettingsDialog {
     SDL_Rect rect{0, 0, 0, 0};
     SDL_Rect label_area{0, 0, 0, 0};
     SDL_Rect badge{0, 0, 0, 0};
-    std::vector<SDL_Rect> parts;  // Choice/IconChoice: options; Toggle: [0] switch; Stepper: [0] minus, [1] value, [2] plus
+    std::vector<SDL_Rect> parts;  // Choice/IconChoice: options; Toggle: [0] switch; Stepper: [0] minus, [1] value, [2] plus; Button: [0]; group: one per member
+    std::vector<const SettingDescriptor*> members;  // a row of joined toggle buttons: the settings of its buttons, in order
+    std::string label;
+    std::vector<std::string> hint_lines;
+    bool disabled{false};
   };
 
   struct Layout {
@@ -180,9 +217,10 @@ class SettingsDialog {
   TTF_Font* font(Role role) const { return fonts_[static_cast<size_t>(role)]; }
   std::string shown_text(Role role, const std::string& text);
   int text_width(Role role, const std::string& text);
-  int draw_text(Role role, const std::string& text, int x, int y, SDL_Color color, int max_width = 0);
+  int draw_text(Role role, const std::string& text, int x, int y, SDL_Color color, int max_width = 0, bool middle = false);
   void draw_text_centered(Role role, const std::string& text, const SDL_Rect& rect, SDL_Color color);
   std::string fit_text(Role role, const std::string& text, int max_width);
+  std::string fit_text_middle(Role role, const std::string& text, int max_width);
   void clear_text_cache();
   SDL_Texture* icon_texture(int index);
 
@@ -197,7 +235,7 @@ class SettingsDialog {
   void emit(const SettingDescriptor& descriptor, const std::string& value, bool reset = false);
   void reset_current_tab();
   bool handle_click(int x, int y);
-  bool click_item(const Item& item, int x, int y);
+  bool click_item(const Item& item, int x, int y, bool reset_all_was_armed);
 
   SDL_Renderer* renderer_;
   FontSelection font_selection_;
@@ -205,6 +243,7 @@ class SettingsDialog {
   float font_scale_built_{0.0F};
   float scale_{1.0F};
   bool open_{false};
+  bool reset_all_armed_{false};
   SettingsTab tab_{SettingsTab::Display};
   int scroll_{0};
   int mouse_x_{-1};

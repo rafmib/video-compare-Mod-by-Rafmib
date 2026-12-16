@@ -127,11 +127,19 @@ void click(SettingsDialog& dialog, const SDL_Rect& rect) {
   dialog.handle_event(e);
 }
 
+// The texts Display gives the About tab.
+void add_about_texts(SettingsSnapshot& snapshot) {
+  snapshot.set_label(SettingId::AboutCopyVersion, "video-compare 20261123-sarajevo [Mod by Rafmib]");
+  snapshot.set_hint(SettingId::AboutCopyVersion, "FFmpeg 9.1-full_build-www.gyan.dev\nSDL 2.32.10, SDL_ttf 2.24.0");
+  snapshot.set_hint(SettingId::AboutSettingsFolder, "D:/Settings/Roaming/video-compare/settings.ini");
+}
+
 SettingsSnapshot defaults_snapshot() {
   SettingsSnapshot snapshot;
   for (const SettingDescriptor& d : settings_descriptors()) {
     snapshot.set(d.id, d.default_value);
   }
+  add_about_texts(snapshot);
   return snapshot;
 }
 
@@ -155,8 +163,21 @@ SettingsSnapshot varied_snapshot() {
   snapshot.set(SettingId::AutoLoop, "pp");
   snapshot.set(SettingId::WheelSensitivity, "-1.0");
   snapshot.set(SettingId::ShowRates, "on");
+  snapshot.set(SettingId::WindowFitDisplay, "on");
+  snapshot.set(SettingId::StartFullscreen, "off");
+  snapshot.set(SettingId::TenBpc, "on");
+  snapshot.set(SettingId::AutoCrop, "dimension");
+  snapshot.set(SettingId::FrameBufferSize, "100");
+  snapshot.set(SettingId::FrameBufferOnDemand, "on");
+  snapshot.set(SettingId::HwAccel, "cuda");
+  snapshot.set(SettingId::HistogramWindow, "on");
+  snapshot.set(SettingId::VectorscopeWindow, "off");
+  snapshot.set(SettingId::WaveformWindow, "on");
+  // On-demand history is saved on, so Auto-loop is greyed with its reason.
+  snapshot.set_disabled(SettingId::AutoLoop, "Not available with 'Rebuild history on demand' (Performance tab)");
   return snapshot;
 }
+
 
 FontSelection bundled_font() {
   return FontSelection{FontMode::SourceCodePro, {}};
@@ -321,7 +342,7 @@ void test_hit_testing() {
   for (const SettingDescriptor& d : settings_descriptors()) {
     playback_settings += d.tab == SettingsTab::Playback ? 1 : 0;
   }
-  check(static_cast<int>(changes.size()) == playback_settings && playback_settings == 4, "Reset this tab gives one change for each setting of the tab");
+  check(static_cast<int>(changes.size()) == playback_settings && playback_settings == 5, "Reset this tab gives one change for each setting of the tab");
   bool all_reset = true;
   for (const SettingChange& c : changes) {
     const SettingDescriptor* d = find_setting_descriptor(c.id);
@@ -338,6 +359,219 @@ void test_hit_testing() {
   dialog.control_rect(SettingId::SeekMode, 1, &rect);
   const SDL_Event right = mouse_down(rect.x + 2, rect.y + 2, SDL_BUTTON_RIGHT);
   check(dialog.handle_event(right) && dialog.take_changes().empty(), "a right click is consumed and changes nothing");
+}
+
+// The Restart settings: badge, keys, saved spellings, joined toggle buttons, greyed rows; and the About tab buttons.
+void test_restart_settings_and_about() {
+  Canvas canvas(1280, 720);
+  SettingsDialog dialog(canvas.renderer, bundled_font());
+  dialog.set_scale(1.0F);
+  dialog.open();
+  dialog.set_snapshot(defaults_snapshot());
+
+  // Descriptors: which settings are Restart, and their keys.
+  struct Expected {
+    SettingId id;
+    const char* key;
+    SettingsTab tab;
+  };
+  const Expected restart[] = {
+      {SettingId::WindowFitDisplay, "window-fit-display", SettingsTab::Display},
+      {SettingId::StartFullscreen, "fullscreen", SettingsTab::Display},
+      {SettingId::TenBpc, "10-bpc", SettingsTab::ToneColor},
+      {SettingId::AutoCrop, "auto-crop", SettingsTab::Playback},
+      {SettingId::FrameBufferSize, "frame-buffer-size", SettingsTab::Performance},
+      {SettingId::FrameBufferOnDemand, "frame-buffer-on-demand", SettingsTab::Performance},
+      {SettingId::HwAccel, "hwaccel", SettingsTab::Performance},
+      {SettingId::HistogramWindow, "histogram-window", SettingsTab::Performance},
+      {SettingId::VectorscopeWindow, "vectorscope-window", SettingsTab::Performance},
+      {SettingId::WaveformWindow, "waveform-window", SettingsTab::Performance},
+  };
+  for (const Expected& e : restart) {
+    const SettingDescriptor* d = find_setting_descriptor(e.id);
+    check(d != nullptr && !d->live && d->key == e.key && d->tab == e.tab, std::string("restart setting ") + e.key + " is a Restart setting of the expected tab");
+  }
+  int restart_count = 0;
+  for (const SettingDescriptor& d : settings_descriptors()) {
+    restart_count += (!d.live && d.kind != SettingKind::Button) ? 1 : 0;
+  }
+  check(restart_count == 10, "ten Restart settings");
+
+  SDL_Rect rect{};
+  // Window at start: two joined toggle buttons, each switching its own key.
+  check(dialog.control_rect(SettingId::WindowFitDisplay, 0, &rect), "the Fit to display button is shown");
+  click(dialog, rect);
+  std::vector<SettingChange> changes = dialog.take_changes();
+  check(changes.size() == 1 && changes[0].key == "window-fit-display" && changes[0].value == "on" && !changes[0].reset, "clicking Fit to display gives window-fit-display = on");
+  SDL_Rect fullscreen_rect{};
+  check(dialog.control_rect(SettingId::StartFullscreen, 0, &fullscreen_rect) && fullscreen_rect.x > rect.x && fullscreen_rect.y == rect.y, "the Fullscreen button follows Fit to display on the same row");
+  click(dialog, fullscreen_rect);
+  changes = dialog.take_changes();
+  check(changes.size() == 1 && changes[0].key == "fullscreen" && changes[0].value == "on", "clicking Fullscreen gives fullscreen = on");
+  {
+    SettingsSnapshot snapshot = defaults_snapshot();
+    snapshot.set(SettingId::StartFullscreen, "on");
+    dialog.set_snapshot(snapshot);
+    click(dialog, fullscreen_rect);
+    changes = dialog.take_changes();
+    check(changes.size() == 1 && changes[0].key == "fullscreen" && changes[0].value == "off", "clicking Fullscreen while it is on turns it off");
+    dialog.set_snapshot(defaults_snapshot());
+  }
+
+  // Tone & color: 10 bits per component.
+  dialog.select_tab(SettingsTab::ToneColor);
+  check(dialog.control_rect(SettingId::TenBpc, 0, &rect), "the 10 bits switch is shown");
+  click(dialog, rect);
+  changes = dialog.take_changes();
+  check(changes.size() == 1 && changes[0].key == "10-bpc" && changes[0].value == "on", "clicking the 10 bits switch gives 10-bpc = on");
+
+  // Playback: automatic crop.
+  dialog.select_tab(SettingsTab::Playback);
+  check(dialog.control_rect(SettingId::AutoCrop, 1, &rect), "automatic crop choice 1 is shown");
+  click(dialog, rect);
+  changes = dialog.take_changes();
+  check(changes.size() == 1 && changes[0].key == "auto-crop" && changes[0].value == "dimension", "clicking Dimension gives auto-crop = dimension");
+  check(dialog.control_rect(SettingId::AutoCrop, 0, &rect), "automatic crop choice 0 is shown");
+  click(dialog, rect);
+  check(dialog.take_changes().empty(), "clicking the current automatic crop choice (Auto, the default) gives no change");
+
+  // Performance: frame buffer stepper, on-demand toggle, hardware decoding, scope windows.
+  dialog.select_tab(SettingsTab::Performance);
+  check(dialog.control_rect(SettingId::FrameBufferSize, 2, &rect), "frame buffer size plus is shown");
+  click(dialog, rect);
+  changes = dialog.take_changes();
+  check(changes.size() == 1 && changes[0].key == "frame-buffer-size" && changes[0].value == "60", "plus on frame buffer size 50 gives 60");
+  {
+    SettingsSnapshot snapshot = defaults_snapshot();
+    snapshot.set(SettingId::FrameBufferSize, "10");
+    dialog.set_snapshot(snapshot);
+    dialog.control_rect(SettingId::FrameBufferSize, 0, &rect);
+    click(dialog, rect);
+    check(dialog.take_changes().empty(), "minus at the minimum frame buffer size (10) gives no change");
+    snapshot.set(SettingId::FrameBufferSize, "500");
+    dialog.set_snapshot(snapshot);
+    dialog.control_rect(SettingId::FrameBufferSize, 2, &rect);
+    click(dialog, rect);
+    check(dialog.take_changes().empty(), "plus at the maximum frame buffer size (500) gives no change");
+    dialog.set_snapshot(defaults_snapshot());
+  }
+  check(dialog.control_rect(SettingId::FrameBufferOnDemand, 0, &rect), "the on-demand switch is shown");
+  click(dialog, rect);
+  changes = dialog.take_changes();
+  check(changes.size() == 1 && changes[0].key == "frame-buffer-on-demand" && changes[0].value == "on", "clicking the on-demand switch gives frame-buffer-on-demand = on");
+  check(dialog.control_rect(SettingId::HwAccel, 1, &rect), "hardware decoding choice 1 is shown");
+  click(dialog, rect);
+  changes = dialog.take_changes();
+  check(changes.size() == 1 && changes[0].key == "hwaccel" && changes[0].value == "cuda", "clicking CUDA gives hwaccel = cuda");
+  check(dialog.control_rect(SettingId::HwAccel, 0, &rect), "hardware decoding choice 0 (None) is shown");
+  click(dialog, rect);
+  check(dialog.take_changes().empty(), "clicking the current hardware decoding choice (None) gives no change");
+
+  SDL_Rect histogram{};
+  SDL_Rect vectorscope{};
+  SDL_Rect waveform{};
+  check(dialog.control_rect(SettingId::HistogramWindow, 0, &histogram) && dialog.control_rect(SettingId::VectorscopeWindow, 0, &vectorscope) && dialog.control_rect(SettingId::WaveformWindow, 0, &waveform), "the three scope buttons are shown");
+  check(histogram.y == vectorscope.y && vectorscope.y == waveform.y && histogram.x < vectorscope.x && vectorscope.x < waveform.x, "the scope buttons share one row, in order");
+  click(dialog, vectorscope);
+  changes = dialog.take_changes();
+  check(changes.size() == 1 && changes[0].key == "vectorscope-window" && changes[0].value == "on", "clicking Vectorscope gives vectorscope-window = on");
+  {
+    // Each of the three can be on at once.
+    SettingsSnapshot snapshot = defaults_snapshot();
+    snapshot.set(SettingId::HistogramWindow, "on");
+    snapshot.set(SettingId::VectorscopeWindow, "on");
+    snapshot.set(SettingId::WaveformWindow, "on");
+    dialog.set_snapshot(snapshot);
+    click(dialog, waveform);
+    changes = dialog.take_changes();
+    check(changes.size() == 1 && changes[0].key == "waveform-window" && changes[0].value == "off", "with the three scopes on, clicking Waveform turns only that one off");
+    dialog.set_snapshot(defaults_snapshot());
+  }
+
+  // Reset this tab includes the Restart settings of the tab (the three scope buttons are three settings).
+  click(dialog, dialog.reset_button_rect());
+  changes = dialog.take_changes();
+  int performance_settings = 0;
+  for (const SettingDescriptor& d : settings_descriptors()) {
+    performance_settings += d.tab == SettingsTab::Performance ? 1 : 0;
+  }
+  check(performance_settings == 7 && static_cast<int>(changes.size()) == performance_settings, "Reset this tab on Performance gives one reset for each of its 7 settings");
+  bool has_hwaccel_reset = false;
+  for (const SettingChange& c : changes) {
+    has_hwaccel_reset = has_hwaccel_reset || (c.key == "hwaccel" && c.reset && c.value == "none");
+  }
+  check(has_hwaccel_reset, "Reset this tab resets the Restart settings with their defaults");
+
+  // Auto-loop and the on-demand history exclude each other: a greyed row ignores clicks.
+  {
+    dialog.select_tab(SettingsTab::Playback);
+    SettingsSnapshot snapshot = defaults_snapshot();
+    snapshot.set_disabled(SettingId::AutoLoop, "Not available with 'Rebuild history on demand' (Performance tab)");
+    dialog.set_snapshot(snapshot);
+    check(dialog.control_rect(SettingId::AutoLoop, 1, &rect), "the greyed auto-loop row is still laid out");
+    click(dialog, rect);
+    check(dialog.take_changes().empty(), "a click on a greyed choice gives no change");
+    dialog.set_snapshot(defaults_snapshot());
+    click(dialog, rect);
+    check(dialog.take_changes().size() == 1, "the same click gives a change when the row is not greyed");
+
+    dialog.select_tab(SettingsTab::Performance);
+    SettingsSnapshot other = defaults_snapshot();
+    other.set_disabled(SettingId::FrameBufferOnDemand, "Not available while Auto-loop is on (Playback & seek tab)");
+    dialog.set_snapshot(other);
+    dialog.control_rect(SettingId::FrameBufferOnDemand, 0, &rect);
+    click(dialog, rect);
+    check(dialog.take_changes().empty(), "a click on a greyed switch gives no change");
+    dialog.set_snapshot(defaults_snapshot());
+  }
+
+  // About tab.
+  dialog.select_tab(SettingsTab::About);
+  check(dialog.max_scroll() == 0, "the About tab fits");
+  check(is_action_setting(SettingId::AboutCopyVersion) && is_action_setting(SettingId::AboutResetAll) && !is_action_setting(SettingId::AutoCrop), "the About buttons are actions");
+  check(dialog.control_rect(SettingId::AboutCopyVersion, 0, &rect), "the Copy button is shown");
+  click(dialog, rect);
+  changes = dialog.take_changes();
+  check(changes.size() == 1 && changes[0].id == SettingId::AboutCopyVersion && changes[0].key.empty() && !changes[0].reset, "Copy gives an action with no key");
+  check(dialog.control_rect(SettingId::AboutExport, 0, &rect), "the Export button is shown");
+  click(dialog, rect);
+  changes = dialog.take_changes();
+  check(changes.size() == 1 && changes[0].id == SettingId::AboutExport, "Export gives an action");
+#ifdef _WIN32
+  check(dialog.control_rect(SettingId::AboutSettingsFolder, 0, &rect), "the Open folder button is shown on Windows");
+  click(dialog, rect);
+  changes = dialog.take_changes();
+  check(changes.size() == 1 && changes[0].id == SettingId::AboutSettingsFolder, "Open folder gives an action");
+#else
+  check(!dialog.control_rect(SettingId::AboutSettingsFolder, 0, &rect), "there is no Open folder button outside Windows");
+#endif
+
+  // Reset all needs a second click, right after the first; anything else in between cancels it.
+  SDL_Rect reset_all{};
+  check(dialog.control_rect(SettingId::AboutResetAll, 0, &reset_all), "the Reset all button is shown");
+  click(dialog, reset_all);
+  check(dialog.reset_all_armed() && dialog.take_changes().empty(), "the first click on Reset all only arms it");
+  click(dialog, reset_all);
+  changes = dialog.take_changes();
+  check(changes.size() == 1 && changes[0].id == SettingId::AboutResetAll && !dialog.reset_all_armed(), "the second click gives the Reset all action");
+  click(dialog, reset_all);
+  click(dialog, rect);  // Export
+  check(!dialog.reset_all_armed(), "a click elsewhere cancels the confirmation");
+  dialog.take_changes();
+  click(dialog, reset_all);
+  check(dialog.reset_all_armed(), "Reset all can be armed again");
+  dialog.select_tab(SettingsTab::Display);
+  check(!dialog.reset_all_armed(), "changing tab cancels the confirmation");
+  dialog.select_tab(SettingsTab::About);
+  click(dialog, reset_all);
+  dialog.close();
+  dialog.open();
+  check(!dialog.reset_all_armed(), "closing the dialog cancels the confirmation");
+
+  // Reset this tab does nothing on the About tab.
+  dialog.select_tab(SettingsTab::About);
+  click(dialog, dialog.reset_button_rect());
+  check(dialog.take_changes().empty(), "Reset this tab gives no change on the About tab");
 }
 
 void test_closing() {
@@ -582,6 +816,7 @@ int main(int argc, char** argv) {
   }
 
   test_hit_testing();
+  test_restart_settings_and_about();
   test_closing();
   test_scrolling();
   test_rendering(png_dir);

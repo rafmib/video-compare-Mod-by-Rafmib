@@ -24,6 +24,7 @@
 #include "png_saver.h"
 #include "progress_dots.h"
 #include "scope_window.h"
+#include "shell_actions.h"
 #include "version.h"
 #include "transport_button_art.h"
 #include "vmaf_calculator.h"
@@ -6008,7 +6009,84 @@ SettingsSnapshot Display::build_settings_snapshot() const {
   snapshot.set(SettingId::InputAlignment, fast_input_alignment_ ? "on" : "off");
   snapshot.set(SettingId::WheelSensitivity, string_sprintf("%.1f", wheel_sensitivity_));
   snapshot.set(SettingId::ShowRates, fps_pinned_ ? "on" : "off");
+
+  // Restart settings show what is saved (what the next launch will use), not what this run started with.
+  for (const SettingDescriptor& d : settings_descriptors()) {
+    if (!d.live && d.kind != SettingKind::Button) {
+      snapshot.set(d.id, saved_setting_value(d));
+    }
+  }
+
+  // Auto-loop and the on-demand history exclude each other: whichever is on (saved, or running for on-demand) greys the other.
+  const auto saved = [&](SettingId id) {
+    const SettingDescriptor* d = find_setting_descriptor(id);
+    return d != nullptr ? saved_setting_value(*d) : std::string();
+  };
+  if (saved(SettingId::FrameBufferOnDemand) == "on" && snapshot.disabled.count(SettingId::AutoLoop) == 0) {
+    snapshot.set_disabled(SettingId::AutoLoop, "Not available with 'Rebuild history on demand' (Performance tab)");
+  }
+  if (saved(SettingId::FrameBufferOnDemand) != "on" && saved(SettingId::AutoLoop) != "off") {
+    snapshot.set_disabled(SettingId::FrameBufferOnDemand, "Not available while Auto-loop is on (Playback & seek tab)");
+  }
+
+  // About tab texts.
+  const std::vector<std::string> about = about_lines();
+  snapshot.set_label(SettingId::AboutCopyVersion, about.empty() ? std::string("video-compare") : about.front());
+  std::string details;
+  for (size_t i = 1; i < about.size(); ++i) {
+    details += (i > 1 ? "\n" : "") + about[i];
+  }
+  snapshot.set_hint(SettingId::AboutCopyVersion, details);
+  snapshot.set_hint(SettingId::AboutSettingsFolder, settings_store_ != nullptr && !settings_store_->path().empty() ? settings_store_->path() : std::string("No settings folder available"));
   return snapshot;
+}
+
+std::string Display::saved_setting_value(const SettingDescriptor& descriptor) const {
+  std::string text;
+  if (settings_store_ == nullptr || !settings_store_->get(descriptor.key, &text)) {
+    return descriptor.default_value;
+  }
+  size_t begin = text.find_first_not_of(" \t");
+  size_t end = text.find_last_not_of(" \t");
+  text = begin == std::string::npos ? std::string() : text.substr(begin, end - begin + 1);
+  for (char& ch : text) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+  switch (descriptor.kind) {
+    case SettingKind::Toggle:
+    case SettingKind::Choice:
+      if (descriptor.kind == SettingKind::Toggle || (descriptor.choice_values.size() == 2 && descriptor.choice_values[0] == "off")) {
+        if (text == "on" || text == "true" || text == "1" || text == "yes") {
+          return "on";
+        }
+        if (text == "off" || text == "false" || text == "0" || text == "no") {
+          return "off";
+        }
+        return descriptor.default_value;
+      }
+      return text.empty() ? descriptor.default_value : text;
+    case SettingKind::Stepper: {
+      char* parse_end = nullptr;
+      const double number = std::strtod(text.c_str(), &parse_end);
+      if (text.empty() || parse_end == text.c_str()) {
+        return descriptor.default_value;
+      }
+      return format_stepper_value(descriptor, std::max(descriptor.min_value, std::min(descriptor.max_value, number)));
+    }
+    default:
+      return descriptor.default_value;
+  }
+}
+
+std::vector<std::string> Display::about_lines() const {
+  std::vector<std::string> lines;
+  lines.push_back("video-compare " + VersionInfo::version + " " + VersionInfo::mod);
+  lines.push_back(std::string("FFmpeg ") + av_version_info());
+  SDL_version sdl_version;
+  SDL_GetVersion(&sdl_version);
+  const SDL_version* ttf_version = TTF_Linked_Version();
+  lines.push_back(string_sprintf("SDL %u.%u.%u, SDL_ttf %u.%u.%u", sdl_version.major, sdl_version.minor, sdl_version.patch, ttf_version->major, ttf_version->minor, ttf_version->patch));
+  return lines;
 }
 
 bool Display::handle_settings_dialog_event(const SDL_Event& event) {
@@ -6056,6 +6134,92 @@ void Display::apply_settings_dialog_changes() {
     return;
   }
 
+  // The buttons of the About tab are actions, not settings; Reset all turns into a reset of every setting.
+  bool reset_all = false;
+  for (auto it = changes.begin(); it != changes.end();) {
+    if (is_action_setting(it->id)) {
+      reset_all = handle_settings_action(it->id) || reset_all;
+      it = changes.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  if (reset_all) {
+    changes.clear();
+    for (const SettingDescriptor& d : settings_descriptors()) {
+      if (d.kind != SettingKind::Button) {
+        changes.push_back(SettingChange{d.id, d.key, d.default_value, true});
+      }
+    }
+  }
+  if (!changes.empty()) {
+    apply_setting_changes(changes, reset_all);
+  }
+}
+
+bool Display::handle_settings_action(SettingId id) {
+  const std::vector<std::string> lines = about_lines();
+  switch (id) {
+    case SettingId::AboutCopyVersion: {
+      std::string text;
+      for (const std::string& line : lines) {
+        text += line + "\n";
+      }
+      if (SDL_SetClipboardText(text.c_str()) == 0) {
+        notify_user("Version information copied to the clipboard");
+      } else {
+        notify_user(string_sprintf("Could not copy to the clipboard: %s", SDL_GetError()));
+      }
+      return false;
+    }
+    case SettingId::AboutSettingsFolder:
+      if (settings_store_ == nullptr || settings_store_->path().empty()) {
+        notify_user("No settings folder available");
+      } else if (!settings_store_->ensure_folder() || !open_folder_in_shell(settings_store_->folder())) {
+        notify_user("Could not open the settings folder: " + settings_store_->folder());
+      }
+      return false;
+    case SettingId::AboutExport: {
+      if (settings_store_ == nullptr) {
+        notify_user("No settings to export");
+        return false;
+      }
+      const std::string default_name = "video-compare.opt";
+      // Without a native picker (not Windows) the file goes into the current folder under the default name.
+      const std::string path = native_shell_actions_available() ? pick_options_file_save_path(window_, default_name) : default_name;
+      if (path.empty()) {
+        return false;  // cancelled
+      }
+      int count = 0;
+      std::string error;
+      if (write_options_file(*settings_store_, path, &count, &error)) {
+        notify_user(string_sprintf("Exported %d option(s) to %s", count, get_file_name_and_extension(path).c_str()));
+      } else {
+        notify_user("Could not export the settings: " + error);
+      }
+      return false;
+    }
+    case SettingId::AboutResetAll:
+      return true;
+    default:
+      return false;
+  }
+}
+
+void Display::apply_setting_changes(std::vector<SettingChange>& changes, const bool reset_all) {
+  // A setting the dialog shows greyed (Auto-loop with the on-demand history and the reverse) ignores a change that would break the pair.
+  if (!reset_all) {
+    const SettingsSnapshot current = build_settings_snapshot();
+    for (auto it = changes.begin(); it != changes.end();) {
+      if (!it->reset && current.disabled.count(it->id) != 0) {
+        notify_user(current.disabled.at(it->id));
+        it = changes.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
   // The font is applied before anything is saved: a cancelled picker or an unreadable file saves nothing.
   for (auto it = changes.begin(); it != changes.end();) {
     if (it->id == SettingId::InterfaceFont && !apply_interface_font_change(*it)) {
@@ -6067,6 +6231,9 @@ void Display::apply_settings_dialog_changes() {
 
   // A click in the dialog is a deliberate choice, so it is saved even when this run started with --no-settings-file.
   if (settings_store_ != nullptr) {
+    if (reset_all) {
+      settings_store_->clear_settings();
+    }
     for (const SettingChange& change : changes) {
       if (change.reset) {
         settings_store_->erase(change.key);
@@ -6076,6 +6243,17 @@ void Display::apply_settings_dialog_changes() {
     }
     if (!settings_store_->save()) {
       notify_user("Could not save the settings: " + settings_store_->last_error());
+    }
+  }
+
+  if (reset_all) {
+    notify_user("All settings were reset to their defaults");
+  }
+  // A Restart setting changes nothing in this run: say when it will apply.
+  if (!reset_all && changes.size() == 1 && !changes[0].reset) {
+    const SettingDescriptor* d = find_setting_descriptor(changes[0].id);
+    if (d != nullptr && !d->live) {
+      notify_user("Saved: " + (d->group.empty() ? d->label : d->group_label + ", " + d->button_label) + " applies at the next launch");
     }
   }
 
@@ -6132,6 +6310,17 @@ void Display::apply_settings_dialog_changes() {
       case SettingId::ShowRates:
         set_fps_pinned(on);
         break;
+      case SettingId::WindowFitDisplay:
+      case SettingId::StartFullscreen:
+      case SettingId::TenBpc:
+      case SettingId::AutoCrop:
+      case SettingId::FrameBufferSize:
+      case SettingId::FrameBufferOnDemand:
+      case SettingId::HwAccel:
+      case SettingId::HistogramWindow:
+      case SettingId::VectorscopeWindow:
+      case SettingId::WaveformWindow:
+        break;  // Restart settings: saved above, applied at the next launch, never in this run
       default:
         // Owned by VideoCompare: queued for it to apply (take_pending_setting_changes).
         pending_setting_changes_.push_back(change);

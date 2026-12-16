@@ -363,6 +363,35 @@ void SettingsStore::erase(const std::string& key) {
   }
 }
 
+void SettingsStore::clear_settings() {
+  for (size_t i = lines_.size(); i > 0; --i) {
+    const Line& line = lines_[i - 1];
+    bool remove = false;
+    if (!line.key.empty()) {
+      remove = line.key.compare(0, 9, "explorer-") != 0;
+    } else {
+      const std::string trimmed = trim(line.text);
+      remove = !trimmed.empty() && trimmed[0] != '#';  // a malformed line; comments and blank lines stay
+    }
+    if (remove) {
+      lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(i - 1));
+    }
+  }
+}
+
+std::string settings_parent_folder(const std::string& path) {
+  return parent_directory(path);
+}
+
+std::string SettingsStore::folder() const {
+  return parent_directory(path_);
+}
+
+bool SettingsStore::ensure_folder() const {
+  const std::string directory = parent_directory(path_);
+  return !directory.empty() && make_directories(directory);
+}
+
 bool SettingsStore::save() const {
   error_.clear();
   if (path_.empty()) {
@@ -407,8 +436,18 @@ bool SettingsStore::save() const {
 
 std::vector<std::vector<std::string>> SettingsStore::option_groups(const std::set<std::string>& skip_keys) const {
   std::vector<std::vector<std::string>> groups;
+
+  // --frame-buffer-on-demand and --auto-loop-mode cannot be used together (main.cpp stops with an error). A file that holds both, for
+  // example after a hand edit, gives the on-demand option and drops the auto-loop one; the dialog never saves both.
+  bool drop_auto_loop = false;
+  if (skip_keys.count("frame-buffer-on-demand") == 0) {
+    std::string on_demand;
+    std::string auto_loop;
+    drop_auto_loop = get("frame-buffer-on-demand", &on_demand) && parse_switch(on_demand) == 1 && get("auto-loop-mode", &auto_loop) && to_lower(trim(auto_loop)) != "off" && !trim(auto_loop).empty();
+  }
+
   for (const SettingsKeySpec& spec : SETTINGS_KEYS) {
-    if (skip_keys.count(spec.key) != 0) {
+    if (skip_keys.count(spec.key) != 0 || (drop_auto_loop && std::string(spec.key) == "auto-loop-mode")) {
       continue;
     }
     std::string value;
@@ -458,4 +497,42 @@ std::string SettingsStore::to_options_file_text() const {
     text.push_back('\n');
   }
   return text;
+}
+
+bool write_options_file(const SettingsStore& store, const std::string& path, int* option_count, std::string* error) {
+  const std::string options = store.to_options_file_text();
+  int count = 0;
+  for (const char ch : options) {
+    count += ch == '\n' ? 1 : 0;
+  }
+  if (option_count != nullptr) {
+    *option_count = count;
+  }
+
+  const std::string line_ending = LINE_ENDING;
+  std::string contents = "# video-compare options exported from the settings dialog (use with --options-file)" + line_ending;
+  size_t start = 0;
+  while (start < options.size()) {
+    const size_t end = options.find('\n', start);
+    contents += options.substr(start, end == std::string::npos ? std::string::npos : end - start);
+    contents += line_ending;
+    start = end == std::string::npos ? options.size() : end + 1;
+  }
+
+  FILE* file = open_file(path, "wb");
+  if (file == nullptr) {
+    if (error != nullptr) {
+      *error = "Cannot write the file: " + path;
+    }
+    return false;
+  }
+  const bool written = std::fwrite(contents.data(), 1, contents.size(), file) == contents.size();
+  const bool closed = std::fclose(file) == 0;
+  if (!written || !closed) {
+    if (error != nullptr) {
+      *error = "Cannot write the file: " + path;
+    }
+    return false;
+  }
+  return true;
 }

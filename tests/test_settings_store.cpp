@@ -299,6 +299,108 @@ int main() {
     const std::string text = store.to_options_file_text();
     check(text.find("--font 'C:\\Program Files\\Fonts\\My Font.ttf'\n") != std::string::npos,"the font path is single-quoted in the options file: " + text);
     check_equal(join(tokenize_command_line_options(text)), join(tokens_of(store)), "the exported options file tokenizes to the same tokens as the settings");
+    check_equal(join(tokenize_command_line_options("# header\n" + text)), join(tokens_of(store)), "a comment line before the options hides only that line");
+    check_equal(join(tokenize_command_line_options("--a 1 # note\n--b 'x # y'\n#--c\n--d")), join({"--a", "1", "--b", "x # y", "--d"}),
+                "a '#' comment ends at the end of its line and a quoted '#' is kept");
+  }
+
+  // The Restart settings round-trip through the table and the tokens.
+  {
+    SettingsStore store;
+    store.set("window-fit-display", "on");
+    store.set("fullscreen", "off");
+    store.set("10-bpc", "on");
+    store.set("auto-crop", "dimension");
+    store.set("frame-buffer-size", "100");
+    store.set("frame-buffer-on-demand", "on");
+    store.set("hwaccel", "cuda");
+    store.set("histogram-window", "on");
+    store.set("waveform-window", "on");
+    check_equal(join(tokens_of(store)), join({"--window-fit-display", "--10-bpc", "--auto-crop", "dimension", "--frame-buffer-size", "100", "--frame-buffer-on-demand", "--hwaccel", "cuda", "--histogram-window", "--waveform-window"}), "the Restart settings give their options in table order");
+    store.set("hwaccel", "none");
+    store.set("frame-buffer-on-demand", "off");
+    check(join(tokens_of(store)).find("hwaccel") == std::string::npos && join(tokens_of(store)).find("on-demand") == std::string::npos, "hwaccel = none and an off switch write nothing");
+  }
+
+  // The on-demand history and auto-loop exclude each other: a file that holds both gives the on-demand option only.
+  {
+    SettingsStore store;
+    store.set("auto-loop-mode", "pp");
+    check_equal(join(tokens_of(store)), join({"--auto-loop-mode", "pp"}), "auto-loop alone gives its option");
+    store.set("frame-buffer-on-demand", "on");
+    check_equal(join(tokens_of(store)), join({"--frame-buffer-on-demand"}), "with both saved, on-demand wins and auto-loop writes nothing");
+    check(store.to_options_file_text().find("auto-loop") == std::string::npos, "the exported options file has no auto-loop option either");
+    check_equal(join(tokens_of(store, {"frame-buffer-on-demand"})), join({"--auto-loop-mode", "pp"}), "main.cpp can still skip on-demand so that a command-line auto-loop wins");
+    check_equal(join(tokens_of(store, {"auto-loop-mode"})), join({"--frame-buffer-on-demand"}), "main.cpp can still skip auto-loop so that a command-line on-demand wins");
+    store.set("auto-loop-mode", "off");
+    check_equal(join(tokens_of(store)), join({"--auto-loop-mode", "off", "--frame-buffer-on-demand"}), "auto-loop off with on-demand gives both options (no conflict: the mode is off)");
+    store.set("frame-buffer-on-demand", "off");
+    store.set("auto-loop-mode", "on");
+    check_equal(join(tokens_of(store)), join({"--auto-loop-mode", "on"}), "on-demand off and auto-loop on give auto-loop");
+  }
+
+  // clear_settings (Reset all): every setting goes, comments and blank lines stay, the explorer-* keys stay.
+  {
+    const std::string clear_path = nested + SEP + "clear.ini";
+    write_all(clear_path,
+              "# my notes\n"
+              "display-mode = vstack\n"
+              "\n"
+              "Unknown-Key = 5\n"
+              "explorer-registered = yes\n"
+              "this line is malformed\n"
+              "  # indented comment\n"
+              "font = C:\\Fonts\\a.ttf\n");
+    SettingsStore store;
+    store.load(clear_path);
+    store.clear_settings();
+    check(store.save(), "save after clear_settings: " + store.last_error());
+    check_equal(lines_of(read_all(clear_path)), std::string("# my notes\n\nexplorer-registered = yes\n  # indented comment\n"), "clear_settings keeps comments, blank lines and the explorer-* keys only");
+    std::string value;
+    check(!store.get("display-mode", &value) && !store.get("unknown-key", &value) && !store.get("font", &value), "no setting is left after clear_settings");
+    check(store.get("explorer-registered", &value) && value == "yes", "the Explorer menu key is kept");
+    check(tokens_of(store).empty(), "an emptied store gives no tokens");
+    remove_file(clear_path);
+  }
+
+  // The options file written by Export: the stored options, one per line, read back by the tokenizer to the same tokens.
+  {
+    SettingsStore store;
+    store.set("display-mode", "hstack");
+    store.set("font", "C:\\Program Files\\Fonts\\My Font.ttf");
+    store.set("frame-buffer-size", "100");
+    store.set("show-rates", "on");
+    store.set("explorer-registered", "yes");  // never exported
+    const std::string export_path = nested + SEP + "exported.opt";
+    int count = -1;
+    std::string error;
+    check(write_options_file(store, export_path, &count, &error), "write_options_file works: " + error);
+    check_equal(count, 4, "four options were exported");
+    const std::string text = lines_of(read_all(export_path));
+    check(text.compare(0, 2, "# ") == 0, "the exported file starts with a comment header");
+    check(text.find("explorer") == std::string::npos, "the Explorer keys are not exported");
+    check_equal(join(tokenize_command_line_options(text)), join(tokens_of(store)), "the exported file tokenizes to the same tokens as the settings");
+    check_equal(join(tokenize_command_line_options(text)), join({"--mode", "hstack", "--font", "C:\\Program Files\\Fonts\\My Font.ttf", "--show-rates", "--frame-buffer-size", "100"}), "the exported options, quoted values read back unchanged");
+
+    // An empty store exports only the header.
+    SettingsStore empty;
+    check(write_options_file(empty, export_path, &count, &error) && count == 0, "an empty store exports without options");
+    check(tokenize_command_line_options(read_all(export_path)).empty(), "an empty export has no options");
+
+    // A path that cannot be written gives an error.
+    check(!write_options_file(store, nested + SEP + "no_such_folder" + SEP + "x.opt", &count, &error) && !error.empty(), "an unwritable export path fails with a message");
+    remove_file(export_path);
+  }
+
+  // The folder of the settings file (the Open folder button).
+  {
+    check_equal(settings_parent_folder(std::string("a") + SEP + "b" + SEP + "settings.ini"), std::string("a") + SEP + "b", "the folder of a settings file path");
+    check_equal(settings_parent_folder("settings.ini"), std::string(), "a bare file name has no folder");
+    SettingsStore store;
+    store.load(nested + SEP + "folder_test" + SEP + "settings.ini");
+    check_equal(store.folder(), nested + SEP + "folder_test", "folder() of the store");
+    check(store.ensure_folder() && file_exists(store.folder()), "ensure_folder creates the folder");
+    remove_directory(store.folder());
   }
 
   // A failed save keeps the previous file and reports an error; a save with no path fails cleanly.

@@ -481,7 +481,11 @@ class Display {
   SettingsSnapshot build_settings_snapshot() const;
   bool handle_settings_dialog_event(const SDL_Event& event);
   void apply_settings_dialog_changes();
+  void apply_setting_changes(std::vector<SettingChange>& changes, bool reset_all);
+  bool handle_settings_action(SettingId id);
   bool apply_interface_font_change(SettingChange& change);
+  std::string saved_setting_value(const SettingDescriptor& descriptor) const;
+  std::vector<std::string> about_lines() const;
   void toggle_settings_dialog();
 
   SDL_Event event_;

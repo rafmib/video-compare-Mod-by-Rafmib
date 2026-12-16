@@ -24,6 +24,9 @@ const std::vector<SettingsKeySpec>& settings_keys();
 // Quotes one token so tokenize_command_line_options() reads it back unchanged (used when the settings are written as an options file).
 std::string quote_options_file_token(const std::string& token);
 
+// The folder that holds a settings file path (its text up to the last separator); empty when the path has no folder part.
+std::string settings_parent_folder(const std::string& path);
+
 // The settings file: a list of "key = value" lines; blank lines and lines starting with '#' are ignored when reading.
 // The store keeps every line it read, so saving preserves comments and unknown keys.
 class SettingsStore {
@@ -40,6 +43,10 @@ class SettingsStore {
   void set(const std::string& key, const std::string& value);  // updates that line or appends a new one; keys are lower-cased
   void erase(const std::string& key);                          // removes every line with that key (back to the built-in default)
 
+  // Removes every setting (every "key = value" line, and any malformed line) and keeps the comments and blank lines. The keys that start
+  // with "explorer-" stay: they describe the Explorer menu registration, which "reset all settings" must not touch.
+  void clear_settings();
+
   // Creates the folder, writes <path>.tmp, then replaces <path> with it. The previous file stays intact when anything fails.
   bool save() const;
 
@@ -49,6 +56,11 @@ class SettingsStore {
 
   // The same options as to_command_line_tokens(), one option per line, quoted for --options-file.
   std::string to_options_file_text() const;
+
+  // Creates the folder that holds the settings file (for "Open folder" before the first save). False when it cannot be created.
+  bool ensure_folder() const;
+  // The folder that holds the settings file; empty when there is no path.
+  std::string folder() const;
 
   const std::string& path() const { return path_; }
   bool loaded() const { return loaded_; }                  // the file existed and was read
@@ -68,3 +80,8 @@ class SettingsStore {
   bool loaded_{false};
   mutable std::string error_;
 };
+
+// Writes the settings of the store as an options file (one option per line, no comments) that --options-file reads back to the
+// same command-line options. *option_count receives the number of option lines written. Returns false with *error set when the file
+// cannot be written. The file is UTF-8 with the platform line ending.
+bool write_options_file(const SettingsStore& store, const std::string& path, int* option_count, std::string* error);

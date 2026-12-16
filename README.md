@@ -23,8 +23,11 @@ This is a fork of [pixop/video-compare](https://github.com/pixop/video-compare) 
   reported as removed);
 - static blue-noise dithering of 10-bit and HDR sources to 8-bit output (`--no-dither`, `G`);
 - a bottom transport bar, source-aware and asynchronous seeking, automatic video sync and 1:1 pixel zoom (`4`);
-- a settings dialog (the gear button of the transport bar) with display, tone, playback and interface font settings,
-  saved to a settings file that is read at start (`--no-settings-file` ignores it);
+- a settings dialog (the gear button of the transport bar, or Ctrl+comma) with display, tone, playback and interface font
+  settings that apply at once ("Live"), start-up settings that apply at the next launch ("Restart": window at start,
+  10 bits per component, automatic crop, frame buffer size and on-demand history, hardware decoding, scope windows),
+  and an About tab with the version, a copy button, the settings folder, an export of the saved settings as an options
+  file and a "Reset all". Everything is saved to a settings file that is read at start (`--no-settings-file` ignores it);
 - selectable application icons (`--app-icon`) and a choice of interface font (`--font`);
 - automatic crop detection for mismatched or letterboxed inputs (`--auto-crop`);
 - `--frame-buffer-on-demand` and other measured performance work (threaded conversion, upload and text caches,

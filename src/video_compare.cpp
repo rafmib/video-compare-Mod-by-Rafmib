@@ -1746,6 +1746,7 @@ VideoCompare::VideoCompare(const VideoCompareConfig& config, playback_keyframe::
     std::cout << "Tone mapping:          " << tone_mode_cli_name(tone.mode) << string_sprintf(" (exposure %+.1f EV, source peak %.0f nits, preview look %s)", tone.exposure_ev, tone.peak_nits, tone.preview_look ? "on" : "off") << std::endl;
     std::cout << "Playback:              seek " << seek_mode_name(seek_mode_) << ", accuracy " << seek_accuracy_name(seek_accuracy_) << ", dither " << (dither_enabled_ ? "on" : "off") << ", auto-loop "
               << (auto_loop_mode_ == Display::Loop::ForwardOnly ? "on" : (auto_loop_mode_ == Display::Loop::PingPong ? "pp" : "off")) << std::endl;
+    std::cout << "Frame buffer:          " << frame_buffer_size_ << " frame(s), history on demand " << (frame_buffer_on_demand_ ? "on" : "off") << std::endl;
   }
   display_->set_num_right_videos(right_video_info_.size());
   display_->set_active_right_index(active_right_index_);
@@ -2533,6 +2534,10 @@ void VideoCompare::publish_settings_snapshot() {
   snapshot.set(SettingId::SeekMode, seek_mode_ == SeekMode::Legacy ? "legacy" : "responsive");
   snapshot.set(SettingId::SeekAccuracy, seek_accuracy_ == SeekAccuracy::Exact ? "exact" : (seek_accuracy_ == SeekAccuracy::Hybrid ? "hybrid" : "keyframe"));
   snapshot.set(SettingId::AutoLoop, auto_loop_mode_ == Display::Loop::ForwardOnly ? "on" : (auto_loop_mode_ == Display::Loop::PingPong ? "pp" : "off"));
+  if (frame_buffer_on_demand_) {
+    // set_auto_loop_mode refuses a non-Off mode here; the dialog greys the row instead of saving a value that cannot apply.
+    snapshot.set_disabled(SettingId::AutoLoop, "Not available: this session uses 'Rebuild history on demand'");
+  }
   display_->set_settings_snapshot(snapshot);
 }
 
