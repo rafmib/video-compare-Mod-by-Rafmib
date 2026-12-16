@@ -92,12 +92,32 @@ else
   LDLIBS += -lavformat -lavcodec -lavfilter -lavutil -lswscale -lswresample -lSDL2_ttf -lSDL2
 endif
 
-src = $(wildcard src/*.cpp)
+# The shell launcher is a separate GUI program (it has its own wWinMain) with its own sources: the gathering and left reference code
+# (explorer_gather.cpp) is linked into it and into its unit test, never into video-compare.exe, which keeps the registry code only.
+launcher_src = src/shell_launcher.cpp src/explorer_gather.cpp
+launcher_obj = $(launcher_src:.cpp=.o)
+src = $(filter-out $(launcher_src),$(wildcard src/*.cpp))
 obj = $(src:.cpp=.o)
 dep = $(obj:.o=.d)
 target = video-compare$(EXE)
 
-all: $(target)
+# video-compare-shell.exe (Windows only): started by the Explorer context menu, it runs video-compare.exe without a console window.
+launcher_target =
+ifneq ($(filter MINGW% Windows_NT,$(shell uname)),)
+  launcher_target = video-compare-shell$(EXE)
+endif
+
+# Nothing of the gathering (mutex, spool files, left reference) may be linked into video-compare.exe.
+ifneq ($(filter %/explorer_gather.o %/shell_launcher.o,$(obj)),)
+$(error explorer_gather.cpp and shell_launcher.cpp belong to video-compare-shell.exe only)
+endif
+
+all: $(target) $(launcher_target)
+
+ifneq ($(launcher_target),)
+$(launcher_target): $(launcher_obj)
+	$(CXX) $(CXXFLAGS) -municode -mwindows -static -o $@ $^ -lshell32 -lole32 -luuid -lcomdlg32 -luser32
+endif
 
 $(target): $(obj) $(res_obj)
 	$(CXX) $(EXTRA_LDFLAGS) -o $@ $^ $(LDLIBS)
@@ -107,17 +127,22 @@ src/video_compare_res.o: src/video_compare.rc assets/icons/video-compare-loupe.i
 	assets/icons/video-compare-pixels.ico assets/icons/video-compare-diagonal.ico
 	$(WINDRES) $< -O coff -o $@
 
--include $(dep)
+-include $(dep) $(launcher_obj:.o=.d)
 
 %.d: %.cpp
 	@$(CXX) $(CXXFLAGS) $< -MM -MT $(@:.d=.o) >$@
 
 include tests/tests.mk
 
+# After a build: video-compare.exe has the registry code and no gathering, video-compare-shell.exe the opposite.
+.PHONY: check-exe-split
+check-exe-split: $(target) $(launcher_target)
+	sh tests/check_exe_split.sh $(target) $(launcher_target)
+
 .PHONY: clean
 clean:
 	# Also remove root-level objects/deps left by the pre-src/ layout.
-	$(RM) $(obj) $(res_obj) $(target) $(dep) $(test_artifacts) $(notdir $(obj)) $(notdir $(dep))
+	$(RM) $(obj) $(launcher_obj) $(res_obj) $(target) $(launcher_target) $(dep) $(launcher_obj:.o=.d) $(test_artifacts) $(notdir $(obj)) $(notdir $(dep))
 
 install: $(target)
 	install -s $(target) $(BINDIR)

@@ -453,30 +453,28 @@ Note that root privileges are required to perform this operation in most environ
 
 ## Practical tips
 
-### Send To Integration in Windows File Explorer
+### Explorer context menu (Windows)
 
-You can launch `video-compare` directly from Windows File Explorer when you only need to specify input files. Simply use:
+`video-compare` can add a **video-compare** submenu to the right-click menu of video files, for the current user only and
+without administrator rights. Open the settings (gear button or **Ctrl+,**), go to **Windows integration** and click
+**Register**. **Unregister** removes it again; **Re-register** after moving `video-compare.exe` or changing the options.
 
-**Right click → Send to → video-compare**
+The entries of the submenu:
 
-#### How it works
+- **Compare selected videos**: select two or more videos, right-click one and choose this entry. One window opens with the
+  first file (in natural name order, so `Film 2` comes before `Film 10`) on the left and the others as right videos.
+- **Set as left reference** and **Compare with left reference**: mark a video in one folder as the left side, then
+  right-click a video in another folder to compare it with that reference.
+- **Compare with...**: right-click a video, then choose the left video in a file dialog.
 
-https://user-images.githubusercontent.com/8549626/166630445-c8c511b7-005f-48aa-83bc-0eb9676cfa2a.mp4
-
-For quick access, select two files, right-click either one, then press:
-
-- **N** to focus _Send to_
-- **V** to select _video-compare_
-
-#### Setup
-
-To make _video-compare_ appear in the **Send to** menu:
-
-1. Open the Run dialog (**Windows + R**)
-2. Type `shell:sendto` and press Enter
-3. Create a shortcut to `video-compare.exe` in this folder
-
-Thanks to [couleurm](https://github.com/couleurm) for sharing this tip and providing the screen recording.
+The tab also chooses whether the entries sit in the submenu or directly in the menu, which entries and which file types
+(`.mkv`, `.mp4`, `.m2ts`, `.ts`, `.mov`, `.webm`, `.hevc`, and optionally `.avi`, `.h264`, `.y4m`) get them, and follows
+the application icon you choose. The menu entries start `video-compare-shell.exe`, a small program shipped next to
+`video-compare.exe`. It has no console window and does the work of the menu itself: it gathers the files of a
+multi-selection, remembers the left reference (`left-reference.txt`, next to the settings file), shows the file dialog of
+**Compare with...** and any message, then starts `video-compare.exe` once with the videos. Keep the two files in the
+same folder: **Register** is refused with a message when `video-compare-shell.exe` is missing, because
+`video-compare.exe` itself no longer understands the menu commands.
 
 ## Contributing
 

@@ -15,6 +15,7 @@
 # Executable
 video-compare
 video-compare.exe
+video-compare-shell.exe
 
 # Build outputs
 build/

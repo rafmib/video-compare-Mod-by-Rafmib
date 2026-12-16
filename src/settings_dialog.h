@@ -47,10 +47,30 @@ enum class SettingId {
   AboutSettingsFolder,
   AboutExport,
   AboutResetAll,
+  // Windows integration tab (the Explorer menu). The entry and file type toggles have no key of their own: the three explorer-* keys
+  // of the settings file hold lists, which Display edits. The two buttons are actions.
+  ExplorerRegister,
+  ExplorerUnregister,
+  ExplorerEntryCompare,
+  ExplorerEntryLeftRef,  // "Set as left reference" and "Compare with left reference" together
+  ExplorerEntryCompareWith,
+  ExplorerPlacement,
+  ExplorerExtMkv,  // the file type toggles, in the order of explorer_all_extensions()
+  ExplorerExtMp4,
+  ExplorerExtM2ts,
+  ExplorerExtTs,
+  ExplorerExtMov,
+  ExplorerExtWebm,
+  ExplorerExtHevc,
+  ExplorerExtAvi,
+  ExplorerExtH264,
+  ExplorerExtY4m,
 };
 
-// True for the buttons of the About tab; their SettingChange has an empty key and value.
+// True for the buttons (About tab, Explorer menu registration); their SettingChange has an empty key and value.
 bool is_action_setting(SettingId id);
+// True for the settings of the Windows integration tab that Display stores in the explorer-* lists (entries and file types).
+bool is_explorer_list_setting(SettingId id);
 
 enum class SettingKind { Choice, Toggle, Stepper, IconChoice, Button };
 
@@ -80,6 +100,8 @@ struct SettingDescriptor {
   std::string group_hint;
   std::string button_label;               // Toggle in a group: the button text; Button: the text of the button
   bool hint_is_path{false};               // the hint is a file path: it is shortened in the middle, not at the end
+  bool no_badge{false};                   // no Live or Restart badge (the settings of the Explorer menu apply when it is registered again)
+  int label_max_width{0};                 // logical pixels; 0: the label may use all the room left of the control
 };
 
 // Every setting the dialog can show, ordered by tab and section.
@@ -95,7 +117,11 @@ struct SettingsSnapshot {
   std::map<SettingId, std::string> hints;     // replaces the hint of a row (the name of the custom font file); a line feed starts a new line
   std::map<SettingId, std::string> labels;    // replaces the label of a row (the version line of the About tab)
   std::map<SettingId, std::string> disabled;  // the row is greyed and ignores clicks; the text replaces its hint and says why
+  std::map<SettingId, std::string> buttons;   // replaces the text of a button; an empty text hides the button
+  std::map<SettingId, std::string> status;    // the dot of a status row: "ok" (green), "warn" (amber) or anything else (grey)
   void set(SettingId id, const std::string& value) { values[id] = value; }
+  void set_button(SettingId id, const std::string& text) { buttons[id] = text; }
+  void set_status(SettingId id, const std::string& state) { status[id] = state; }
   void set_hint(SettingId id, const std::string& hint) { hints[id] = hint; }
   void set_label(SettingId id, const std::string& label) { labels[id] = label; }
   void set_disabled(SettingId id, const std::string& reason) { disabled[id] = reason; }
@@ -111,6 +137,10 @@ struct SettingChange {
   std::string value;
   bool reset{false};
 };
+
+// Fills the snapshot rows of the registration status (label, dot, button texts, hint) for the Windows integration tab.
+// state: "registered" (for this copy), "other" (for another copy, at other_path) or anything else for "not registered".
+void set_explorer_registration_snapshot(SettingsSnapshot* snapshot, const std::string& state, const std::string& other_path);
 
 // A gear (a ring with eight spokes) of the given outer radius, drawn with plain renderer calls in the current draw colour mode.
 void draw_gear_icon(SDL_Renderer* renderer, int center_x, int center_y, int outer_radius, SDL_Color color);
@@ -172,7 +202,7 @@ class SettingsDialog {
   enum class Role { Title, Label, Control, Hint, Tiny, Count };
 
   struct Item {
-    enum class Type { Section, Row, Note };
+    enum class Type { Section, Row, Note, Preview };
     Type type{Type::Row};
     const SettingDescriptor* descriptor{nullptr};
     std::string text;  // section title or note text
@@ -184,6 +214,7 @@ class SettingsDialog {
     std::string label;
     std::vector<std::string> hint_lines;
     bool disabled{false};
+    SDL_Rect dot{0, 0, 0, 0};  // status dot of a registration row; empty when the row has none
   };
 
   struct Layout {
@@ -228,6 +259,8 @@ class SettingsDialog {
   void outline(const SDL_Rect& rect, SDL_Color color);
   void draw_badge(const SDL_Rect& rect, bool live);
   void draw_item(const Item& item);
+  void draw_explorer_preview(const SDL_Rect& rect);
+  std::string button_text(const SettingDescriptor& descriptor) const;
 
   std::string current_value(const SettingDescriptor& descriptor) const;
   void clamp_scroll();

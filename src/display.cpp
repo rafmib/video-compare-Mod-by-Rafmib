@@ -5989,6 +5989,7 @@ void Display::toggle_settings_dialog() {
   }
   transport_timeline_dragging_ = false;
   transport_button_pressed_ = false;
+  explorer_status_valid_ = false;  // the menu may have been changed since the dialog was last open
   dialog.set_snapshot(build_settings_snapshot());
   dialog.open();
 }
@@ -6027,6 +6028,24 @@ SettingsSnapshot Display::build_settings_snapshot() const {
   }
   if (saved(SettingId::FrameBufferOnDemand) != "on" && saved(SettingId::AutoLoop) != "off") {
     snapshot.set_disabled(SettingId::FrameBufferOnDemand, "Not available while Auto-loop is on (Playback & seek tab)");
+  }
+
+  // Windows integration tab: the saved choices, and the registration status (read from the registry while that tab is shown).
+  {
+    ExplorerMenuSettings menu;
+    if (settings_store_ != nullptr) {
+      menu = explorer_settings_from_store(*settings_store_);
+    }
+    const auto on_off = [](const bool on) { return on ? "on" : "off"; };
+    snapshot.set(SettingId::ExplorerEntryCompare, on_off(menu.entry(ExplorerEntry::Compare)));
+    snapshot.set(SettingId::ExplorerEntryLeftRef, on_off(menu.entry(ExplorerEntry::SetLeft) || menu.entry(ExplorerEntry::CompareWithLeft)));
+    snapshot.set(SettingId::ExplorerEntryCompareWith, on_off(menu.entry(ExplorerEntry::CompareWith)));
+    snapshot.set(SettingId::ExplorerPlacement, menu.top_level ? "top" : "submenu");
+    for (size_t i = 0; i < explorer_all_extensions().size(); ++i) {
+      snapshot.set(static_cast<SettingId>(static_cast<int>(SettingId::ExplorerExtMkv) + static_cast<int>(i)), on_off(menu.has_extension(explorer_all_extensions()[i])));
+    }
+    const ExplorerStatus& status = current_explorer_status();
+    set_explorer_registration_snapshot(&snapshot, status.state == ExplorerState::Registered ? "registered" : (status.state == ExplorerState::RegisteredOther ? "other" : "none"), status.command_exe);
   }
 
   // About tab texts.
@@ -6147,7 +6166,7 @@ void Display::apply_settings_dialog_changes() {
   if (reset_all) {
     changes.clear();
     for (const SettingDescriptor& d : settings_descriptors()) {
-      if (d.kind != SettingKind::Button) {
+      if (d.kind != SettingKind::Button && d.tab != SettingsTab::Windows) {  // Reset all does not touch the Explorer menu
         changes.push_back(SettingChange{d.id, d.key, d.default_value, true});
       }
     }
@@ -6201,8 +6220,119 @@ bool Display::handle_settings_action(SettingId id) {
     }
     case SettingId::AboutResetAll:
       return true;
+    case SettingId::ExplorerRegister:
+      register_explorer_menu();
+      return false;
+    case SettingId::ExplorerUnregister:
+      unregister_explorer_menu();
+      return false;
     default:
       return false;
+  }
+}
+
+ExplorerRegistration Display::explorer_registration() const {
+  ExplorerRegistration registration;
+  registration.icon_exe = explorer_running_exe_path();
+  registration.command_exe = explorer_launcher_path(registration.icon_exe);
+  registration.icon_id = app_icon_resource_id(app_icon_);
+  return registration;
+}
+
+const ExplorerStatus& Display::current_explorer_status() const {
+  const bool tab_shown = settings_dialog_ != nullptr && settings_dialog_->is_open() && settings_dialog_->current_tab() == SettingsTab::Windows;
+  const Uint32 now = SDL_GetTicks();
+  if (!explorer_status_valid_ || (tab_shown && now - explorer_status_ticks_ >= 2000U)) {
+    const ExplorerRegistration registration = explorer_registration();
+    explorer_status_cache_ = explorer_status(EXPLORER_CLASSES_ROOT, {registration.command_exe});  // only the launcher: video-compare.exe itself no longer runs the commands
+    explorer_status_ticks_ = now;
+    explorer_status_valid_ = true;
+  }
+  return explorer_status_cache_;
+}
+
+void Display::register_explorer_menu() {
+  const ExplorerMenuSettings menu = settings_store_ != nullptr ? explorer_settings_from_store(*settings_store_) : ExplorerMenuSettings();
+  const ExplorerRegistration registration = explorer_registration();
+  std::string error;
+  if (!explorer_launcher_available(registration.command_exe, &error)) {
+    notify_user("Could not register the Explorer menu: " + error);  // never register video-compare.exe itself: it has no --explorer-* options
+  } else if (explorer_register(registration, menu, &error)) {
+    notify_user(string_sprintf("Explorer menu registered for %d file type(s)", static_cast<int>(menu.extensions.size())));
+  } else {
+    notify_user("Could not register the Explorer menu: " + error);
+  }
+  explorer_status_valid_ = false;
+}
+
+void Display::unregister_explorer_menu() {
+  std::string error;
+  if (explorer_unregister(EXPLORER_CLASSES_ROOT, true, &error)) {
+    notify_user("Explorer menu removed");
+  } else {
+    notify_user("Could not remove the Explorer menu: " + error);
+  }
+  explorer_status_valid_ = false;
+}
+
+// The registered entries carry the chosen icon: when the menu is registered for this copy, its Icon values follow the setting.
+void Display::update_explorer_icon() {
+  explorer_status_valid_ = false;
+  if (current_explorer_status().state != ExplorerState::Registered) {
+    return;
+  }
+  std::string error;
+  explorer_set_icon(explorer_registration(), &error);
+  explorer_status_valid_ = false;
+}
+
+// The entry switches and file type chips are lists in three settings keys, not one key each.
+void Display::apply_explorer_list_changes(std::vector<SettingChange>& changes) {
+  ExplorerMenuSettings menu = settings_store_ != nullptr ? explorer_settings_from_store(*settings_store_) : ExplorerMenuSettings();
+  bool entries_changed = false;
+  bool extensions_changed = false;
+  bool entries_reset = false;
+  bool extensions_reset = false;
+  for (auto it = changes.begin(); it != changes.end();) {
+    if (!is_explorer_list_setting(it->id)) {
+      ++it;
+      continue;
+    }
+    const bool is_entry = it->id == SettingId::ExplorerEntryCompare || it->id == SettingId::ExplorerEntryLeftRef || it->id == SettingId::ExplorerEntryCompareWith;
+    const bool on = it->value == "on";
+    if (it->reset) {
+      (is_entry ? entries_reset : extensions_reset) = true;
+    } else if (it->id == SettingId::ExplorerEntryCompare) {
+      menu.entries[static_cast<int>(ExplorerEntry::Compare)] = on;
+      entries_changed = true;
+    } else if (it->id == SettingId::ExplorerEntryLeftRef) {
+      menu.entries[static_cast<int>(ExplorerEntry::SetLeft)] = on;
+      menu.entries[static_cast<int>(ExplorerEntry::CompareWithLeft)] = on;
+      entries_changed = true;
+    } else if (it->id == SettingId::ExplorerEntryCompareWith) {
+      menu.entries[static_cast<int>(ExplorerEntry::CompareWith)] = on;
+      entries_changed = true;
+    } else {
+      const size_t index = static_cast<size_t>(static_cast<int>(it->id) - static_cast<int>(SettingId::ExplorerExtMkv));
+      if (index < explorer_all_extensions().size()) {
+        menu.set_extension(explorer_all_extensions()[index], on);
+        extensions_changed = true;
+      }
+    }
+    it = changes.erase(it);
+  }
+  if (settings_store_ == nullptr) {
+    return;
+  }
+  if (entries_reset) {
+    settings_store_->erase("explorer-entries");
+  } else if (entries_changed) {
+    settings_store_->set("explorer-entries", explorer_entries_text(menu));
+  }
+  if (extensions_reset) {
+    settings_store_->erase("explorer-extensions");
+  } else if (extensions_changed) {
+    settings_store_->set("explorer-extensions", explorer_extensions_text(menu));
   }
 }
 
@@ -6219,6 +6349,9 @@ void Display::apply_setting_changes(std::vector<SettingChange>& changes, const b
       }
     }
   }
+
+  // The Explorer menu lists are edited in the store here (they are not "key = value" changes); the common save below writes them.
+  apply_explorer_list_changes(changes);
 
   // The font is applied before anything is saved: a cancelled picker or an unreadable file saves nothing.
   for (auto it = changes.begin(); it != changes.end();) {
@@ -6291,6 +6424,7 @@ void Display::apply_setting_changes(std::vector<SettingChange>& changes, const b
         AppIcon icon = AppIcon::Split;
         if (parse_app_icon(change.value, &icon)) {
           set_app_icon(icon);
+          update_explorer_icon();
         }
         break;
       }
@@ -6321,6 +6455,8 @@ void Display::apply_setting_changes(std::vector<SettingChange>& changes, const b
       case SettingId::VectorscopeWindow:
       case SettingId::WaveformWindow:
         break;  // Restart settings: saved above, applied at the next launch, never in this run
+      case SettingId::ExplorerPlacement:
+        break;  // saved above; the registry follows at the next (re-)registration
       default:
         // Owned by VideoCompare: queued for it to apply (take_pending_setting_changes).
         pending_setting_changes_.push_back(change);

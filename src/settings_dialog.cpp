@@ -219,6 +219,59 @@ std::vector<SettingDescriptor> build_descriptors() {
   group_toggle(SettingId::VectorscopeWindow, SettingsTab::Performance, "SCOPES", "scope-windows", "Scope windows at start", "Always-on-top windows, applies at the next launch", "Vectorscope", "vectorscope-window", false);
   group_toggle(SettingId::WaveformWindow, SettingsTab::Performance, "SCOPES", "scope-windows", "Scope windows at start", "Always-on-top windows, applies at the next launch", "Waveform", "waveform-window", false);
 
+  // Windows integration tab: the Explorer context menu. Nothing here is Live or Restart (no badge): the choices are saved at once and
+  // written to the registry when the menu is registered again. The status row and its button texts come from the snapshot.
+  {
+    const std::string registration_hint = "For the current user, no administrator rights needed.\nRe-register after moving video-compare.exe or changing the options below.";
+    auto registration_button = [&](SettingId id, const char* label) {
+      SettingDescriptor d;
+      d.id = id;
+      d.tab = SettingsTab::Windows;
+      d.section = "REGISTRATION";
+      d.label = "Explorer menu";
+      d.kind = SettingKind::Button;
+      d.live = false;
+      d.no_badge = true;
+      d.group = "explorer-registration";
+      d.group_label = "Not registered";
+      d.group_hint = registration_hint;
+      d.button_label = label;
+      list.push_back(d);
+    };
+    registration_button(SettingId::ExplorerRegister, "Register");
+    registration_button(SettingId::ExplorerUnregister, "Unregister");
+
+    auto entry_toggle = [&](SettingId id, const char* label, const char* hint) {
+      toggle(id, SettingsTab::Windows, "MENU ENTRIES", label, hint, "", "on");
+      list.back().no_badge = true;
+      list.back().label_max_width = 262;
+    };
+    entry_toggle(SettingId::ExplorerEntryCompare, "Compare selected videos", "Two or more videos in one window");
+    entry_toggle(SettingId::ExplorerEntryLeftRef, "Left reference", "Set as left reference, compare with it");
+    entry_toggle(SettingId::ExplorerEntryCompareWith, "Compare with" "…", "Choose the left video in a dialog");
+
+    choice(SettingId::ExplorerPlacement, SettingsTab::Windows, "PLACEMENT", "Placement", "Where the entries appear", "explorer-placement", {"Top level", "video-compare submenu"}, {"top", "submenu"}, "submenu");
+    list.back().no_badge = true;
+
+    const char* const extensions[10] = {".mkv", ".mp4", ".m2ts", ".ts", ".mov", ".webm", ".hevc", ".avi", ".h264", ".y4m"};
+    for (int i = 0; i < 10; ++i) {
+      SettingDescriptor d;
+      d.id = static_cast<SettingId>(static_cast<int>(SettingId::ExplorerExtMkv) + i);
+      d.tab = SettingsTab::Windows;
+      d.section = "FILE TYPES";
+      d.label = extensions[i];
+      d.kind = SettingKind::Toggle;
+      d.choice_values = {"off", "on"};
+      d.default_value = i < 7 ? "on" : "off";
+      d.no_badge = true;
+      d.group = i < 7 ? "explorer-file-types" : "explorer-more-types";
+      d.group_label = i < 7 ? "File types" : "More file types";
+      d.group_hint = i < 7 ? "Videos that get the menu" : "Less common videos";
+      d.button_label = extensions[i];
+      list.push_back(d);
+    }
+  }
+
   // About tab: the texts of the first three rows come from the snapshot (version, libraries, settings file path).
   action(SettingId::AboutCopyVersion, "VERSION", "video-compare", "", "Copy");
   action(SettingId::AboutSettingsFolder, "SETTINGS FILE", "Settings file", "", NATIVE_SHELL_ACTIONS ? "Open folder" : "");
@@ -233,7 +286,12 @@ const char* TAB_TITLES[SETTINGS_TAB_COUNT] = {"Display", "Tone & color", "Playba
 }  // namespace
 
 bool is_action_setting(SettingId id) {
-  return id == SettingId::AboutCopyVersion || id == SettingId::AboutSettingsFolder || id == SettingId::AboutExport || id == SettingId::AboutResetAll;
+  return id == SettingId::AboutCopyVersion || id == SettingId::AboutSettingsFolder || id == SettingId::AboutExport || id == SettingId::AboutResetAll || id == SettingId::ExplorerRegister ||
+         id == SettingId::ExplorerUnregister;
+}
+
+bool is_explorer_list_setting(SettingId id) {
+  return id == SettingId::ExplorerEntryCompare || id == SettingId::ExplorerEntryLeftRef || id == SettingId::ExplorerEntryCompareWith || (id >= SettingId::ExplorerExtMkv && id <= SettingId::ExplorerExtY4m);
 }
 
 const std::vector<SettingDescriptor>& settings_descriptors() {
@@ -268,6 +326,29 @@ std::string format_stepper_value(const SettingDescriptor& descriptor, double val
 std::string SettingsSnapshot::get(SettingId id) const {
   const auto it = values.find(id);
   return it == values.end() ? std::string() : it->second;
+}
+
+void set_explorer_registration_snapshot(SettingsSnapshot* snapshot, const std::string& state, const std::string& other_path) {
+  const std::string rights = "For the current user, no administrator rights needed.";
+  if (state == "registered") {
+    snapshot->set_label(SettingId::ExplorerRegister, "Registered");
+    snapshot->set_status(SettingId::ExplorerRegister, "ok");
+    snapshot->set_button(SettingId::ExplorerRegister, "Re-register");
+    snapshot->set_button(SettingId::ExplorerUnregister, "Unregister");
+    snapshot->set_hint(SettingId::ExplorerRegister, rights + "\nRe-register after moving video-compare.exe or changing the options below.");
+  } else if (state == "other") {
+    snapshot->set_label(SettingId::ExplorerRegister, "Registered for another copy");
+    snapshot->set_status(SettingId::ExplorerRegister, "warn");
+    snapshot->set_button(SettingId::ExplorerRegister, "Re-register");
+    snapshot->set_button(SettingId::ExplorerUnregister, "Unregister");
+    snapshot->set_hint(SettingId::ExplorerRegister, "Points to " + other_path + "\nRe-register to use this copy.");
+  } else {
+    snapshot->set_label(SettingId::ExplorerRegister, "Not registered");
+    snapshot->set_status(SettingId::ExplorerRegister, "off");
+    snapshot->set_button(SettingId::ExplorerRegister, "Register");
+    snapshot->set_button(SettingId::ExplorerUnregister, "");
+    snapshot->set_hint(SettingId::ExplorerRegister, rights + "\nRegister adds video-compare to the right-click menu of videos.");
+  }
 }
 
 void draw_gear_icon(SDL_Renderer* renderer, int cx, int cy, int radius, SDL_Color color) {
@@ -624,6 +705,9 @@ bool SettingsDialog::control_rect(SettingId id, int index, SDL_Rect* rect) {
       return false;
     }
     const SDL_Rect part = item.parts[static_cast<size_t>(part_index)];
+    if (part.w == 0) {
+      return false;  // a hidden button
+    }
     // visible part inside the content area
     if (part.y < layout_.content.y || part.y + part.h > layout_.content.y + layout_.content.h) {
       return false;
@@ -702,10 +786,14 @@ void SettingsDialog::compute_layout() {
   };
 
   const std::vector<SettingDescriptor>& all = settings_descriptors();
+  int preview_top = 0;
   for (size_t index = 0; index < all.size(); ++index) {
     const SettingDescriptor& d = all[index];
     if (d.tab != tab_) {
       continue;
+    }
+    if (d.tab == SettingsTab::Windows && !NATIVE_SHELL_ACTIONS) {
+      continue;  // the Explorer menu exists on Windows only; a note replaces the rows below
     }
     if (d.section != last_section) {
       add_section(d.section);
@@ -715,11 +803,11 @@ void SettingsDialog::compute_layout() {
     item.type = Item::Type::Row;
     item.descriptor = &d;
 
-    // A group of toggles is one row of joined buttons, led by its first member.
-    const bool grouped = d.kind == SettingKind::Toggle && !d.group.empty();
+    // A group of toggles (or of buttons) is one row of joined buttons, led by its first member.
+    const bool grouped = (d.kind == SettingKind::Toggle || d.kind == SettingKind::Button) && !d.group.empty();
     if (grouped) {
       item.members.push_back(&d);
-      while (index + 1 < all.size() && all[index + 1].tab == d.tab && all[index + 1].kind == SettingKind::Toggle && all[index + 1].group == d.group) {
+      while (index + 1 < all.size() && all[index + 1].tab == d.tab && all[index + 1].kind == d.kind && all[index + 1].group == d.group) {
         ++index;
         item.members.push_back(&all[index]);
       }
@@ -750,7 +838,7 @@ void SettingsDialog::compute_layout() {
 
     const int control_h = px(28);
     const int row_mid = item.rect.y + item.rect.h / 2;
-    const bool has_badge = d.kind != SettingKind::Button;
+    const bool has_badge = d.kind != SettingKind::Button && !d.no_badge;
     if (has_badge) {
       item.badge = {x1 - badge_w, row_mid - badge_h / 2, badge_w, badge_h};
     }
@@ -824,9 +912,27 @@ void SettingsDialog::compute_layout() {
         break;
       }
       case SettingKind::Button: {
-        if (!d.button_label.empty()) {
+        if (grouped) {
+          // Separate buttons of one row (Register, Unregister), right-aligned; a button with no text is hidden (an empty part).
+          std::vector<int> widths;
+          int total = 0;
+          for (const SettingDescriptor* member : item.members) {
+            const std::string text = button_text(*member);
+            const int w = text.empty() ? 0 : text_width(Role::Control, shown_text(Role::Control, text)) + px(28);
+            widths.push_back(w);
+            total += w > 0 ? w + px(10) : 0;
+          }
+          int x = control_right - std::max(0, total - px(10));
+          control_left = x;
+          for (const int w : widths) {
+            item.parts.push_back(w > 0 ? SDL_Rect{x, row_mid - control_h / 2, w, control_h} : SDL_Rect{0, 0, 0, 0});
+            x += w > 0 ? w + px(10) : 0;
+          }
+          break;
+        }
+        if (!button_text(d).empty()) {
           // The Reset all button grows to hold its confirming text.
-          int w = text_width(Role::Control, shown_text(Role::Control, d.button_label));
+          int w = text_width(Role::Control, shown_text(Role::Control, button_text(d)));
           if (d.id == SettingId::AboutResetAll) {
             w = std::max(w, text_width(Role::Control, "Click again to confirm"));
           }
@@ -838,12 +944,35 @@ void SettingsDialog::compute_layout() {
       }
     }
     item.label_area = {x0, item.rect.y, std::max(px(40), control_left - px(16) - x0), item.rect.h};
+    if (d.label_max_width > 0) {
+      item.label_area.w = std::min(item.label_area.w, px(d.label_max_width));
+    }
+    if (d.id == SettingId::ExplorerRegister) {
+      // The status dot sits before the label.
+      const int dot = px(10);
+      item.dot = {x0, 0, dot, dot};  // the vertical position is the label's, known when drawing
+      item.label_area.x += dot + px(8);
+      item.label_area.w = std::max(px(40), item.label_area.w - dot - px(8));
+    }
     L.items.push_back(item);
+
+    // A small picture of the resulting menu sits to the right of the three entry rows, between their labels and their switches.
+    if (d.id == SettingId::ExplorerEntryCompare) {
+      preview_top = item.rect.y;
+    }
+    if (d.id == SettingId::ExplorerEntryCompareWith) {
+      Item preview;
+      preview.type = Item::Type::Preview;
+      const int left = x0 + px(274);
+      const int right = x1 - px(38) - px(24);
+      preview.rect = {left, preview_top + px(6), std::max(px(40), right - left), item.rect.y + item.rect.h - preview_top - px(12)};
+      L.items.push_back(preview);
+    }
   }
 
-  if (tab_ == SettingsTab::Windows) {
+  if (tab_ == SettingsTab::Windows && !NATIVE_SHELL_ACTIONS) {
     add_section("EXPLORER MENU");
-    add_note("Coming in a later version");
+    add_note("Only available on Windows");
   }
   y += px(12);
   L.content_height = y;
@@ -887,6 +1016,10 @@ void SettingsDialog::draw_item(const Item& item) {
     draw_text(Role::Hint, item.text, item.rect.x, item.rect.y + (item.rect.h - h) / 2, DISABLED_TEXT_COLOR, item.rect.w);
     return;
   }
+  if (item.type == Item::Type::Preview) {
+    draw_explorer_preview(item.rect);
+    return;
+  }
 
   const SettingDescriptor& d = *item.descriptor;
   const std::string value = current_value(d);
@@ -901,6 +1034,23 @@ void SettingsDialog::draw_item(const Item& item) {
   const int text_block = label_h + px(3) + lines * hint_h + std::max(0, lines - 1) * px(1);
   const int text_y = item.rect.y + (item.rect.h - text_block) / 2;
   draw_text(Role::Label, shown_text(Role::Label, item.label), item.label_area.x, text_y, disabled ? DISABLED_TEXT_COLOR : LABEL_COLOR, item.label_area.w);
+  if (item.dot.w > 0) {
+    // Status dot: green when registered for this copy, amber for another copy, grey otherwise.
+    const auto status = snapshot_.status.find(d.id);
+    const std::string state = status != snapshot_.status.end() ? status->second : std::string();
+    const SDL_Color color = state == "ok" ? SDL_Color{108, 200, 130, 255} : (state == "warn" ? SDL_Color{240, 189, 102, 255} : SDL_Color{110, 119, 128, 255});
+    const int radius = item.dot.w / 2;
+    const int cx = item.dot.x + radius;
+    const int cy = text_y + label_h / 2;
+    SDL_SetRenderDrawColor(renderer_, color.r, color.g, color.b, 255);
+    for (int dy = -radius; dy <= radius; ++dy) {
+      for (int dx = -radius; dx <= radius; ++dx) {
+        if (dx * dx + dy * dy <= radius * radius + radius / 2) {
+          SDL_RenderDrawPoint(renderer_, cx + dx, cy + dy);
+        }
+      }
+    }
+  }
   for (int i = 0; i < lines; ++i) {
     draw_text(Role::Hint, item.hint_lines[static_cast<size_t>(i)], item.label_area.x, text_y + label_h + px(3) + i * (hint_h + px(1)), disabled ? DISABLED_TEXT_COLOR : HINT_COLOR, item.label_area.w, d.hint_is_path);
   }
@@ -993,6 +1143,19 @@ void SettingsDialog::draw_item(const Item& item) {
       break;
     }
     case SettingKind::Button: {
+      if (!item.members.empty()) {
+        for (size_t i = 0; i < item.parts.size() && i < item.members.size(); ++i) {
+          const SDL_Rect& r = item.parts[i];
+          if (r.w == 0) {
+            continue;  // hidden button
+          }
+          const bool hovered = inside(r, mouse_x_, mouse_y_);
+          fill(r, hovered ? CHOICE_HOVER_COLOR : CHOICE_BG_COLOR);
+          outline(r, CHOICE_BORDER_COLOR);
+          draw_text_centered(Role::Control, shown_text(Role::Control, button_text(*item.members[i])), r, idle_text);
+        }
+        break;
+      }
       if (item.parts.empty()) {
         break;
       }
@@ -1001,13 +1164,88 @@ void SettingsDialog::draw_item(const Item& item) {
       const bool hovered = inside(r, mouse_x_, mouse_y_);
       fill(r, armed ? CURRENT_BG_COLOR : (hovered ? CHOICE_HOVER_COLOR : CHOICE_BG_COLOR));
       outline(r, armed ? CURRENT_BORDER_COLOR : CHOICE_BORDER_COLOR);
-      draw_text_centered(Role::Control, armed ? "Click again to confirm" : shown_text(Role::Control, d.button_label), r, armed ? AMBER_TEXT_COLOR : idle_text);
+      draw_text_centered(Role::Control, armed ? "Click again to confirm" : shown_text(Role::Control, button_text(d)), r, armed ? AMBER_TEXT_COLOR : idle_text);
       break;
     }
   }
-  if (d.kind != SettingKind::Button) {
+  if (d.kind != SettingKind::Button && !d.no_badge) {
     draw_badge(item.badge, d.live);
   }
+}
+
+std::string SettingsDialog::button_text(const SettingDescriptor& descriptor) const {
+  const auto it = snapshot_.buttons.find(descriptor.id);
+  return it != snapshot_.buttons.end() ? it->second : descriptor.button_label;
+}
+
+// A small picture of the right-click menu the current choices register: a submenu next to a "video-compare" item, or the entries
+// directly in the menu. It only reads the snapshot (placement and the three entry switches).
+void SettingsDialog::draw_explorer_preview(const SDL_Rect& rect) {
+  fill(rect, FOOTER_COLOR);
+  outline(rect, SEPARATOR_COLOR);
+  if (font(Role::Hint) == nullptr) {
+    return;
+  }
+  const auto on = [&](SettingId id) {
+    const auto it = snapshot_.values.find(id);
+    const SettingDescriptor* d = find_setting_descriptor(id);
+    return (it != snapshot_.values.end() ? it->second : (d != nullptr ? d->default_value : std::string())) == "on";
+  };
+  const auto placement = snapshot_.values.find(SettingId::ExplorerPlacement);
+  const bool top_level = placement != snapshot_.values.end() && placement->second == "top";
+  std::vector<std::string> entries;
+  if (on(SettingId::ExplorerEntryCompare)) {
+    entries.push_back("Compare selected videos");
+  }
+  if (on(SettingId::ExplorerEntryLeftRef)) {
+    entries.push_back("Set as left reference");
+    entries.push_back("Compare with left reference");
+  }
+  if (on(SettingId::ExplorerEntryCompareWith)) {
+    entries.push_back("Compare with" "…");
+  }
+  if (entries.empty()) {
+    entries.push_back("(no entries)");
+  }
+
+  const int row_h = px(17);
+  const int pad = px(5);
+  const int text_h = TTF_FontHeight(font(Role::Hint));
+  const auto draw_box = [&](int x, int y, int w, const std::vector<std::string>& rows, int highlighted, bool chevron, bool dim_all_but_entries, int first_entry, int entry_count) {
+    const SDL_Rect box{x, y, w, static_cast<int>(rows.size()) * row_h + 2 * px(3)};
+    fill(box, PANEL_COLOR);
+    outline(box, CHOICE_BORDER_COLOR);
+    for (size_t i = 0; i < rows.size(); ++i) {
+      const SDL_Rect row{box.x + 1, box.y + px(3) + static_cast<int>(i) * row_h, box.w - 2, row_h};
+      const bool is_highlighted = static_cast<int>(i) == highlighted;
+      if (is_highlighted) {
+        fill(row, TAB_SELECTED_COLOR);
+        fill({row.x, row.y, px(2), row.h}, CURRENT_BORDER_COLOR);
+      }
+      const bool is_entry = static_cast<int>(i) >= first_entry && static_cast<int>(i) < first_entry + entry_count;
+      const SDL_Color color = is_highlighted ? AMBER_TEXT_COLOR : ((dim_all_but_entries && !is_entry) ? DISABLED_TEXT_COLOR : LABEL_COLOR);
+      draw_text(Role::Hint, rows[i], row.x + pad + px(2), row.y + (row.h - text_h) / 2, color, row.w - 2 * pad - (is_highlighted && chevron ? px(12) : 0));
+      if (is_highlighted && chevron) {
+        draw_text(Role::Hint, ">", row.x + row.w - pad - px(8), row.y + (row.h - text_h) / 2, color);
+      }
+    }
+    return box;
+  };
+
+  const int x = rect.x + px(10);
+  const int y = rect.y + px(8);
+  if (top_level) {
+    std::vector<std::string> rows = {"Open"};
+    rows.insert(rows.end(), entries.begin(), entries.end());
+    rows.push_back("Properties");
+    draw_box(x, y, std::min(rect.w - px(20), px(190)), rows, 1, false, true, 1, static_cast<int>(entries.size()));
+  } else {
+    const int left_w = px(116);
+    const SDL_Rect left = draw_box(x, y, left_w, {"Open", "video-compare", "Properties"}, 1, true, true, 1, 1);
+    const int sub_x = left.x + left.w - px(2);
+    draw_box(sub_x, y + row_h, std::min(rect.x + rect.w - px(10) - sub_x, px(196)), entries, -1, false, false, 0, 0);
+  }
+  draw_text(Role::Tiny, "Preview of the right-click menu", rect.x + px(10), rect.y + rect.h - TTF_FontHeight(font(Role::Tiny)) - px(4), HINT_COLOR, rect.w - px(20));
 }
 
 void SettingsDialog::render(const SettingsSnapshot& snapshot) {
@@ -1195,6 +1433,15 @@ bool SettingsDialog::click_item(const Item& item, int x, int y, bool reset_all_w
       return true;
     }
     case SettingKind::Button: {
+      if (!item.members.empty()) {
+        for (size_t i = 0; i < item.parts.size() && i < item.members.size(); ++i) {
+          if (item.parts[i].w > 0 && inside(item.parts[i], x, y)) {
+            changes_.push_back(SettingChange{item.members[i]->id, std::string(), std::string(), false});
+            return true;
+          }
+        }
+        return false;
+      }
       if (item.parts.empty() || !inside(item.parts[0], x, y)) {
         return false;
       }

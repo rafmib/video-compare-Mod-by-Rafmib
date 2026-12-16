@@ -15,6 +15,7 @@
 #include "app_icon.h"
 #include "conversion_geometry.h"
 #include "core_types.h"
+#include "explorer_menu.h"
 #include "font_selection.h"
 #include "hud_text_cache.h"
 #include "row_workers.h"
@@ -477,6 +478,16 @@ class Display {
   SettingsSnapshot external_settings_snapshot_;  // values owned by VideoCompare, given once per loop
   std::vector<SettingChange> pending_setting_changes_;
   AppIcon app_icon_{AppIcon::Split};
+  // The Explorer menu status (registry reads), refreshed at most every two seconds while the Windows integration tab is shown.
+  mutable ExplorerStatus explorer_status_cache_;
+  mutable Uint32 explorer_status_ticks_{0};
+  mutable bool explorer_status_valid_{false};
+  ExplorerRegistration explorer_registration() const;
+  const ExplorerStatus& current_explorer_status() const;
+  void register_explorer_menu();
+  void unregister_explorer_menu();
+  void update_explorer_icon();
+  void apply_explorer_list_changes(std::vector<SettingChange>& changes);
   SettingsDialog& ensure_settings_dialog();
   SettingsSnapshot build_settings_snapshot() const;
   bool handle_settings_dialog_event(const SDL_Event& event);

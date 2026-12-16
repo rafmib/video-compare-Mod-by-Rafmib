@@ -75,6 +75,15 @@ tests/test_settings_dialog$(EXE): TEST_LIBS = $(LDLIBS)
 tests/test_settings_store$(EXE): $(filter-out src/main.o src/video_compare.o,$(obj))
 tests/test_settings_store$(EXE): TEST_LIBS = $(LDLIBS)
 
+tests/test_explorer_menu$(EXE): src/explorer_menu.o src/settings_store.o
+tests/test_explorer_menu$(EXE): TEST_LIBS = $(LDLIBS)
+
+tests/test_explorer_gather$(EXE): src/explorer_gather.o
+tests/test_explorer_gather$(EXE): TEST_LIBS = $(LDLIBS) -pthread
+
+# The argument quoting of the Explorer launcher (header only); the Windows build also reads it back with CommandLineToArgvW.
+tests/test_shell_launcher_args$(EXE): TEST_LIBS = $(if $(EXE),-lshell32,)
+
 tests/test_transport_button_art$(EXE): src/transport_button_art.o
 tests/test_transport_button_art$(EXE): TEST_LIBS = $(LDLIBS)
 

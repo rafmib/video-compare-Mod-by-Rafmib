@@ -140,6 +140,7 @@ SettingsSnapshot defaults_snapshot() {
     snapshot.set(d.id, d.default_value);
   }
   add_about_texts(snapshot);
+  set_explorer_registration_snapshot(&snapshot, "none", "");
   return snapshot;
 }
 
@@ -175,6 +176,12 @@ SettingsSnapshot varied_snapshot() {
   snapshot.set(SettingId::WaveformWindow, "on");
   // On-demand history is saved on, so Auto-loop is greyed with its reason.
   snapshot.set_disabled(SettingId::AutoLoop, "Not available with 'Rebuild history on demand' (Performance tab)");
+  // Explorer menu: registered, entries at top level, one entry and two file types changed.
+  set_explorer_registration_snapshot(&snapshot, "registered", "");
+  snapshot.set(SettingId::ExplorerPlacement, "top");
+  snapshot.set(SettingId::ExplorerEntryCompareWith, "off");
+  snapshot.set(SettingId::ExplorerExtTs, "off");
+  snapshot.set(SettingId::ExplorerExtAvi, "on");
   return snapshot;
 }
 
@@ -574,6 +581,96 @@ void test_restart_settings_and_about() {
   check(dialog.take_changes().empty(), "Reset this tab gives no change on the About tab");
 }
 
+// The Windows integration tab: status row, entry switches, placement, file type chips and the preview.
+void test_windows_tab() {
+  Canvas canvas(1280, 720);
+  SettingsDialog dialog(canvas.renderer, bundled_font());
+  dialog.set_scale(1.0F);
+  dialog.open();
+  dialog.select_tab(SettingsTab::Windows);
+  SDL_Rect rect{};
+  SDL_Rect unregister_rect{};
+
+#ifdef _WIN32
+  // Not registered: only the Register button is shown.
+  SettingsSnapshot snapshot = defaults_snapshot();
+  dialog.set_snapshot(snapshot);
+  check(dialog.max_scroll() == 0, "the Windows integration tab fits without scrolling");
+  check(dialog.control_rect(SettingId::ExplorerRegister, 0, &rect), "the Register button is shown when not registered");
+  check(!dialog.control_rect(SettingId::ExplorerUnregister, 0, &unregister_rect), "no Unregister button when not registered");
+  click(dialog, rect);
+  std::vector<SettingChange> changes = dialog.take_changes();
+  check(changes.size() == 1 && changes[0].id == SettingId::ExplorerRegister && changes[0].key.empty() && !changes[0].reset, "Register gives an action with no key");
+  check(is_action_setting(SettingId::ExplorerRegister) && is_action_setting(SettingId::ExplorerUnregister), "the registration buttons are actions");
+
+  // Registered: Re-register and Unregister side by side.
+  set_explorer_registration_snapshot(&snapshot, "registered", "");
+  dialog.set_snapshot(snapshot);
+  check(dialog.control_rect(SettingId::ExplorerRegister, 0, &rect) && dialog.control_rect(SettingId::ExplorerUnregister, 0, &unregister_rect), "both buttons are shown when registered");
+  check(rect.x + rect.w < unregister_rect.x && rect.y == unregister_rect.y, "the two buttons sit side by side");
+  click(dialog, unregister_rect);
+  changes = dialog.take_changes();
+  check(changes.size() == 1 && changes[0].id == SettingId::ExplorerUnregister, "Unregister gives its own action");
+  set_explorer_registration_snapshot(&snapshot, "other", "D:/Some folder/with a long name/video-compare/video-compare-shell.exe");
+  dialog.set_snapshot(snapshot);
+  check(dialog.max_scroll() == 0, "the tab fits with the path of another copy");
+
+  // Entry switches, placement and file type chips: changes without a key (lists) and the placement key.
+  check(dialog.control_rect(SettingId::ExplorerEntryCompare, 0, &rect), "the Compare selected videos switch is shown");
+  click(dialog, rect);
+  changes = dialog.take_changes();
+  check(changes.size() == 1 && changes[0].id == SettingId::ExplorerEntryCompare && changes[0].key.empty() && changes[0].value == "off" && !changes[0].reset, "clicking the Compare switch (on) gives off");
+  check(is_explorer_list_setting(SettingId::ExplorerEntryCompare) && is_explorer_list_setting(SettingId::ExplorerExtY4m) && !is_explorer_list_setting(SettingId::ExplorerPlacement) && !is_explorer_list_setting(SettingId::DisplayMode), "which settings are stored as lists");
+  snapshot.set(SettingId::ExplorerEntryLeftRef, "off");
+  dialog.set_snapshot(snapshot);
+  check(dialog.control_rect(SettingId::ExplorerEntryLeftRef, 0, &rect), "the left reference switch is shown");
+  click(dialog, rect);
+  changes = dialog.take_changes();
+  check(changes.size() == 1 && changes[0].id == SettingId::ExplorerEntryLeftRef && changes[0].value == "on", "clicking the left reference switch (off) gives on");
+
+  check(dialog.control_rect(SettingId::ExplorerPlacement, 0, &rect), "Top level is shown");
+  click(dialog, rect);
+  changes = dialog.take_changes();
+  check(changes.size() == 1 && changes[0].key == "explorer-placement" && changes[0].value == "top", "clicking Top level gives explorer-placement = top");
+  check(dialog.control_rect(SettingId::ExplorerPlacement, 1, &rect), "the submenu choice is shown");
+
+  check(dialog.control_rect(SettingId::ExplorerExtMkv, 0, &rect), "the .mkv chip is shown");
+  click(dialog, rect);
+  changes = dialog.take_changes();
+  check(changes.size() == 1 && changes[0].id == SettingId::ExplorerExtMkv && changes[0].value == "off", "clicking the .mkv chip (on) gives off");
+  check(dialog.control_rect(SettingId::ExplorerExtY4m, 0, &rect), "the .y4m chip is shown");
+  click(dialog, rect);
+  changes = dialog.take_changes();
+  check(changes.size() == 1 && changes[0].id == SettingId::ExplorerExtY4m && changes[0].value == "on", "clicking the .y4m chip (off) gives on");
+  for (int i = 0; i < 10; ++i) {
+    check(dialog.control_rect(static_cast<SettingId>(static_cast<int>(SettingId::ExplorerExtMkv) + i), 0, &rect), "every file type chip is shown (" + std::to_string(i) + ")");
+  }
+
+  // Reset this tab: one reset for each of the 3 entries, the placement and the 10 file types; the buttons are not settings.
+  click(dialog, dialog.reset_button_rect());
+  changes = dialog.take_changes();
+  check(changes.size() == 14, "Reset this tab on Windows integration gives 14 resets (got " + std::to_string(changes.size()) + ")");
+  bool all_reset = true;
+  bool placement_reset = false;
+  for (const SettingChange& c : changes) {
+    all_reset = all_reset && c.reset;
+    placement_reset = placement_reset || (c.id == SettingId::ExplorerPlacement && c.key == "explorer-placement" && c.value == "submenu");
+  }
+  check(all_reset && placement_reset, "the resets carry the default values");
+
+  // The Explorer entries have no Live or Restart badge.
+  for (const SettingDescriptor& d : settings_descriptors()) {
+    if (d.tab == SettingsTab::Windows) {
+      check(d.no_badge, "no badge on the Windows integration tab");
+    }
+  }
+#else
+  dialog.set_snapshot(defaults_snapshot());
+  check(!dialog.control_rect(SettingId::ExplorerRegister, 0, &rect), "no Explorer controls outside Windows");
+  check(dialog.max_scroll() == 0, "the note fits");
+#endif
+}
+
 void test_closing() {
   Canvas canvas(1280, 720);
   SettingsDialog dialog(canvas.renderer, bundled_font());
@@ -730,6 +827,21 @@ void render_with_font(const FontCase& font_case, const std::string& png_dir) {
         }
       }
     }
+    // The Windows integration tab in its other looks: not registered with the defaults, and registered for another copy in submenu placement.
+    for (int look = 0; look < 2; ++look) {
+      SettingsSnapshot snapshot = defaults_snapshot();
+      if (look == 1) {
+        set_explorer_registration_snapshot(&snapshot, "other", "D:/Some folder/with a long name/video-compare/video-compare-shell.exe");
+        snapshot.set(SettingId::ExplorerEntryCompareWith, "off");
+      }
+      dialog.select_tab(SettingsTab::Windows);
+      paint_background(canvas);
+      dialog.render(snapshot);
+      check(dialog.max_scroll() == 0 || config.h < 700, std::string("the Windows integration tab fits (") + (look == 0 ? "not registered" : "other copy") + "): " + label);
+      if (!png_dir.empty()) {
+        check(write_png(canvas, png_dir + "/" + font_case.name + "_" + config.name + (look == 0 ? "_5_windows_none.png" : "_5_windows_other.png")), "write windows png");
+      }
+    }
     // Hover look: pointer over a choice and over a tab.
     dialog.select_tab(SettingsTab::Display);
     SDL_Rect rect{};
@@ -817,6 +929,7 @@ int main(int argc, char** argv) {
 
   test_hit_testing();
   test_restart_settings_and_about();
+  test_windows_tab();
   test_closing();
   test_scrolling();
   test_rendering(png_dir);
