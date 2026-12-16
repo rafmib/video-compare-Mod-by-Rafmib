@@ -137,6 +137,25 @@ void add_about_texts(SettingsSnapshot& snapshot) {
   snapshot.set_hint(SettingId::AboutSettingsFolder, "D:/Settings/Roaming/video-compare/settings.ini");
 }
 
+// What Display::fill_update_snapshot gives the UPDATES rows when an update is waiting.
+void add_available_update(SettingsSnapshot& snapshot) {
+  snapshot.set_label(SettingId::AboutUpdateCheck, "Update available: 20261201-mod.1");
+  snapshot.set_status(SettingId::AboutUpdateCheck, "warn");
+  snapshot.set_hint(SettingId::AboutUpdateCheck, "Current version 20261123-mod.1. Download: 21.4 MB (with the FFmpeg libraries)\nAdds an updater, a file picker and the Update chip.\nFixes the Explorer menu order.\nSeveral smaller fixes.");
+  snapshot.set_button(SettingId::AboutUpdateCheck, "Check now");
+  snapshot.set_button(SettingId::AboutUpdateInstall, "Install");
+}
+
+// A copy that cannot update: no buttons, the automatic check greyed.
+void add_inactive_update(SettingsSnapshot& snapshot) {
+  snapshot.set_label(SettingId::AboutUpdateCheck, "Updates are not available for this copy");
+  snapshot.set_status(SettingId::AboutUpdateCheck, "off");
+  snapshot.set_hint(SettingId::AboutUpdateCheck, "No installed.txt or portable.txt next to the program.");
+  snapshot.set_button(SettingId::AboutUpdateCheck, "");
+  snapshot.set_button(SettingId::AboutUpdateInstall, "");
+  snapshot.set_disabled(SettingId::UpdateAuto, "Updates are not available for this copy");
+}
+
 SettingsSnapshot defaults_snapshot() {
   SettingsSnapshot snapshot;
   for (const SettingDescriptor& d : settings_descriptors()) {
@@ -191,6 +210,7 @@ SettingsSnapshot varied_snapshot() {
   snapshot.set(SettingId::ExplorerEntryCompareWith, "off");
   snapshot.set(SettingId::ExplorerExtTs, "off");
   snapshot.set(SettingId::ExplorerExtAvi, "on");
+  add_available_update(snapshot);
   return snapshot;
 }
 
@@ -638,6 +658,45 @@ void test_restart_settings_and_about() {
 #else
   check(!dialog.control_rect(SettingId::AboutSettingsFolder, 0, &rect), "there is no Open folder button outside Windows");
 #endif
+
+  // UPDATES rows: the toggle gives its key, Check now and Install give actions, an inactive copy has no buttons.
+  {
+    SettingsSnapshot snapshot = defaults_snapshot();
+    add_available_update(snapshot);
+    dialog.set_snapshot(snapshot);
+    check(dialog.max_scroll() == 0, "the About tab still fits with an update waiting");
+    check(is_action_setting(SettingId::AboutUpdateCheck) && is_action_setting(SettingId::AboutUpdateInstall) && !is_action_setting(SettingId::UpdateAuto), "the update buttons are actions, the automatic check is a switch");
+    check(dialog.control_rect(SettingId::AboutUpdateCheck, 0, &rect), "the Check now button is shown");
+    click(dialog, rect);
+    changes = dialog.take_changes();
+    check(changes.size() == 1 && changes[0].id == SettingId::AboutUpdateCheck && changes[0].key.empty(), "Check now gives an action with no key");
+    check(dialog.control_rect(SettingId::AboutUpdateInstall, 0, &rect), "the Install button is shown");
+    click(dialog, rect);
+    changes = dialog.take_changes();
+    check(changes.size() == 1 && changes[0].id == SettingId::AboutUpdateInstall && changes[0].key.empty(), "Install gives an action with no key");
+    check(dialog.control_rect(SettingId::UpdateAuto, 0, &rect), "the automatic check switch is shown");
+    click(dialog, rect);
+    changes = dialog.take_changes();
+    check(changes.size() == 1 && changes[0].id == SettingId::UpdateAuto && changes[0].key == "check-updates" && changes[0].value == "off", "the switch turns check-updates off");
+
+    SettingsSnapshot idle = defaults_snapshot();
+    snapshot = idle;
+    snapshot.set_button(SettingId::AboutUpdateCheck, "Check now");
+    snapshot.set_button(SettingId::AboutUpdateInstall, "");
+    dialog.set_snapshot(snapshot);
+    check(dialog.control_rect(SettingId::AboutUpdateCheck, 0, &rect), "Check now is shown with nothing to install");
+    check(!dialog.control_rect(SettingId::AboutUpdateInstall, 0, &rect), "there is no Install button with nothing to install");
+
+    SettingsSnapshot inactive = defaults_snapshot();
+    add_inactive_update(inactive);
+    dialog.set_snapshot(inactive);
+    check(!dialog.control_rect(SettingId::AboutUpdateCheck, 0, &rect) && !dialog.control_rect(SettingId::AboutUpdateInstall, 0, &rect), "an inactive copy has no update buttons");
+    if (dialog.control_rect(SettingId::UpdateAuto, 0, &rect)) {
+      click(dialog, rect);
+      check(dialog.take_changes().empty(), "the greyed automatic check ignores clicks");
+    }
+    dialog.set_snapshot(defaults_snapshot());
+  }
 
   // Reset all needs a second click, right after the first; anything else in between cancels it.
   SDL_Rect reset_all{};

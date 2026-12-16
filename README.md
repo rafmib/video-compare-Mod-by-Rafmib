@@ -34,6 +34,8 @@ This is a fork of [pixop/video-compare](https://github.com/pixop/video-compare) 
   10 bits per component, automatic crop, frame buffer size and on-demand history, hardware decoding, scope windows),
   and an About tab with the version, a copy button, the settings folder, an export of the saved settings as an options
   file and a "Reset all". Everything is saved to a settings file that is read at start (`--no-settings-file` ignores it);
+- a built-in updater for the installed and portable Windows copies (see [Updating](#updating)), and a file picker when
+  the program is started without files (see [Starting without files](#starting-without-files-windows));
 - selectable application icons (`--app-icon`) and a choice of interface font (`--font`);
 - automatic crop detection for mismatched or letterboxed inputs (`--auto-crop`);
 - `--frame-buffer-on-demand` and other measured performance work (threaded conversion, upload and text caches,
@@ -73,8 +75,58 @@ The standard formula is somewhat minimal, while `ffmpeg-full` adds broader codec
 
 ### Pre-compiled Windows 10 binaries
 
-Pre-built Windows 10 x86 64-bit releases of this mod are available from the [releases page](../../releases).
-Download and extract the .zip-archive on your system, then run `video-compare.exe` from a command prompt.
+Pre-built Windows 10 x86 64-bit releases of this mod are available from the [releases page](../../releases). Each release has
+three ways to get the program:
+
+- **Setup program** (`video-compare-<version>-win64-setup.exe`): installs for the current user only, without administrator
+  rights, into `%LOCALAPPDATA%\Programs\video-compare`, with a Start menu shortcut and an optional desktop shortcut, and
+  an entry in Windows' list of installed apps. The uninstaller also removes the Explorer menu entries and asks whether to
+  delete the settings.
+- **Portable archive** (`video-compare-<version>-win64-portable.zip`): extract it anywhere you can write to (a folder
+  of your own, a USB stick). The `portable.txt` file in the archive marks the copy as portable; nothing is written
+  outside the folder except the settings file in `%APPDATA%\video-compare` (use `--no-settings-file` to avoid that).
+- **Packages for the updater** (`...-win64-app.zip` and `...-ffmpeg-<version>-win64.zip`, plus `update.json`): these are
+  what the built-in updater downloads; you do not need them by hand. The app package has the program and its licences
+  without the FFmpeg, SDL2 and SDL2_ttf libraries; the FFmpeg package has those libraries.
+
+A copy that was only extracted from a zip other than the portable archive, or built from source, has neither marker file
+and never updates itself.
+
+The setup program, the portable archive and the packages are not code-signed, so Windows SmartScreen may warn about the
+setup program the first time. `licenses\FFMPEG-SOURCE.txt` in every package says where the source of the bundled FFmpeg
+build comes from.
+
+#### Starting without files (Windows)
+
+Start `video-compare-shell.exe` (this is what the Start menu and desktop shortcuts of the setup program run) without any
+file and it opens a file dialog where you select two or more videos with Ctrl or Shift: the first selected file (in
+natural name order) is the left video and the others are right videos, and `video-compare.exe` starts with them. Cancelling the dialog does
+nothing. Selecting only one file shows a short message, because a comparison needs at least two. Starting
+`video-compare.exe` yourself from a command prompt works as before.
+
+#### Updating
+
+The setup program and the portable archive put a marker file (`installed.txt` or `portable.txt`) next to the program. Only a
+copy with a marker, in a folder the current user can write to, takes part in updates. The built-in updater is opt-out and
+never installs anything by itself:
+
+- once a day (and on **Check now**) the program asks GitHub's release API for the latest release of this repository over
+  HTTPS, in a background thread. Nothing else is downloaded or sent, and the program works the same when the
+  check fails or there is no network. Turn the daily check off with **Check for updates automatically** in
+  Settings, About tab (`check-updates = off` in the settings file); **Check now** still works. With
+  `--no-settings-file` there is no daily check, because the time of the last check cannot be saved.
+- when a newer version exists, an **Update available** chip appears in the transport bar and the About tab shows the
+  new version, the release notes and an **Install** button.
+- **Install** starts `video-compare-update.exe`, a small separate program next to `video-compare.exe`, and closes the
+  window. The helper downloads the application package (and the FFmpeg package only when the FFmpeg version changed),
+  checks the SHA-256 of every download against the value in the release's `update.json`, unpacks into an
+  `update-staging` folder next to the program, then swaps the files: each old file is renamed to `<name>.old`, the new one
+  moved in, and everything is put back if any step fails. It then starts `video-compare.exe` again with the same
+  arguments. The `.old` files are deleted at the next start. If a check or a download fails, the installed copy is left
+  untouched.
+
+The updater does not run any other program, writes nothing to the registry and uses no administrator rights. The
+update packages are unpacked with [miniz](https://github.com/richgel999/miniz) (MIT licence).
 
 ### Compile from source
 
@@ -522,6 +574,8 @@ Third-party parts (see [licenses/THIRD-PARTY-NOTICES.txt](licenses/THIRD-PARTY-N
 - [FFmpeg](https://github.com/FFmpeg/FFmpeg) (decoding, filters, scaling), [SDL2](https://github.com/libsdl-org/SDL)
   and [SDL2_ttf](https://github.com/libsdl-org/SDL_ttf);
 - [stb](https://github.com/nothings/stb) (`stb_image_write.h`);
+- [miniz](https://github.com/richgel999/miniz) (MIT licence, `third_party/miniz.c`): unpacks the update packages in
+  `video-compare-update.exe`;
 - the embedded fonts Source Code Pro (SIL Open Font License 1.1) and Inter (SIL Open Font License 1.1,
   [licenses/LICENSE-Inter-OFL-1.1.txt](licenses/LICENSE-Inter-OFL-1.1.txt));
 - the Mobius tone curve, after the `tonemap` filter of FFmpeg (`vf_tonemap`), and the BT.2390 EETF, after

@@ -59,7 +59,8 @@ ifneq ($(filter MINGW% Windows_NT,$(shell uname)),)
   res_obj = src/video_compare_res.o
   # SHGetKnownFolderPath (settings_store.cpp, font_selection.cpp): shell32, ole32 (CoTaskMemFree) and uuid (FOLDERID_*);
   # GetOpenFileNameW (the font picker in font_selection.cpp): comdlg32.
-  LDLIBS += -lshell32 -lole32 -luuid -lcomdlg32
+  # WinHTTP (http_get.cpp): the update check.
+  LDLIBS += -lshell32 -lole32 -luuid -lcomdlg32 -lwinhttp
 endif
 
 CXXFLAGS += $(EXTRA_CXXFLAGS)
@@ -112,11 +113,37 @@ ifneq ($(filter %/explorer_gather.o %/shell_launcher.o,$(obj)),)
 $(error explorer_gather.cpp and shell_launcher.cpp belong to video-compare-shell.exe only)
 endif
 
-all: $(target) $(launcher_target)
+# video-compare-update.exe (Windows only): the APPLY step of the built-in updater (download, SHA-256 check, unzip with miniz, replace the files,
+# restart). It has its own sources in src/updater/ (not in src/*.cpp), so none of its code reaches video-compare.exe, and video-compare.exe
+# keeps only the update CHECK (src/update_check.cpp). It shares src/http_get.cpp with the check. No SDL, no FFmpeg.
+updater_target =
+ifneq ($(filter MINGW% Windows_NT,$(shell uname)),)
+  updater_target = video-compare-update$(EXE)
+endif
+updater_obj = src/updater/update_main.o src/updater/update_apply.o src/updater/sha256.o src/updater/zip_extract.o src/http_get.o third_party/miniz.o
+# The objects the unit test of the apply step links (everything but the program's own main).
+updater_lib_obj = $(filter-out src/updater/update_main.o,$(updater_obj))
+MINIZ_CC ?= $(subst g++,gcc,$(CXX))
+
+# Nothing of the apply step may be linked into video-compare.exe.
+ifneq ($(filter src/updater/% third_party/miniz.o,$(obj)),)
+$(error the update helper's sources belong to video-compare-update.exe only)
+endif
+
+all: $(target) $(launcher_target) $(updater_target)
 
 ifneq ($(launcher_target),)
 $(launcher_target): $(launcher_obj)
 	$(CXX) $(CXXFLAGS) -municode -mwindows -static -o $@ $^ -lshell32 -lole32 -luuid -lcomdlg32 -luser32
+endif
+
+ifneq ($(updater_target),)
+$(updater_target): $(updater_obj)
+	$(CXX) $(CXXFLAGS) -municode -mwindows -static -o $@ $^ -lwinhttp -lcomctl32 -luser32 -lshell32
+
+# miniz is C; it is compiled as such, without warnings (third-party code).
+third_party/miniz.o: third_party/miniz.c third_party/miniz.h
+	$(MINIZ_CC) -O2 -w -Ithird_party -c -o $@ $<
 endif
 
 $(target): $(obj) $(res_obj)
@@ -127,7 +154,7 @@ src/video_compare_res.o: src/video_compare.rc assets/icons/video-compare-loupe.i
 	assets/icons/video-compare-pixels.ico assets/icons/video-compare-diagonal.ico
 	$(WINDRES) $< -O coff -o $@
 
--include $(dep) $(launcher_obj:.o=.d)
+-include $(dep) $(launcher_obj:.o=.d) $(filter %.d,$(updater_obj:.o=.d))
 
 %.d: %.cpp
 	@$(CXX) $(CXXFLAGS) $< -MM -MT $(@:.d=.o) >$@
@@ -136,13 +163,13 @@ include tests/tests.mk
 
 # After a build: video-compare.exe has the registry code and no gathering, video-compare-shell.exe the opposite.
 .PHONY: check-exe-split
-check-exe-split: $(target) $(launcher_target)
-	sh tests/check_exe_split.sh $(target) $(launcher_target)
+check-exe-split: $(target) $(launcher_target) $(updater_target)
+	sh tests/check_exe_split.sh $(target) $(launcher_target) $(updater_target)
 
 .PHONY: clean
 clean:
 	# Also remove root-level objects/deps left by the pre-src/ layout.
-	$(RM) $(obj) $(launcher_obj) $(res_obj) $(target) $(launcher_target) $(dep) $(launcher_obj:.o=.d) $(test_artifacts) $(notdir $(obj)) $(notdir $(dep))
+	$(RM) $(obj) $(launcher_obj) $(res_obj) $(target) $(launcher_target) $(updater_obj) $(updater_target) $(updater_obj:.o=.d) $(dep) $(launcher_obj:.o=.d) $(test_artifacts) $(notdir $(obj)) $(notdir $(dep))
 
 install: $(target)
 	install -s $(target) $(BINDIR)

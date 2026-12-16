@@ -47,6 +47,9 @@ enum class SettingId {
   WaveformWindow,
   // Actions of the About tab: buttons, not settings (they have no key)
   AboutCopyVersion,
+  UpdateAuto,          // toggle: check for updates automatically (key check-updates, on by default)
+  AboutUpdateCheck,    // the update row: its text and status dot come from the snapshot; buttons Check now and Install
+  AboutUpdateInstall,
   AboutSettingsFolder,
   AboutExport,
   AboutResetAll,

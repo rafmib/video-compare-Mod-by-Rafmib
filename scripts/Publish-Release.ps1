@@ -7,11 +7,11 @@
     1. reads the release version from src/version.cpp (VersionInfo::mod_version, "<upstream date>-mod.<n>"),
     2. checks the git tree (clean, HEAD tagged) and that OutDir is new or empty,
     3. builds with the normal make command (skip with -NoBuild; -ExeDir takes the executables from another folder),
-    4. strips copies of video-compare.exe and video-compare-shell.exe into a staging folder and scans them with scripts\Check-Defender.ps1
+    4. strips copies of video-compare.exe, video-compare-shell.exe and video-compare-update.exe into a staging folder and scans them with scripts\Check-Defender.ps1
        (a flagged file aborts the script; nothing is ever excluded from Defender),
     5. finds the DLLs the executables need (objdump -p, transitively) in the FFmpeg, SDL2 and SDL2_ttf folders of the repository,
     6. writes into OutDir:
-         video-compare-<version>-win64-app.zip        the two executables, LICENSE.md, README.md, licenses\
+         video-compare-<version>-win64-app.zip        the three executables, LICENSE.md, README.md, licenses\
          video-compare-ffmpeg-<ffmpeg>-win64.zip      the FFmpeg, SDL2 and SDL2_ttf DLLs (and the FFmpeg licenses)
          video-compare-<version>-win64-portable.zip   both together plus an empty portable.txt
          video-compare-<version>-win64-setup.exe      NSIS installer (packaging\installer.nsi), scanned with Defender too
@@ -42,7 +42,7 @@
   Do not run make; use the executables already built.
 
 .PARAMETER ExeDir
-  Folder that holds video-compare.exe and video-compare-shell.exe (default: the repository root).
+  Folder that holds video-compare.exe, video-compare-shell.exe and video-compare-update.exe (default: the repository root).
 
 .PARAMETER Jobs
   Parallel jobs of make (default 16).
@@ -239,7 +239,7 @@ if (-not $NoBuild) {
 
 if ([string]::IsNullOrEmpty($ExeDir)) { $ExeDir = $RepoRoot }
 $ExeDir = (Resolve-Path -LiteralPath $ExeDir).ProviderPath
-$exeNames = @('video-compare.exe', 'video-compare-shell.exe')
+$exeNames = @('video-compare.exe', 'video-compare-shell.exe', 'video-compare-update.exe')
 foreach ($name in $exeNames) {
   if (-not (Test-Path -LiteralPath (Join-Path $ExeDir $name) -PathType Leaf)) { throw "Missing $name in $ExeDir (build first, or point -ExeDir at the folder that has it)." }
 }
@@ -311,7 +311,7 @@ try {
   $smoke.Output | Select-Object -First 3 | ForEach-Object { Write-Host $_ }
   if ($smoke.ExitCode -ne 0) { throw "The staged video-compare.exe does not start (exit code $($smoke.ExitCode)): a DLL is probably missing." }
   if (($smoke.Output -join ' ') -notmatch [regex]::Escape($Version)) {
-    Write-Warning "--version does not print $Version yet (the fork version is not wired into src\main.cpp)."
+    throw "The staged video-compare.exe prints [$($smoke.Output -join ' ')] for --version, which does not contain ${Version}: rebuild (the executable is older than src\version.cpp)."
   }
 
   # --- zip packages -----------------------------------------------------------------------------------------------------------
@@ -397,7 +397,7 @@ try {
   # --- update.json and notes ---------------------------------------------------------------------------------------------------
   Write-Step 'update.json'
   $notesText = $Notes
-  if (-not [string]::IsNullOrEmpty($Notes) -and (Test-Path -LiteralPath $Notes -PathType Leaf)) {
+  if (-not [string]::IsNullOrEmpty($Notes) -and $Notes.IndexOfAny([System.IO.Path]::GetInvalidPathChars()) -lt 0 -and (Test-Path -LiteralPath $Notes -PathType Leaf)) {
     $notesText = [System.IO.File]::ReadAllText((Resolve-Path -LiteralPath $Notes).ProviderPath, [System.Text.Encoding]::UTF8)
   }
   if ([string]::IsNullOrWhiteSpace($notesText)) { $notesText = "video-compare Mod by Rafmib $Version" }

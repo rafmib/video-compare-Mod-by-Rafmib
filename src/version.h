@@ -72,3 +72,9 @@ inline bool is_newer_version(const std::string& candidate, const std::string& cu
   int result = 0;
   return compare_versions(candidate, current, result) && result > 0;
 }
+
+// "20261123-sarajevo [Mod by Rafmib] 20261123-mod.1": the upstream version, the fork banner and the fork release version, as shown by
+// --version, the usage text, the verbose log and the About tab. (Needs version.cpp at link time, like VersionInfo itself.)
+inline std::string version_with_mod() {
+  return VersionInfo::version + " " + VersionInfo::mod + " " + VersionInfo::mod_version;
+}

@@ -74,6 +74,7 @@ struct ExplorerEnvironment {
   std::string settings_file_path;  // the left reference lives next to it
   std::function<std::string(const std::string& right_file)> pick_left_file;  // "Compare with...": the file chosen, "" when cancelled
   std::function<bool(const std::string& path)> file_exists;                  // default: the file system
+  std::function<std::vector<std::string>()> pick_videos;                      // start without files: the files chosen, empty when cancelled
   // Used by run_explorer_launcher only.
   std::function<void(const std::string& message, bool is_error)> show_message;  // a message box in the launcher
   // Starts video-compare.exe with these arguments (the other command-line arguments, then the videos, first = left) and does not wait.
@@ -86,9 +87,25 @@ constexpr const char* EXPLORER_NO_REFERENCE_MESSAGE = "Choose a left reference f
 
 ExplorerOutcome run_explorer_command(const ExplorerInvocation& invocation, const ExplorerEnvironment& environment);
 
+// ---- Start without files ----
+// video-compare-shell.exe started without an --explorer-* option (the Start menu and desktop shortcuts) asks for the videos in a file
+// dialog (several files can be selected), then compares them: natural order, the first on the left, the others on the right.
+// pick_videos (in ExplorerEnvironment) returns the files chosen, empty when the dialog was cancelled.
+
+// What the multi-select dialog returns, as the parts of its buffer: one part is the single full path of the file; with several parts
+// the first is the folder and the others are file names. Returns the full paths (folder joined with a backslash).
+std::vector<std::string> explorer_join_picker_selection(const std::vector<std::string>& parts);
+
+// Cancelled: Exit. One file: the "Select two or more videos" message. Otherwise Compare with the files in natural order.
+ExplorerOutcome run_picker_command(const ExplorerEnvironment& environment);
+
 // True when the path names an existing file (UTF-8).
 bool explorer_file_exists(const std::string& path);
 
 // The whole job of video-compare-shell.exe for one --explorer-* command: run_explorer_command, then show the message or start the
 // comparison once with every path. Returns the exit code (0, or 1 when a message was an error or the program could not be started).
 int run_explorer_launcher(const ExplorerInvocation& invocation, const ExplorerEnvironment& environment);
+
+// The same job for a start without an --explorer-* option: the file dialog, then run_picker_command's outcome. other_arguments are the
+// arguments given to the launcher; they are passed to video-compare.exe before the videos.
+int run_picker_launcher(const std::vector<std::string>& other_arguments, const ExplorerEnvironment& environment);

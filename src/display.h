@@ -23,6 +23,7 @@
 #include "scope_window.h"
 #include "settings_dialog.h"
 #include "settings_store.h"
+#include "update_check.h"
 #include "split_texture_upload_cache.h"
 #include "string_utils.h"
 #include "transport_button_art.h"
@@ -139,7 +140,8 @@ class Display {
     CycleToneExposure,
     ToggleBitDepth,
     ToggleDither,
-    CycleLoop
+    CycleLoop,
+    OpenUpdate  // the "Update available" chip: opens the About tab
   };
 
   std::string mode_to_string(const Mode& mode) const {
@@ -481,6 +483,14 @@ class Display {
   std::shared_ptr<SettingsStore> settings_store_;
   SettingsSnapshot external_settings_snapshot_;  // values owned by VideoCompare, given once per loop
   std::vector<SettingChange> pending_setting_changes_;
+  // Built-in updater (installed or portable copies on Windows only; the check runs in a background thread, the install in video-compare-update.exe).
+  std::unique_ptr<UpdateChecker> update_checker_;
+  unsigned update_seen_generation_{0};
+  void init_updater();
+  void poll_update_status();
+  void fill_update_snapshot(SettingsSnapshot* snapshot) const;
+  void start_update_check_now();
+  void install_update();
   AppIcon app_icon_{AppIcon::Split};
   // The Explorer menu status (registry reads), refreshed at most every two seconds while the Windows integration tab is shown.
   mutable ExplorerStatus explorer_status_cache_;

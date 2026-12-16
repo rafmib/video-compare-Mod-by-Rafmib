@@ -26,7 +26,7 @@ python tests/tone_reference.py gen $D/ref/in.u16
 python tests/tone_reference.py check $D/ref/in.u16 $D/ref
 
 # pipeline harness: links the application objects of the last make (all but main.o and video_compare.o)
-case "$(uname -s)" in MINGW*|MSYS*|Windows*) WINLIBS="-lshell32 -lole32 -luuid -lcomdlg32" ;; *) WINLIBS="" ;; esac  # settings_store.o and font_selection.o need them on Windows
+case "$(uname -s)" in MINGW*|MSYS*|Windows*) WINLIBS="-lshell32 -lole32 -luuid -lcomdlg32 -lwinhttp" ;; *) WINLIBS="" ;; esac  # settings_store.o, font_selection.o and the update check (http_get.o) need them on Windows
 OBJS=""
 for f in src/*.o; do case "$f" in src/main.o|src/video_compare.o) ;; *) OBJS="$OBJS $f" ;; esac; done
 g++ -O2 -std=c++14 -D__STDC_CONSTANT_MACROS -Wno-deprecated-declarations -Isrc -Ithird_party -I$FFD/include -I$SDL/include -I$SDL/include/SDL2 -I$TTF/include \

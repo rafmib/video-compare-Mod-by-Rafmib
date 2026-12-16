@@ -16,6 +16,7 @@
 video-compare
 video-compare.exe
 video-compare-shell.exe
+video-compare-update.exe
 
 # Build outputs
 build/
@@ -82,3 +83,7 @@ AGENTS.md
 docs/*.md
 docs/debug/
 docs/images/transport-control-bar-mockup.*
+
+# Licence texts of the bundled libraries are tracked although *.txt is ignored (FFMPEG-SOURCE.txt, above, stays generated)
+!licenses/LICENSE-*.txt
+!licenses/THIRD-PARTY-NOTICES.txt

@@ -7,12 +7,16 @@
 //   --explorer-compare-with-left <file> compares the file with the left reference
 //   --explorer-compare-with <file>      asks for the left video in a file dialog, then compares
 // and starts video-compare.exe (from its own folder, with CREATE_NO_WINDOW) without waiting for it. Messages are message boxes.
+// Started without any of these options (the Start menu and desktop shortcuts), it opens a file dialog (several files can be selected,
+// filtered to the video extensions of explorer_extensions.h plus All files) and starts video-compare.exe with the files chosen: the first
+// on the left, the others on the right, in natural order. One file only gives the "Select two or more videos" message; Cancel exits quietly.
 // It links neither SDL nor FFmpeg, and video-compare.exe contains none of this code.
 //
 // Test hook (for the unit and scratch tests, not for users): when the environment variable VIDEO_COMPARE_SHELL_TEST_DIR names a folder,
 // the spool folder is <dir>\spool, the mutex name is derived from the folder, the left reference sits next to <dir>\settings.ini,
 // messages are appended to <dir>\messages.txt instead of a message box ("INFO: " or "ERROR: " and the text), and the answer of the
-// file dialog of "Compare with..." is the first line of <dir>\pick.txt (missing or empty: cancelled). No dialog is ever shown then.
+// file dialog of "Compare with..." is the first line of <dir>\pick.txt (missing or empty: cancelled). The answer of the file dialog of the
+// start without files is the lines of <dir>\pick-videos.txt (one path per line; missing or empty: cancelled). No dialog is ever shown then.
 #ifndef UNICODE
 #define UNICODE
 #endif
@@ -24,6 +28,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <cstdio>
+#include <cwchar>
 #include <string>
 #include <vector>
 #include "explorer_extensions.h"
@@ -90,15 +95,40 @@ std::string first_line_of_file(const std::string& path) {
   return end == std::string::npos ? text : text.substr(0, end);
 }
 
+std::vector<std::string> lines_of_file(const std::string& path) {
+  std::vector<std::string> lines;
+  FILE* file = _wfopen(utf8_to_wide(path).c_str(), L"rb");
+  if (file == nullptr) {
+    return lines;
+  }
+  std::string text;
+  char buffer[4096];
+  size_t count = 0;
+  while ((count = std::fread(buffer, 1, sizeof(buffer), file)) > 0) {
+    text.append(buffer, count);
+  }
+  std::fclose(file);
+  size_t start = text.compare(0, 3, "\xEF\xBB\xBF") == 0 ? 3 : 0;  // a UTF-8 byte order mark
+  while (start < text.size()) {
+    size_t end = text.find_first_of("\r\n", start);
+    if (end == std::string::npos) {
+      end = text.size();
+    }
+    if (end > start) {
+      lines.push_back(text.substr(start, end - start));
+    }
+    start = end + 1;
+  }
+  return lines;
+}
+
 void show_message(const std::string& message, const bool is_error) {
   MessageBoxW(nullptr, utf8_to_wide(message).c_str(), L"video-compare", MB_OK | (is_error ? MB_ICONERROR : MB_ICONINFORMATION));
 }
 
-// "Compare with...": the file dialog for the left video.
-std::string pick_left_video(const std::string& right_file) {
-  const size_t name_start = right_file.find_last_of("/\\");
-  const std::wstring title = utf8_to_wide("Choose the left video to compare with " + (name_start == std::string::npos ? right_file : right_file.substr(name_start + 1)));
-  // Filter pairs end with a double NUL: "Video files\0*.mkv;*.mp4\0All files\0*.*\0".
+// The filter of the file dialogs: "Video files" (the extensions of the Explorer menu) and "All files". Filter pairs end with a double NUL:
+// "Video files\0*.mkv;*.mp4\0All files (*.*)\0*.*\0\0".
+std::wstring video_file_filter() {
   std::wstring filter = L"Video files";
   filter.push_back(L'\0');
   const std::vector<std::string>& extensions = explorer_all_extensions();
@@ -111,6 +141,39 @@ std::string pick_left_video(const std::string& right_file) {
   filter += L"*.*";
   filter.push_back(L'\0');
   filter.push_back(L'\0');
+  return filter;
+}
+
+// Start without files: the file dialog, several files selectable. With several files the buffer holds the folder, then each file name,
+// every one ended by a NUL; with one file it holds the full path.
+std::vector<std::string> pick_videos() {
+  const std::wstring filter = video_file_filter();
+  std::wstring buffer(1 << 17, L'\0');
+  const std::wstring title = L"Choose two or more videos to compare (the first one goes on the left)";
+  OPENFILENAMEW dialog;
+  ZeroMemory(&dialog, sizeof(dialog));
+  dialog.lStructSize = sizeof(dialog);
+  dialog.lpstrFilter = filter.c_str();
+  dialog.nFilterIndex = 1;
+  dialog.lpstrFile = &buffer[0];
+  dialog.nMaxFile = static_cast<DWORD>(buffer.size());
+  dialog.lpstrTitle = title.c_str();
+  dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_ALLOWMULTISELECT;
+  if (GetOpenFileNameW(&dialog) == 0) {
+    return std::vector<std::string>();
+  }
+  std::vector<std::string> parts;
+  for (const wchar_t* cursor = buffer.c_str(); *cursor != L'\0'; cursor += wcslen(cursor) + 1) {
+    parts.push_back(wide_to_utf8(std::wstring(cursor)));
+  }
+  return explorer_join_picker_selection(parts);
+}
+
+// "Compare with...": the file dialog for the left video.
+std::string pick_left_video(const std::string& right_file) {
+  const size_t name_start = right_file.find_last_of("/\\");
+  const std::wstring title = utf8_to_wide("Choose the left video to compare with " + (name_start == std::string::npos ? right_file : right_file.substr(name_start + 1)));
+  const std::wstring filter = video_file_filter();
   std::wstring buffer(4096, L'\0');
   OPENFILENAMEW dialog;
   ZeroMemory(&dialog, sizeof(dialog));
@@ -180,6 +243,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
   environment.show_message = show_message;
   environment.pick_left_file = pick_left_video;
   environment.start_compare = start_video_compare;
+  environment.pick_videos = pick_videos;
 
   const std::string test_dir = wide_to_utf8(environment_variable(TEST_DIR_VARIABLE));
   if (!test_dir.empty()) {
@@ -189,12 +253,14 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     environment.settings_file_path = base + "settings.ini";
     environment.show_message = [base](const std::string& message, const bool is_error) { append_text_file(base + "messages.txt", std::string(is_error ? "ERROR: " : "INFO: ") + message + "\n"); };
     environment.pick_left_file = [base](const std::string&) { return first_line_of_file(base + "pick.txt"); };
+    environment.pick_videos = [base]() { return lines_of_file(base + "pick-videos.txt"); };
   }
 
   const ExplorerInvocation invocation = parse_explorer_invocation(args);
   if (!invocation.found) {
-    environment.show_message("video-compare-shell.exe runs the commands of the Explorer context menu (--explorer-add, --explorer-set-left, --explorer-compare-with-left and --explorer-compare-with). To compare videos, start video-compare.exe.", false);
-    return 1;
+    // No --explorer-* option: the file dialog. Every argument is passed on to video-compare.exe before the videos.
+    std::vector<std::string> other_arguments(args.begin() + (args.empty() ? 0 : 1), args.end());
+    return run_picker_launcher(other_arguments, environment);
   }
   return run_explorer_launcher(invocation, environment);
 }

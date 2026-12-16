@@ -50,6 +50,14 @@ Embedded component: stb_image_write.h
 License: MIT License
 License file: licenses/LICENSE-stb_image_write-MIT.txt
 
+miniz
+-----
+Upstream project: miniz (https://github.com/richgel999/miniz)
+Embedded component: miniz.c and miniz.h (release 3.0.2), used by the Windows
+update helper video-compare-update.exe to unpack the downloaded update packages
+License: MIT License
+License file: licenses/LICENSE-miniz-MIT.txt
+
 Embedded font software
 ----------------------
 This application also embeds the following font software in its binary.

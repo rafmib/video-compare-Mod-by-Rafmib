@@ -82,7 +82,8 @@ Section "video-compare (required)" SecMain
   FileClose $0
 
   WriteUninstaller "$INSTDIR\uninstall.exe"
-  CreateShortCut "$SMPROGRAMS\${APP_NAME}.lnk" "$INSTDIR\video-compare.exe" "" "$INSTDIR\video-compare.exe" 0
+  ; Started without files, the launcher asks for the videos in a file dialog; the icon is the one of video-compare.exe.
+  CreateShortCut "$SMPROGRAMS\${APP_NAME}.lnk" "$INSTDIR\video-compare-shell.exe" "" "$INSTDIR\video-compare.exe" 0
 
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "${APP_NAME}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
@@ -101,7 +102,7 @@ SectionEnd
 ; The "Add to the Explorer context menu" option is not offered here: the Register button of the settings dialog (Windows integration tab)
 ; writes the menu for the copy that runs, and the uninstaller below removes it.
 Section /o "Desktop shortcut" SecDesktop
-  CreateShortCut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\video-compare.exe" "" "$INSTDIR\video-compare.exe" 0
+  CreateShortCut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\video-compare-shell.exe" "" "$INSTDIR\video-compare.exe" 0
 SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN

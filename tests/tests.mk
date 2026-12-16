@@ -84,6 +84,13 @@ tests/test_explorer_gather$(EXE): TEST_LIBS = $(LDLIBS) -pthread
 # The argument quoting of the Explorer launcher (header only); the Windows build also reads it back with CommandLineToArgvW.
 tests/test_shell_launcher_args$(EXE): TEST_LIBS = $(if $(EXE),-lshell32,)
 
+
+# The updater: the portable readers (no link dependency but their own object), the check (with a fake server) and the apply step of the helper.
+tests/test_update_manifest$(EXE): src/update_manifest.o
+tests/test_update_check$(EXE): src/update_check.o src/update_manifest.o src/http_get.o
+tests/test_update_check$(EXE): TEST_LIBS = $(LDLIBS) -pthread
+tests/test_update_apply$(EXE): $(updater_lib_obj)
+tests/test_update_apply$(EXE): TEST_LIBS = $(LDLIBS)
 tests/test_transport_button_art$(EXE): src/transport_button_art.o
 tests/test_transport_button_art$(EXE): TEST_LIBS = $(LDLIBS)
 

@@ -375,8 +375,43 @@ ExplorerOutcome run_explorer_command(const ExplorerInvocation& invocation, const
   return outcome;
 }
 
-int run_explorer_launcher(const ExplorerInvocation& invocation, const ExplorerEnvironment& environment) {
-  const ExplorerOutcome outcome = run_explorer_command(invocation, environment);
+std::vector<std::string> explorer_join_picker_selection(const std::vector<std::string>& parts) {
+  if (parts.size() <= 1) {
+    return parts;
+  }
+  std::string folder = parts[0];
+  if (!folder.empty() && folder.back() != '\\' && folder.back() != '/') {
+    folder += '\\';
+  }
+  std::vector<std::string> paths;
+  for (size_t i = 1; i < parts.size(); ++i) {
+    if (!parts[i].empty()) {
+      paths.push_back(folder + parts[i]);
+    }
+  }
+  return paths;
+}
+
+ExplorerOutcome run_picker_command(const ExplorerEnvironment& environment) {
+  ExplorerOutcome outcome;
+  std::vector<std::string> paths = environment.pick_videos ? environment.pick_videos() : std::vector<std::string>();
+  if (paths.empty()) {
+    return outcome;  // cancelled: nothing to say
+  }
+  if (paths.size() < 2) {
+    outcome.kind = ExplorerOutcomeKind::Message;
+    outcome.message = EXPLORER_NEED_TWO_MESSAGE;
+    return outcome;
+  }
+  sort_paths_natural(&paths);
+  outcome.kind = ExplorerOutcomeKind::Compare;
+  outcome.videos = paths;
+  return outcome;
+}
+
+namespace {
+
+int finish_outcome(const ExplorerOutcome& outcome, const std::vector<std::string>& other_arguments, const ExplorerEnvironment& environment) {
   if (outcome.kind == ExplorerOutcomeKind::Message) {
     if (environment.show_message) {
       environment.show_message(outcome.message, outcome.is_error);
@@ -386,7 +421,7 @@ int run_explorer_launcher(const ExplorerInvocation& invocation, const ExplorerEn
   if (outcome.kind != ExplorerOutcomeKind::Compare) {
     return 0;
   }
-  std::vector<std::string> arguments = invocation.other_arguments;
+  std::vector<std::string> arguments = other_arguments;
   arguments.insert(arguments.end(), outcome.videos.begin(), outcome.videos.end());
   const std::string error = environment.start_compare ? environment.start_compare(arguments) : std::string("No program to start");
   if (!error.empty()) {
@@ -396,6 +431,16 @@ int run_explorer_launcher(const ExplorerInvocation& invocation, const ExplorerEn
     return 1;
   }
   return 0;
+}
+
+}  // namespace
+
+int run_explorer_launcher(const ExplorerInvocation& invocation, const ExplorerEnvironment& environment) {
+  return finish_outcome(run_explorer_command(invocation, environment), invocation.other_arguments, environment);
+}
+
+int run_picker_launcher(const std::vector<std::string>& other_arguments, const ExplorerEnvironment& environment) {
+  return finish_outcome(run_picker_command(environment), other_arguments, environment);
 }
 
 // ---- Gathering ----

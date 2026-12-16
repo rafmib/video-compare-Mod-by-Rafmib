@@ -33,8 +33,11 @@ New-Item -ItemType Directory -Force $bin, $work | Out-Null
 
 Copy-Item -LiteralPath (Join-Path $repo $Launcher) (Join-Path $bin 'video-compare-shell.exe')
 $env:PATH = (Split-Path -Parent (Join-Path $repo $Compiler)) + ';' + $env:PATH
-& (Join-Path $repo $Compiler) -O1 -static -o (Join-Path $bin 'video-compare.exe') (Join-Path $repo 'tests\launcher_stub_program.cpp')
-if ($LASTEXITCODE -ne 0) { throw 'cannot build the stub program' }
+function Compile-Stub {
+  & (Join-Path $repo $Compiler) -O1 -static -o (Join-Path $bin 'video-compare.exe') (Join-Path $repo 'tests\launcher_stub_program.cpp')
+  if ($LASTEXITCODE -ne 0) { throw 'cannot build the stub program' }
+}
+Compile-Stub
 
 $log = Join-Path $work 'starts.log'
 $messages = Join-Path $work 'messages.txt'
@@ -44,6 +47,7 @@ $shell = Join-Path $bin 'video-compare-shell.exe'
 
 function Start-Shell([string[]]$arguments) {
   # No -Wait: it would also wait for the program the launcher started.
+  if (@($arguments).Count -eq 0) { return Start-Process -FilePath $shell -PassThru -WindowStyle Hidden }
   Start-Process -FilePath $shell -ArgumentList $arguments -PassThru -WindowStyle Hidden
 }
 function Read-Lines([string]$path) {
@@ -105,10 +109,27 @@ Remove-Item $messages -ErrorAction SilentlyContinue
 Wait-All @(Start-Shell @('--explorer-compare-with-left', (Quote 'E:\b\R.mkv')))
 Check (@(Read-Lines $messages) -match '^ERROR: video-compare.exe was not found') 'a missing video-compare.exe is reported'
 
-# 6. Not an --explorer-* option: an information message, nothing else.
-Remove-Item $messages -ErrorAction SilentlyContinue
-Wait-All @(Start-Shell @('a.mkv', 'b.mkv'))
-Check (@(Read-Lines $messages) -match 'runs the commands of the Explorer context menu') 'started without an --explorer-* option: explains itself'
+# 6. Started without an --explorer-* option (the Start menu shortcut): the file dialog, answered here from pick-videos.txt.
+#    The stub program is back in place for these scenarios.
+Compile-Stub
+Remove-Item $messages, $log -ErrorAction SilentlyContinue
+$pickFile = Join-Path $work 'pick-videos.txt'
+Wait-All @(Start-Shell @())
+Check (-not (Test-Path $log) -and -not (Test-Path $messages)) 'no --explorer-* option, dialog cancelled (no pick-videos.txt): nothing starts, nothing is shown'
+Set-Content -LiteralPath $pickFile -Value @('D:\v\Show S01E10.mkv', 'D:\v\Show S01E2.mkv', 'D:\v\Show S01E1.mkv') -Encoding UTF8
+Wait-All @(Start-Shell @())
+$lines = @(Read-Lines $log)
+Check ($lines.Count -eq 1 -and $lines[0] -eq 'start | D:\v\Show S01E1.mkv | D:\v\Show S01E2.mkv | D:\v\Show S01E10.mkv') "no --explorer-* option, three files picked: one start, natural order, first on the left ($($lines -join ' / '))"
+Remove-Item $log -ErrorAction SilentlyContinue
+Set-Content -LiteralPath $pickFile -Value @('D:\v\only.mkv') -Encoding UTF8
+Wait-All @(Start-Shell @())
+Check (-not (Test-Path $log)) 'no --explorer-* option, one file picked: nothing starts'
+Check (@(Read-Lines $messages) -contains 'INFO: Select two or more videos, or use Set as left reference.') 'no --explorer-* option, one file picked: the "Select two or more videos" message'
+Remove-Item $messages, $pickFile -ErrorAction SilentlyContinue
+Set-Content -LiteralPath $pickFile -Value @("D:\v\caf$([char]0xE9).mkv", 'D:\v\b.mkv') -Encoding UTF8
+Wait-All @(Start-Shell @('--no-settings-file'))
+$lines = @(Read-Lines $log)
+Check ($lines.Count -eq 1 -and $lines[0] -eq 'start | --no-settings-file | D:\v\b.mkv | D:\v\caf' + [char]0xE9 + '.mkv') "an argument given to the launcher is passed on before the videos ($($lines -join ' / '))"
 
 Remove-Item Env:VIDEO_COMPARE_SHELL_TEST_DIR, Env:VIDEO_COMPARE_STUB_LOG
 Remove-Item -LiteralPath $Scratch -Recurse -Force

@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <ctime>
 #include "controls.h"
 #include "display_pixel_scale.h"
 #include "ffmpeg.h"
@@ -1175,7 +1176,7 @@ void Display::reinitialize_video_dimensions(const unsigned width, const unsigned
 void Display::print_verbose_info() {
   const auto active_font_verbose_label = [this]() -> std::string { return ui_font_display_name(font_selection_); };
 
-  std::cout << "Main program version:  " << VersionInfo::version << " " << VersionInfo::mod << std::endl;
+  std::cout << "Main program version:  " << version_with_mod() << std::endl;
   std::cout << "Video size:            " << video_width_ << "x" << video_height_ << std::endl;
   std::cout << "Video duration:        " << format_duration(duration_) << std::endl;
   std::cout << "Display mode:          " << mode_to_string(mode_) << std::endl;
@@ -2501,6 +2502,9 @@ void Display::layout_transport_chips(std::vector<TransportChip>& chips, const in
       {TransportChipCommand::None, {}, transport_status_.right_offset, false, "Current right-side time and frame offset.", false, true},
       {TransportChipCommand::CycleLoop, {}, loop_status, true, loop_tooltip, buffer_play_loop_mode_ != Loop::Off},
   };
+  if (update_checker_ != nullptr && update_checker_->status().state == UpdateState::Available) {
+    source_chips.insert(source_chips.begin(), {TransportChipCommand::OpenUpdate, {}, "Update available", true, "A new version of video-compare is available\nClick to see what is new and install it (About tab)", true});
+  }
   if (frame_rate_mismatch) {
     source_chips.insert(source_chips.begin() + 2,
                         {TransportChipCommand::None,
@@ -3221,6 +3225,9 @@ bool Display::handle_transport_chip_command(const TransportChipCommand command, 
       return true;
     case TransportChipCommand::CycleLoop:
       return handle_transport_command(TransportCommand::CycleLoop);
+    case TransportChipCommand::OpenUpdate:
+      open_settings_dialog(SettingsTab::About, false);
+      return true;
     case TransportChipCommand::None:
     default:
       break;
@@ -4274,6 +4281,7 @@ bool Display::possibly_refresh(const AVFrame* left_frame, const AVFrame* right_f
   PerfScopedTimer refresh_timer("display.possibly_refresh_us");
   RefreshSectionClock refresh_sections;
   clear_temporary_text_textures();
+  poll_update_status();
   maybe_auto_switch_right_video();
 
   const std::string left_frame_key = FrameMetadata::require_key(left_frame);
@@ -6078,6 +6086,7 @@ void Display::set_fps_pinned(const bool pinned) {
 
 void Display::set_settings_store(std::shared_ptr<SettingsStore> store) {
   settings_store_ = std::move(store);
+  init_updater();
 }
 
 void Display::remember_window_size_for_next_start() {
@@ -6254,6 +6263,7 @@ SettingsSnapshot Display::build_settings_snapshot() const {
   }
 
   // About tab texts.
+  fill_update_snapshot(&snapshot);
   const std::vector<std::string> about = about_lines();
   snapshot.set_label(SettingId::AboutCopyVersion, about.empty() ? std::string("video-compare") : about.front());
   std::string details;
@@ -6308,13 +6318,163 @@ std::string Display::saved_setting_value(const SettingDescriptor& descriptor) co
 
 std::vector<std::string> Display::about_lines() const {
   std::vector<std::string> lines;
-  lines.push_back("video-compare " + VersionInfo::version + " " + VersionInfo::mod);
+  lines.push_back("video-compare " + version_with_mod());
   lines.push_back(std::string("FFmpeg ") + av_version_info());
   SDL_version sdl_version;
   SDL_GetVersion(&sdl_version);
   const SDL_version* ttf_version = TTF_Linked_Version();
   lines.push_back(string_sprintf("SDL %u.%u.%u, SDL_ttf %u.%u.%u", sdl_version.major, sdl_version.minor, sdl_version.patch, ttf_version->major, ttf_version->minor, ttf_version->patch));
   return lines;
+}
+
+// ---- Built-in updater ----
+// The check runs in a background thread of UpdateChecker; this code only reads its status once per frame, on the main thread. The install is
+// done by video-compare-update.exe, which is started when the user clicks Install in the About tab (or the chip, which opens that tab).
+
+void Display::init_updater() {
+  update_checker_.reset();
+  update_seen_generation_ = 0;
+  if (settings_store_ == nullptr) {
+    return;
+  }
+  const UpdateEnvironment environment = detect_update_environment();
+  update_checker_ = std::make_unique<UpdateChecker>(environment, VersionInfo::mod_version, av_version_info());
+  if (!environment.active) {
+    return;
+  }
+  delete_old_update_files(environment);
+  std::string value;
+  const bool enabled = !(settings_store_->get("check-updates", &value) && value == "off");
+  long long last_check = 0;
+  if (settings_store_->get("last-update-check", &value)) {
+    last_check = std::strtoll(value.c_str(), nullptr, 10);
+  }
+  // With no settings file (--no-settings-file) the time of the check cannot be remembered, so there is no automatic check.
+  if (enabled && !settings_store_->path().empty() && update_check_due(last_check, static_cast<long long>(std::time(nullptr)))) {
+    update_checker_->start_check(false);
+  }
+}
+
+void Display::poll_update_status() {
+  if (update_checker_ == nullptr) {
+    return;
+  }
+  const UpdateStatus status = update_checker_->status();
+  if (status.generation == update_seen_generation_) {
+    return;
+  }
+  update_seen_generation_ = status.generation;
+  if ((status.state == UpdateState::UpToDate || status.state == UpdateState::Available) && settings_store_ != nullptr && !settings_store_->path().empty()) {
+    settings_store_->set("last-update-check", std::to_string(status.checked_at));
+    if (!settings_store_->save()) {
+      std::cerr << "Warning: could not save the time of the update check: " << settings_store_->last_error() << std::endl;
+    }
+  }
+  switch (status.state) {
+    case UpdateState::Available:
+      notify_user("Update available: " + status.new_version + " (click Update available, or open Settings, About)");
+      break;
+    case UpdateState::UpToDate:
+      if (status.manual) {
+        notify_user("video-compare is up to date (" + VersionInfo::mod_version + ")");
+      }
+      break;
+    case UpdateState::Failed:
+      if (status.manual) {
+        notify_user("Update check failed: " + status.error);
+      } else {
+        std::cerr << "Update check failed: " << status.error << std::endl;
+      }
+      break;
+    default:
+      break;
+  }
+}
+
+void Display::start_update_check_now() {
+  if (update_checker_ == nullptr || !update_checker_->active()) {
+    notify_user("Updates are not available for this copy");
+    return;
+  }
+  update_checker_->start_check(true);
+  notify_user("Checking for updates...");
+}
+
+void Display::install_update() {
+  std::string error;
+  if (update_checker_ != nullptr && update_checker_->launch_install(&error)) {
+    notify_user("Starting the update: video-compare closes and starts again when it is done");
+    quit_ = true;
+  } else {
+    notify_user("Could not start the update: " + error);
+  }
+}
+
+void Display::fill_update_snapshot(SettingsSnapshot* snapshot) const {
+  std::string saved;
+  snapshot->set(SettingId::UpdateAuto, settings_store_ != nullptr && settings_store_->get("check-updates", &saved) && saved == "off" ? "off" : "on");
+  if (update_checker_ == nullptr || !update_checker_->active()) {
+    snapshot->set_label(SettingId::AboutUpdateCheck, "Updates are not available for this copy");
+    snapshot->set_status(SettingId::AboutUpdateCheck, "off");
+    snapshot->set_hint(SettingId::AboutUpdateCheck, update_checker_ != nullptr ? update_checker_->environment().reason : std::string("Updates are available on Windows only."));
+    snapshot->set_button(SettingId::AboutUpdateCheck, "");
+    snapshot->set_button(SettingId::AboutUpdateInstall, "");
+    snapshot->set_disabled(SettingId::UpdateAuto, "Updates are not available for this copy");
+    return;
+  }
+  const UpdateStatus status = update_checker_->status();
+  std::string checked = "Not checked yet";
+  if (status.checked_at > 0) {
+    const std::time_t when = static_cast<std::time_t>(status.checked_at);
+    char text[64];
+    if (std::strftime(text, sizeof(text), "%Y-%m-%d %H:%M", std::localtime(&when)) > 0) {
+      checked = std::string("Last check: ") + text;
+    }
+  } else if (settings_store_ != nullptr && settings_store_->get("last-update-check", &saved)) {
+    const std::time_t when = static_cast<std::time_t>(std::strtoll(saved.c_str(), nullptr, 10));
+    char text[64];
+    if (when > 0 && std::strftime(text, sizeof(text), "%Y-%m-%d %H:%M", std::localtime(&when)) > 0) {
+      checked = std::string("Last check: ") + text;
+    }
+  }
+  snapshot->set_button(SettingId::AboutUpdateCheck, "Check now");
+  snapshot->set_button(SettingId::AboutUpdateInstall, "");
+  switch (status.state) {
+    case UpdateState::Checking:
+      snapshot->set_label(SettingId::AboutUpdateCheck, "Checking for updates...");
+      snapshot->set_status(SettingId::AboutUpdateCheck, "warn");
+      snapshot->set_hint(SettingId::AboutUpdateCheck, "Current version " + VersionInfo::mod_version);
+      snapshot->set_button(SettingId::AboutUpdateCheck, "Checking...");
+      break;
+    case UpdateState::Available: {
+      snapshot->set_label(SettingId::AboutUpdateCheck, "Update available: " + status.new_version);
+      snapshot->set_status(SettingId::AboutUpdateCheck, "warn");
+      std::string hint = "Current version " + VersionInfo::mod_version + ". Download: " + string_sprintf("%.1f MB", static_cast<double>(status.download_bytes) / (1024.0 * 1024.0)) + (status.ffmpeg_changes ? " (with the FFmpeg libraries)" : "");
+      const std::string notes = summarize_release_notes(status.notes, 3, 90);
+      if (!notes.empty()) {
+        hint += "\n" + notes;
+      }
+      snapshot->set_hint(SettingId::AboutUpdateCheck, hint);
+      snapshot->set_button(SettingId::AboutUpdateInstall, "Install");
+      break;
+    }
+    case UpdateState::Failed:
+      snapshot->set_label(SettingId::AboutUpdateCheck, "Update check failed");
+      snapshot->set_status(SettingId::AboutUpdateCheck, "warn");
+      snapshot->set_hint(SettingId::AboutUpdateCheck, status.error);
+      break;
+    case UpdateState::UpToDate:
+      snapshot->set_label(SettingId::AboutUpdateCheck, "Up to date");
+      snapshot->set_status(SettingId::AboutUpdateCheck, "ok");
+      snapshot->set_hint(SettingId::AboutUpdateCheck, "Version " + VersionInfo::mod_version + ". " + checked);
+      break;
+    case UpdateState::Idle:
+    default:
+      snapshot->set_label(SettingId::AboutUpdateCheck, "Updates");
+      snapshot->set_status(SettingId::AboutUpdateCheck, "off");
+      snapshot->set_hint(SettingId::AboutUpdateCheck, "Version " + VersionInfo::mod_version + ". " + checked);
+      break;
+  }
 }
 
 bool Display::handle_settings_dialog_event(const SDL_Event& event) {
@@ -6443,6 +6603,12 @@ bool Display::handle_settings_action(SettingId id) {
     }
     case SettingId::AboutResetAll:
       return true;
+    case SettingId::AboutUpdateCheck:
+      start_update_check_now();
+      return false;
+    case SettingId::AboutUpdateInstall:
+      install_update();
+      return false;
     case SettingId::ExplorerRegister:
       register_explorer_menu();
       return false;

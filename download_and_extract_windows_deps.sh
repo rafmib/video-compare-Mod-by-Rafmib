@@ -385,6 +385,25 @@ download_ffmpeg() {
     echo "Pinned Gyan FFmpeg build ${GYAN_FFMPEG_VERSION} downloaded and verified successfully."
 }
 
+# Writes licenses/FFMPEG-SOURCE.txt for the FFmpeg tree that is already extracted in this folder (nothing is downloaded or extracted):
+# the same manifest download_ffmpeg writes, for a checkout that has the tree but not the manifest. Needs wget and network access to the
+# GitHub API (two read-only requests about the pinned Gyan release); GITHUB_TOKEN is used when set.
+write_ffmpeg_source_manifest() {
+    require_ffmpeg_deps
+
+    local archive_name extract_dir
+
+    archive_name="$(gyan_ffmpeg_archive_name)"
+    extract_dir="$(gyan_ffmpeg_extract_dir)"
+
+    if [[ ! -x "${extract_dir}/bin/ffmpeg.exe" ]]; then
+        echo "The extracted FFmpeg build ${extract_dir}/bin/ffmpeg.exe was not found; run '$0 ffmpeg' first." >&2
+        return 1
+    fi
+
+    generate_ffmpeg_source_manifest "$extract_dir" "$archive_name"
+}
+
 download_sdl_library() {
     local repo_name="$1"
     local file_name="$2"
@@ -491,6 +510,9 @@ TAG="$(trim_value "${2:-}")"
 
 main() {
     case "$ARG" in
+        ffmpeg-source)
+            write_ffmpeg_source_manifest
+            ;;
         ffmpeg)
             download_ffmpeg
             ;;
@@ -507,7 +529,7 @@ main() {
                 "$SDL2_TTF_WIN32_X64_ZIP_SHA256" "$SDL2_TTF_DEVEL_MINGW_TAR_SHA256"
             ;;
         *)
-            echo "Usage: $0 {ffmpeg|sdl2|sdl2_ttf} [release_tag]" >&2
+            echo "Usage: $0 {ffmpeg|ffmpeg-source|sdl2|sdl2_ttf} [release_tag]" >&2
             exit 1
             ;;
     esac

@@ -286,6 +286,51 @@ void test_launcher(const std::string& folder) {
   remove_file(left_reference_path(env.settings_file_path));
 }
 
+// Start without files: the file dialog is injected.
+void test_picker(const std::string& folder) {
+  LauncherRecorder recorder;
+  ExplorerEnvironment env = recording_environment(folder, &recorder);
+
+  // What the multi-select dialog returns: one part is a full path, several parts are a folder and file names.
+  check(explorer_join_picker_selection({}).empty(), "picker buffer: nothing selected gives no path");
+  check(explorer_join_picker_selection({"D:\\v\\one.mkv"}) == std::vector<std::string>({"D:\\v\\one.mkv"}), "picker buffer: one part is the full path");
+  check(explorer_join_picker_selection({"D:\\v", "a.mkv", "b.mkv"}) == std::vector<std::string>({"D:\\v\\a.mkv", "D:\\v\\b.mkv"}), "picker buffer: folder and names are joined");
+  check(explorer_join_picker_selection({"D:\\", "a.mkv", "b.mkv"}) == std::vector<std::string>({"D:\\a.mkv", "D:\\b.mkv"}), "picker buffer: a drive root keeps one backslash");
+
+  // Three files chosen in no particular order: one start, natural order, the first on the left.
+  env.pick_videos = []() { return std::vector<std::string>({"D:\\v\\Show S01E10.mkv", "D:\\v\\Show S01E2.mkv", "D:\\v\\Show S01E1.mkv"}); };
+  check_equal(run_picker_launcher({}, env), 0, "picker with three files exits with 0");
+  check(recorder.starts.size() == 1 && recorder.starts[0] == std::vector<std::string>({"D:\\v\\Show S01E1.mkv", "D:\\v\\Show S01E2.mkv", "D:\\v\\Show S01E10.mkv"}), "picker: one start, natural order, first on the left");
+  check(recorder.messages.empty(), "picker with three files shows no message");
+
+  // The arguments given to the launcher go before the videos.
+  recorder.starts.clear();
+  run_picker_launcher({"--no-settings-file"}, env);
+  check(recorder.starts.size() == 1 && recorder.starts[0].size() == 4 && recorder.starts[0][0] == "--no-settings-file", "picker: the launcher's arguments come first");
+
+  // One file only: the "Select two or more videos" message as information, nothing starts.
+  recorder.starts.clear();
+  env.pick_videos = []() { return std::vector<std::string>({"D:\\v\\only.mkv"}); };
+  check_equal(run_picker_launcher({}, env), 0, "picker with one file exits with 0");
+  check(recorder.starts.empty() && recorder.messages.size() == 1 && recorder.messages[0].first == EXPLORER_NEED_TWO_MESSAGE && !recorder.messages[0].second, "picker with one file: the message, as information, and no start");
+
+  // Cancelled: quietly, exit code 0.
+  recorder.messages.clear();
+  env.pick_videos = []() { return std::vector<std::string>(); };
+  check_equal(run_picker_launcher({}, env), 0, "picker cancelled exits with 0");
+  check(recorder.starts.empty() && recorder.messages.empty(), "picker cancelled: nothing starts and nothing is shown");
+
+  // No picker at all behaves as cancelled.
+  env.pick_videos = nullptr;
+  check_equal(run_picker_launcher({}, env), 0, "no picker exits with 0");
+
+  // The program cannot be started: an error message and exit code 1.
+  env.pick_videos = []() { return std::vector<std::string>({"D:\\a.mkv", "D:\\b.mkv"}); };
+  recorder.start_error = "video-compare.exe was not found";
+  check_equal(run_picker_launcher({}, env), 1, "picker: a failed start exits with 1");
+  check(recorder.messages.size() == 1 && recorder.messages[0].second, "picker: a failed start shows the error");
+}
+
 #ifdef _WIN32
 
 ExplorerGatherConfig test_config(const std::string& spool, const std::string& tag, const int settle_ms) {
@@ -548,6 +593,7 @@ int main(int argc, char** argv) {
   test_parse_invocation();
   test_commands(reference_folder);
   test_launcher(reference_folder);
+  test_picker(reference_folder);
 #ifdef _WIN32
   test_threads(spool);
   test_stale_files(spool);

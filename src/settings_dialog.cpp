@@ -293,6 +293,28 @@ std::vector<SettingDescriptor> build_descriptors() {
 
   // About tab: the texts of the first three rows come from the snapshot (version, libraries, settings file path).
   action(SettingId::AboutCopyVersion, "VERSION", "video-compare", "", "Copy");
+  // Updates (Windows installed or portable copies; the texts, the dot and the button texts come from the snapshot).
+  {
+    auto update_button = [&](SettingId id, const char* label) {
+      SettingDescriptor d;
+      d.id = id;
+      d.tab = SettingsTab::About;
+      d.section = "UPDATES";
+      d.label = "Updates";
+      d.kind = SettingKind::Button;
+      d.live = false;
+      d.no_badge = true;
+      d.group = "about-update";
+      d.group_label = "Updates";
+      d.group_hint = "";
+      d.button_label = label;
+      list.push_back(d);
+    };
+    update_button(SettingId::AboutUpdateCheck, "Check now");
+    update_button(SettingId::AboutUpdateInstall, "Install");
+  }
+  toggle(SettingId::UpdateAuto, SettingsTab::About, "UPDATES", "Check for updates automatically", "Once a day; nothing is downloaded until you click Install", "check-updates", "on");
+  list.back().no_badge = true;
   action(SettingId::AboutSettingsFolder, "SETTINGS FILE", "Settings file", "", NATIVE_SHELL_ACTIONS ? "Open folder" : "");
   list.back().hint_is_path = true;
   action(SettingId::AboutExport, "SETTINGS FILE", "Export as options file" "…", NATIVE_SHELL_ACTIONS ? "One option per line, for --options-file" : "Writes video-compare.opt in the current folder", "Export" "…");
@@ -309,7 +331,7 @@ bool is_session_setting(SettingId id) {
 }
 
 bool is_action_setting(SettingId id) {
-  return id == SettingId::AboutCopyVersion || id == SettingId::AboutSettingsFolder || id == SettingId::AboutExport || id == SettingId::AboutResetAll || id == SettingId::ExplorerRegister ||
+  return id == SettingId::AboutCopyVersion || id == SettingId::AboutUpdateCheck || id == SettingId::AboutUpdateInstall || id == SettingId::AboutSettingsFolder || id == SettingId::AboutExport || id == SettingId::AboutResetAll || id == SettingId::ExplorerRegister ||
          id == SettingId::ExplorerUnregister;
 }
 
@@ -1058,7 +1080,7 @@ void SettingsDialog::compute_layout() {
     if (d.label_max_width > 0) {
       item.label_area.w = std::min(item.label_area.w, px(d.label_max_width));
     }
-    if (d.id == SettingId::ExplorerRegister) {
+    if (d.id == SettingId::ExplorerRegister || d.id == SettingId::AboutUpdateCheck) {
       // The status dot sits before the label.
       const int dot = px(10);
       item.dot = {x0, 0, dot, dot};  // the vertical position is the label's, known when drawing
