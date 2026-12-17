@@ -44,6 +44,33 @@ screen, a transport bar, Explorer integration and more, listed below.
 
 ## Features
 
+### Faster and lighter
+
+The playback pipeline and the display path of upstream were reworked, and the fork's own features were tuned, with every
+change measured before and after using the program's performance log (`VIDEO_COMPARE_PERF_LOG`) and repeatable scenarios
+(`scripts/Run-PerformanceScenario.ps1`). The numbers come from those runs, mostly on 4K HEVC pairs; your gains depend on
+the content and the machine.
+
+| Area | What was measured | Before | After |
+|---|---|---|---|
+| Seeking | Wait for the pipeline to drain on a seek (polling replaced by wake-ups) | 10.7 ms | 0.1 ms |
+| Seeking | Seek drain and preview wait, several right videos | 100 % | 75 % / 73 % |
+| Auto video sync | Offset of 40 frames found from the duration hint | about 40 s (wrong offset) | 1.8 s (exact) |
+| Auto video sync | Coarse pass over the left / right video | 15.0 s / 35.1 s | 7.1 s / 16.2 s |
+| Display | Refresh while moving the split line, paused | 1.55 ms | 0.22 ms |
+| Display | Video data uploaded per refresh, paused split | 12.4 MB | 4.7 MB |
+| Display | Text textures re-created during playback | 3,740 | 777 |
+| Memory | Frame allocations during playback | 100 % | 14 % |
+| Memory | RAM during playback, two 3840x1608 HEVC 10-bit videos, with `--frame-buffer-on-demand` (smaller decode queues) | about 1.1 GB | about 0.8 GB |
+
+- Seeking is asynchronous: a preview frame shows at once while the exact frame is decoded, and the window stays
+  responsive during long seeks.
+- Auto video sync first checks the offset suggested by the two durations, then searches nearby, and only falls back to
+  the wide search when needed.
+- Pixel format conversion runs on its own threads, and only the part of the picture that changed is uploaded to the GPU.
+- `--frame-buffer-on-demand` keeps only the displayed frame pair in RAM instead of the 50-pair history (about 1.8 GB for
+  two 3840x1608 videos); the history is rebuilt when you step backward or loop.
+
 ### Split, zoom and difference views
 
 Move the mouse across the window to slide the split line between the two videos. Scroll to zoom on the pixel under the
@@ -168,8 +195,6 @@ version and its release notes. The check can be turned off there. See [Updating]
 - source frame hints for samples cut from the middle of a film: a separated token such as `F157845` in a file name
   (`movie.mkv` against `movie-sample F157845.mkv`) makes that file's first frame source frame 157845, and the comparison
   starts at the first frame both files share;
-- `--frame-buffer-on-demand` and other measured performance work (threaded conversion, upload and text caches,
-  `scripts/Run-PerformanceScenario.ps1`);
 - everything upstream offers, such as scopes (histogram, vectorscope, waveform), interactive crop, time shift, per-side
   filters, decoders and hardware acceleration, and image similarity metrics (`M`).
 
@@ -281,6 +306,23 @@ display, RPU) is ignored, so a missing tag cannot change the picture.
 and the `Expo` chip steps the exposure (`Ctrl+T` and `Ctrl+B` from the keyboard).
 
 </details>
+
+### Seek modes
+
+Seeking has two settings, in the **Playback & seek** tab of the settings dialog and on the `Seek` and `Accuracy` chips of
+the status bar (the last choice is kept for the next launch):
+
+- **Seek mode** (`--seek-mode`, `Ctrl+F4`):
+  - `responsive` (default): keeps the window responsive by reusing buffered frames when possible and by decoding only
+    the active right video when several are compared.
+  - `legacy`: upstream's original full-pipeline seek. It blocks more, but is a fallback if a source behaves oddly with
+    responsive seeking. The accuracy setting does not apply to it.
+- **Seek accuracy** (`--seek-accuracy`, `F4`), for responsive seeking:
+  - `keyframe` (default, fastest): nearby paused jumps reuse the frame buffer; longer jumps show the closest
+    synchronized keyframe (with a `Syncing...` overlay) without refining to the exact frame. Container keyframe indexes
+    are primed when available.
+  - `hybrid`: shows a fast preview after a longer seek, then refines to the exact requested frame.
+  - `exact`: waits until both sides land on the requested frame; the most precise, and the slowest.
 
 ## Configuration file
 
@@ -509,21 +551,9 @@ archive and updater packages) from a finished build. `make check` runs the unit 
 
 1. Audio playback is not supported.
 2. Keep time-shifts below a few seconds for the best experience.
-3. Seeks use responsive keyframe mode by default: nearby paused jumps can reuse the frame buffer, longer jumps snap to the fastest rough preview frame with a `Syncing...` overlay. Use `--seek-accuracy hybrid` to preview and then refine toward the exact requested frame, `--seek-accuracy exact` for frame-accurate blocking seeks, or `--seek-mode legacy` to restore the original full-pipeline blocking seek behavior.
-4. Runtime mode changes show a temporary on-screen message with the new setting. Tone mode and exposure shortcuts apply to all inputs and refresh the current position so paused comparisons update immediately.
-5. The frame buffer holds `--frame-buffer-size` (default 50) RGB frame pairs, which costs about 37 MB per pair for two 3840x1608 videos in 8-bit mode (twice that with `--10-bpc`). Use `--frame-buffer-on-demand` to keep only the displayed frame in RAM: pressing `A`, play-backward, or starting an in-buffer loop then shows `Building frame history...` for a few seconds while the history is re-decoded with an exact seek, and resuming playback or seeking releases it again. This option cannot be combined with `--auto-loop-mode`.
+3. Runtime mode changes show a temporary on-screen message with the new setting. Tone mode and exposure shortcuts apply to all inputs and refresh the current position so paused comparisons update immediately.
+4. The frame buffer holds `--frame-buffer-size` (default 50) RGB frame pairs, which costs about 37 MB per pair for two 3840x1608 videos in 8-bit mode (twice that with `--10-bpc`). Use `--frame-buffer-on-demand` to keep only the displayed frame in RAM: pressing `A`, play-backward, or starting an in-buffer loop then shows `Building frame history...` for a few seconds while the history is re-decoded with an exact seek, and resuming playback or seeking releases it again. This option cannot be combined with `--auto-loop-mode`.
    In this mode the decoded, filtered, and converted pipeline queues also default to one frame per side, and the converted-frame reuse pool is disabled, so the RAM-saving behavior applies to the whole pipeline. Set `VIDEO_COMPARE_DECODED_FRAME_QUEUE_SIZE`, `VIDEO_COMPARE_FILTERED_FRAME_QUEUE_SIZE`, `VIDEO_COMPARE_CONVERTED_FRAME_QUEUE_SIZE`, or `VIDEO_COMPARE_CONVERTED_FRAME_POOL_SIZE` when a deliberate throughput/memory trade-off is needed.
-
-### Seek modes
-
-- `responsive`: Default seek engine. It keeps the UI responsive by reusing buffered frames when possible and by
-  decoding only the active right video in multi-right comparisons.
-- `legacy`: Original full-pipeline behavior. It is more blocking, but useful as a compatibility fallback if a
-  specific source behaves oddly with responsive seeking.
-- `keyframe`: Default and fastest browsing mode. It primes container keyframe indexes when available, then snaps
-  to a rough synchronized keyframe preview near the requested movie time without refining to the exact frame.
-- `hybrid`: It shows a fast preview after longer seeks, then refines toward the exact target frame.
-- `exact`: Most precise seeking. It waits for the pipeline to land on the requested frame, which can feel slower.
 
 ## Contributing
 
