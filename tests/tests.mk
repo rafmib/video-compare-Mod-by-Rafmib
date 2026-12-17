@@ -73,6 +73,9 @@ tests/test_app_icon$(EXE): TEST_LIBS = $(LDLIBS)
 tests/test_settings_dialog$(EXE): src/settings_dialog.o src/app_icon.o src/font_selection.o
 tests/test_settings_dialog$(EXE): TEST_LIBS = $(LDLIBS)
 
+tests/test_help_panel$(EXE): src/help_panel.o src/controls.o src/font_selection.o
+tests/test_help_panel$(EXE): TEST_LIBS = $(LDLIBS)
+
 # string_utils.o (the options-file tokenizer) pulls in most of the application objects.
 tests/test_settings_store$(EXE): $(filter-out src/main.o src/video_compare.o,$(obj))
 tests/test_settings_store$(EXE): TEST_LIBS = $(LDLIBS)

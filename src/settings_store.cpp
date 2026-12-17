@@ -412,7 +412,10 @@ WindowSizeMode SettingsStore::window_size_mode() const {
       return WindowSizeMode::Last;
     }
   }
-  return get("window-fit-display", &value) && parse_switch(value) == 1 ? WindowSizeMode::Fit : WindowSizeMode::Default;
+  if (get("window-fit-display", &value)) {
+    return parse_switch(value) == 1 ? WindowSizeMode::Fit : WindowSizeMode::Default;  // a file written by an older build
+  }
+  return WindowSizeMode::Last;  // the choice was never made: remember the window, as a first run with nothing saved opens like Default
 }
 
 bool SettingsStore::last_window_size(int* width, int* height) const {
@@ -433,6 +436,39 @@ bool SettingsStore::high_dpi_enabled() const {
     }
   }
   return display_scale::kHighDpiByDefault;
+}
+
+window_position_setting::SavedPlacement SettingsStore::last_window_placement() const {
+  window_position_setting::SavedPlacement placement;
+  std::string value;
+  placement.position_known = get("last-window-position", &value) && window_position_setting::parse_position(value, &placement.x, &placement.y);
+  placement.display_known = get("last-window-display", &value) && window_position_setting::parse_display(value, &placement.display);
+  return placement;
+}
+
+bool SettingsStore::set_last_window_position(const int x, const int y, const window_position_setting::Rect& display) {
+  const window_position_setting::SavedPlacement saved = last_window_placement();
+  if (saved.position_known && saved.x == x && saved.y == y && saved.display_known && saved.display == display) {
+    return false;
+  }
+  set("last-window-position", window_position_setting::format_position(x, y));
+  set("last-window-display", window_position_setting::format_display(display));
+  return true;
+}
+
+bool SettingsStore::set_preference(const std::string& key, const std::string& value, const std::string& default_value) {
+  std::string saved;
+  const bool has_saved = get(key, &saved);
+  const std::string current = to_lower(trim(has_saved ? saved : default_value));
+  const std::string wanted = to_lower(trim(value));
+  const int current_switch = parse_switch(current);
+  const int wanted_switch = parse_switch(wanted);
+  const bool same = current_switch >= 0 && wanted_switch >= 0 ? current_switch == wanted_switch : current == wanted;
+  if (same) {
+    return false;
+  }
+  set(key, value);
+  return true;
 }
 
 bool SettingsStore::last_window_size_high_dpi() const {
@@ -521,10 +557,12 @@ std::vector<std::vector<std::string>> SettingsStore::option_groups(const std::se
 
   for (const SettingsKeySpec& spec : SETTINGS_KEYS) {
     if (std::string(spec.key) == "window-fit-display") {
-      // The window size: window-size-at-start, when it holds a known value, replaces the old window-fit-display flag.
+      // The window size: window-size-at-start, when it holds a known value, replaces the old window-fit-display flag. With neither key
+      // the choice is Last (window_size_mode()).
       std::string mode_text;
       const bool new_key = get("window-size-at-start", &mode_text) && (to_lower(trim(mode_text)) == "default" || to_lower(trim(mode_text)) == "fit" || to_lower(trim(mode_text)) == "last");
-      if (new_key) {
+      std::string flag_text;
+      if (new_key || !get("window-fit-display", &flag_text)) {
         if (skip_keys.count("window-size-at-start") == 0) {
           const WindowSizeMode mode = window_size_mode();
           int width = 0;

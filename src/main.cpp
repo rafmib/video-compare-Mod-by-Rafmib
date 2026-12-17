@@ -174,27 +174,7 @@ int64_t parse_source_start_frame_hint(const std::string& file_name) {
 }
 
 void print_controls() {
-  const auto& sections = get_control_sections();
-  for (size_t i = 0; i < sections.size(); ++i) {
-    const auto& section = sections[i];
-    std::cout << section.title << ":" << std::endl << std::endl;
-
-    for (size_t j = 0; j < section.entries.size(); ++j) {
-      const auto& entry = section.entries[j];
-      if (entry.key.empty()) {
-        print_wrapped(entry.description, 80);
-        if (j + 1 < section.entries.size()) {
-          std::cout << std::endl;
-        }
-      } else {
-        std::cout << string_sprintf(" %-16s %s", entry.key.c_str(), entry.description.c_str()) << std::endl;
-      }
-    }
-
-    if (i + 1 < sections.size()) {
-      std::cout << std::endl;
-    }
-  }
+  std::cout << format_controls_text() << std::flush;
 }
 
 void find_matching_video_filters(const std::string& search_string) {
@@ -846,6 +826,8 @@ int main(int argc, char** argv) {
     bool window_size_from_settings = false;
     bool settings_readable = false;  // the settings file was read, or does not exist yet: it may be written
     bool remember_window_size = false;
+    bool remember_preferences = false;
+    window_position_setting::SavedPlacement saved_window_placement;  // position_known only when the saved position may be used
     std::string settings_file_note;
     std::vector<std::string> settings_args;
     {
@@ -886,6 +868,12 @@ int main(int argc, char** argv) {
           skip_keys.insert("frame-buffer-on-demand");
         }
 
+        // The saved window position is used with the same choice as the saved size (Last, not overridden by -w, -W or -u), and not with an
+        // explicit display (-n). It does not depend on the units of the saved size: a position is the same in drawable and window units.
+        if (settings_store->window_size_mode() == WindowSizeMode::Last && skip_keys.count("window-size-at-start") == 0 && !probe["display-number"]) {
+          saved_window_placement = settings_store->last_window_placement();
+        }
+
         {
           // The last size is counted in drawable pixels with high-DPI mode and in window units without it: a size saved in the other
           // units than this run uses is not applied (the next quit saves the size of this run in its own units).
@@ -912,6 +900,8 @@ int main(int argc, char** argv) {
       probe_args.insert(probe_args.end(), other_args.begin(), other_args.end());
       const argagg::parser_results probe = parse_arguments(argparser, probe_args);
       remember_window_size = settings_readable && !probe["no-settings-file"] && !probe["window-size"] && !probe["window-fit-display"];
+      // Preferences changed with the keys and chips are saved as the dialog saves them, except with --no-settings-file.
+      remember_preferences = settings_readable && !probe["no-settings-file"];
     }
 
     std::vector<std::string> merged_args;
@@ -968,6 +958,8 @@ int main(int argc, char** argv) {
       config.settings_file_applied = settings_file_applied;
       config.window_size_from_settings = window_size_from_settings;
       config.remember_window_size = remember_window_size;
+      config.saved_window_placement = saved_window_placement;
+      config.remember_preferences = remember_preferences;
       config.fit_window_to_usable_bounds = args["window-fit-display"];
       if (args["high-dpi"] && args["no-high-dpi"]) {
         throw std::logic_error{"--high-dpi and --no-high-dpi cannot be used together"};

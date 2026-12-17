@@ -227,6 +227,23 @@ static int resolve_display_number(const int requested_display_number) {
   return display_scale::choose_display_number(requested_display_number, displays, display_count > 0, cursor_x, cursor_y);
 }
 
+// Bounds and usable bounds (taskbar excluded) of every connected display, in SDL's display order. Needs SDL's video subsystem.
+static void collect_display_rects(std::vector<window_position_setting::Rect>* full_bounds, std::vector<window_position_setting::Rect>* usable_bounds) {
+  const int display_count = SDL_GetNumVideoDisplays();
+  for (int i = 0; i < display_count; ++i) {
+    SDL_Rect full{0, 0, 0, 0};
+    SDL_Rect usable{0, 0, 0, 0};
+    if (SDL_GetDisplayBounds(i, &full) != 0) {
+      continue;  // a display that cannot be measured is not offered for a saved position
+    }
+    if (SDL_GetDisplayUsableBounds(i, &usable) != 0) {
+      usable = full;
+    }
+    full_bounds->push_back({full.x, full.y, full.w, full.h});
+    usable_bounds->push_back({usable.x, usable.y, usable.w, usable.h});
+  }
+}
+
 static float estimate_high_dpi_drawable_scale(const int display_number) {
 #ifdef _WIN32
   const float dpi = display_dpi(display_number);
@@ -481,6 +498,7 @@ Display::Display(const int requested_display_number,
                  const bool start_in_fullscreen,
                  const AppIcon app_icon,
                  const bool clamp_window_size_to_display,
+                 const window_position_setting::SavedPlacement& saved_placement,
                  const std::string& left_file_name,
                  const std::string& right_file_name)
     : display_number_{requested_display_number},
@@ -517,9 +535,29 @@ Display::Display(const int requested_display_number,
   }
 
   // SDL's video subsystem is up (sdl_): the display under the mouse cursor is known now.
-  const int display_number = resolve_display_number(requested_display_number);
+  // The saved window position (the "last size and position" choice) is reused when the title bar is still visible on a connected display
+  // (and that display has the bounds it had): the window opens there, on that display. Otherwise, and with -n, the display under the mouse
+  // cursor is used and the window is centred as before.
+  window_position_setting::Restore restore;
+  if (requested_display_number < 0 && saved_placement.position_known) {
+    std::vector<window_position_setting::Rect> full_bounds;
+    std::vector<window_position_setting::Rect> usable_bounds;
+    collect_display_rects(&full_bounds, &usable_bounds);
+    // The display indices of the two lists are SDL's only when every display could be measured.
+    if (static_cast<int>(full_bounds.size()) == SDL_GetNumVideoDisplays()) {
+      restore = window_position_setting::decide_restore(saved_placement, std::get<0>(window_size) > 0 ? std::get<0>(window_size) : window_position_setting::kMinVisibleWidth, full_bounds, usable_bounds);
+    }
+    if (verbose) {
+      if (restore.use) {
+        std::cout << "Saved window position " << restore.x << "," << restore.y << " is on display " << restore.display_index << "; opening there" << std::endl;
+      } else {
+        std::cout << "Saved window position " << saved_placement.x << "," << saved_placement.y << " is not on a connected display; opening on the display under the mouse cursor" << std::endl;
+      }
+    }
+  }
+  const int display_number = restore.use ? restore.display_index : resolve_display_number(requested_display_number);
   display_number_ = display_number;
-  display_chosen_by_cursor_ = requested_display_number < 0;
+  display_chosen_by_cursor_ = requested_display_number < 0 && !restore.use;
   if (ui_scale_auto_) {
     ui_scale_ = display_scale::auto_ui_scale(ui_scale_follows_display_dpi(high_dpi_allowed_), display_dpi(display_number));
   }
@@ -599,7 +637,14 @@ Display::Display(const int requested_display_number,
       window_height = window_size_for_drawable_size(requested_drawable_height, estimated_drawable_scale, MIN_WINDOW_HEIGHT);
     }
 
-    if (window_size_clamped) {
+    if (restore.use) {
+      window_x = restore.x;
+      window_y = restore.y;
+      if (window_size_clamped || !has_explicit_window_size) {
+        // The size is not the one the user left (shrunk to this display, or the automatic size of this video): keep the window inside the display.
+        window_position_setting::nudge_into_bounds(&window_x, &window_y, window_width, window_height, {bounds.x, bounds.y, bounds.w, bounds.h});
+      }
+    } else if (window_size_clamped) {
       const window_fit::WindowPosition origin = window_fit::centered_window_position({bounds.x, bounds.y, bounds.w, bounds.h}, window_width, window_height, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
       window_x = origin.x;
       window_y = origin.y;
@@ -739,10 +784,13 @@ Display::Display(const int requested_display_number,
 
   refresh_display_side_mapping();
 
-  rebuild_help_textures();
-
   if (start_in_fullscreen_) {
     set_fullscreen(true);
+    if (!clamp_window_size_to_display) {
+      // The window was not opened with the saved size and position (an explicit -u, -w or -W): what it looked like before the fullscreen
+      // is not the user's choice and must not replace the saved one at quit. The size stays for leaving fullscreen.
+      windowed_position_before_fullscreen_known_ = false;
+    }
   }
 }
 
@@ -777,7 +825,9 @@ void Display::set_app_icon(const AppIcon icon) {
 }
 
 Display::~Display() {
+  flush_pending_preferences(true);
   settings_dialog_.reset();  // its textures belong to the renderer, which is destroyed after this body
+  help_panel_.reset();
   clear_temporary_text_textures();
   clear_text_texture_cache();
 
@@ -789,10 +839,6 @@ Display::~Display() {
 
   if (message_texture_ != nullptr) {
     SDL_DestroyTexture(message_texture_);
-  }
-
-  for (auto help_texture : help_textures_) {
-    SDL_DestroyTexture(help_texture);
   }
 
   TTF_CloseFont(small_font_);
@@ -949,6 +995,9 @@ void Display::set_fullscreen(const bool fullscreen) {
 
   if (fullscreen) {
     windowed_size_before_fullscreen_ = {current_window_w, current_window_h};
+    // The position of a windowed window: what the next start reopens at when the program is closed in fullscreen.
+    SDL_GetWindowPosition(window_, &windowed_position_before_fullscreen_[0], &windowed_position_before_fullscreen_[1]);
+    windowed_position_before_fullscreen_known_ = true;
   }
 
   if (SDL_SetWindowFullscreen(window_, fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0) != 0) {
@@ -1311,7 +1360,6 @@ void Display::rebuild_font_dependent_ui() {
   rebuild_fonts();
   update_hud_text_layout();
   rebuild_side_ui_textures();
-  rebuild_help_textures();
   metadata_dirty_ = true;
 }
 
@@ -1353,64 +1401,6 @@ void Display::rebuild_side_ui_textures() {
   rebuild_side(RIGHT, format_right_file_label(left_file_name_, right_file_name_, active_right_index_ + 1));
 }
 
-void Display::rebuild_help_textures() {
-  // Rebuild all help textures because wrapping and layout depend on drawable width.
-  for (auto help_texture : help_textures_) {
-    SDL_DestroyTexture(help_texture);
-  }
-  help_textures_.clear();
-  help_total_height_ = 0;
-
-  bool primary_color = true;
-
-  // Helper to render one line and track its height for scrolling math.
-  auto add_help_texture = [&](TTF_Font* font, const std::string& text) {
-    int h;
-
-    SDL_Surface* surface = TTF_RenderUTF8_Blended_Wrapped(font, text.c_str(), primary_color ? HELP_TEXT_PRIMARY_COLOR : HELP_TEXT_ALTERNATE_COLOR, drawable_width_ - HELP_TEXT_HORIZONTAL_MARGIN * 2);
-    SDL_Texture* texture = create_texture_from_surface_counted(renderer_, surface);
-    SDL_FreeSurface(surface);
-
-    SDL_QueryTexture(texture, nullptr, nullptr, nullptr, &h);
-    help_total_height_ += h;
-
-    help_textures_.push_back(texture);
-  };
-
-  add_help_texture(small_font_, " ");
-
-  const auto& sections = get_control_sections();
-  for (size_t i = 0; i < sections.size(); ++i) {
-    const auto& section = sections[i];
-
-    // Force section headers to white, underlined, and uppercase.
-    primary_color = true;
-
-    TTF_SetFontStyle(big_font_, TTF_STYLE_BOLD | TTF_STYLE_UNDERLINE);
-    add_help_texture(big_font_, to_upper_case(section.title));
-    TTF_SetFontStyle(big_font_, TTF_STYLE_NORMAL);
-
-    // Reset so the first section item toggles to secondary color (light yellow).
-    primary_color = true;
-
-    for (size_t j = 0; j < section.entries.size(); ++j) {
-      const auto& entry = section.entries[j];
-      primary_color = !primary_color;
-
-      if (entry.key.empty()) {
-        add_help_texture(small_font_, entry.description);
-        add_help_texture(small_font_, " ");
-      } else {
-        add_help_texture(small_font_, string_sprintf(" %-16s %s", entry.key.c_str(), entry.description.c_str()));
-      }
-    }
-
-    if (i + 1 < sections.size()) {
-      add_help_texture(small_font_, " ");
-    }
-  }
-}
-
 void Display::clamp_overlay_offsets() {
   auto clamp_offset = [&](int& y_offset, const int total_height, const std::vector<SDL_Texture*>& textures) {
     const int min_offset = drawable_height_ - total_height - static_cast<int>(textures.size()) * HELP_TEXT_LINE_SPACING;
@@ -1418,7 +1408,6 @@ void Display::clamp_overlay_offsets() {
     y_offset = std::min(y_offset, 0);
   };
 
-  clamp_offset(help_y_offset_, help_total_height_, help_textures_);
   clamp_offset(metadata_y_offset_, metadata_total_height_, metadata_textures_);
 }
 
@@ -3569,24 +3558,6 @@ std::string Display::compute_psnr(const float* left_plane, const float* right_pl
   return string_sprintf("%.3f", -10.f * log10f(static_cast<float>(mse)));
 }
 
-void Display::render_help() {
-  SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
-  SDL_SetRenderDrawColor(renderer_, 0, 0, 0, BACKGROUND_ALPHA * 3 / 2);
-  SDL_RenderFillRect(renderer_, nullptr);
-
-  int y = help_y_offset_;
-
-  for (size_t i = 0; i < help_textures_.size(); i++) {
-    int w, h;
-    SDL_QueryTexture(help_textures_[i], nullptr, nullptr, &w, &h);
-
-    SDL_Rect screen_area = {HELP_TEXT_HORIZONTAL_MARGIN, y, w, h};
-    SDL_RenderCopy(renderer_, help_textures_[i], nullptr, &screen_area);
-
-    y += h + HELP_TEXT_LINE_SPACING;
-  }
-}
-
 static bool get_content_light_metadata_from_frame(const AVFrame* frame, unsigned* max_cll, unsigned* max_fall) {
   if (max_cll != nullptr) {
     *max_cll = 0;
@@ -4282,6 +4253,7 @@ bool Display::possibly_refresh(const AVFrame* left_frame, const AVFrame* right_f
   RefreshSectionClock refresh_sections;
   clear_temporary_text_textures();
   poll_update_status();
+  flush_pending_preferences(false);
   maybe_auto_switch_right_video();
 
   const std::string left_frame_key = FrameMetadata::require_key(left_frame);
@@ -4860,8 +4832,9 @@ bool Display::possibly_refresh(const AVFrame* left_frame, const AVFrame* right_f
     render_metadata_overlay();
   }
 
-  if (show_help_) {
-    render_help();
+  if (help_panel_ != nullptr && help_panel_->is_open()) {
+    help_panel_->set_scale(std::max(1.0F, font_scale_ * ui_scale_));
+    help_panel_->render();
   }
 
   if (settings_dialog_ != nullptr && settings_dialog_->is_popover_open()) {
@@ -5248,6 +5221,10 @@ void Display::handle_event(const SDL_Event& event) {
   if (handle_settings_dialog_event(event)) {
     return;
   }
+  // So is the help panel.
+  if (handle_help_panel_event(event)) {
+    return;
+  }
 
   auto update_cursor = [&]() {
     SDL_Cursor* cursor;
@@ -5276,10 +5253,16 @@ void Display::handle_event(const SDL_Event& event) {
       if (settings_dialog_ != nullptr) {
         settings_dialog_->release_textures();
       }
+      if (help_panel_ != nullptr) {
+        help_panel_->release_textures();
+      }
       break;
     case SDL_RENDER_DEVICE_RESET:
       if (settings_dialog_ != nullptr) {
         settings_dialog_->release_textures();
+      }
+      if (help_panel_ != nullptr) {
+        help_panel_->release_textures();
       }
       // SDL reports that textures must be recreated. Reuse the display's
       // existing asset builders, including the persistent HUD text cache.
@@ -5287,7 +5270,6 @@ void Display::handle_event(const SDL_Event& event) {
       clear_hud_text_caches();
       recreate_video_textures_for_current_mode();
       rebuild_side_ui_textures();
-      rebuild_help_textures();
       for (SDL_Texture* texture : metadata_textures_) {
         SDL_DestroyTexture(texture);
       }
@@ -5377,9 +5359,6 @@ void Display::handle_event(const SDL_Event& event) {
         handle_scroll(metadata_y_offset_, metadata_total_height_, metadata_textures_);
       }
 
-      if (show_help_) {
-        handle_scroll(help_y_offset_, help_total_height_, help_textures_);
-      }
       break;
     case SDL_MOUSEBUTTONDOWN:
       mouse_x_ = event_.button.x;
@@ -5508,7 +5487,7 @@ void Display::handle_event(const SDL_Event& event) {
 
       switch (keycode) {
         case SDLK_h:
-          show_help_ = !show_help_;
+          toggle_help_panel();
           break;
         case SDLK_ESCAPE:
           quit_ = true;
@@ -5973,6 +5952,7 @@ void Display::set_display_mode(const Mode mode) {
   resize_window_for_mode_switch();
 
   const std::string mode_name = mode_to_string(mode_);
+  save_runtime_preference(SettingId::DisplayMode, mode_name);
   notify_user(string_sprintf("Display mode set to '%s'", to_upper_case(mode_name).c_str()));
 }
 
@@ -5981,6 +5961,7 @@ void Display::set_bilinear_texture_filtering(const bool enabled) {
     return;
   }
   bilinear_texture_filtering_ = enabled;
+  save_runtime_preference(SettingId::TextureFiltering, enabled ? "on" : "off");
   invalidate_video_texture_upload_state();
   notify_user(string_sprintf("Video texture filter set to '%s'", bilinear_texture_filtering_ ? "BILINEAR" : "NEAREST NEIGHBOR"));
 }
@@ -5990,6 +5971,7 @@ void Display::set_fast_input_alignment(const bool enabled) {
     return;
   }
   fast_input_alignment_ = enabled;
+  save_runtime_preference(SettingId::InputAlignment, enabled ? "on" : "off");
   notify_user(string_sprintf("Input alignment resizing filter set to '%s' (takes effect for the next decoded frame)", fast_input_alignment_ ? "BILINEAR (fast)" : "BICUBIC (high-quality)"));
 }
 
@@ -6049,6 +6031,9 @@ bool Display::set_font_selection(const FontSelection& selection) {
   if (settings_dialog_ != nullptr) {
     settings_dialog_->set_font_selection(selection);
   }
+  if (help_panel_ != nullptr) {
+    help_panel_->set_font_selection(selection);
+  }
   // Fonts, text caches, transport icons and the layout follow the fonts: the forced refresh rebuilds them, as for set_ui_scale.
   handle_window_resize(true, true);
   notify_user("Interface font set to '" + ui_font_display_name(font_selection_) + "'");
@@ -6091,31 +6076,107 @@ void Display::set_settings_store(std::shared_ptr<SettingsStore> store) {
 }
 
 void Display::remember_window_size_for_next_start() {
+  flush_pending_preferences(true);
   if (!remember_window_size_ || settings_store_ == nullptr || window_ == nullptr || settings_store_->window_size_mode() != WindowSizeMode::Last) {
     return;
   }
   const Uint32 flags = SDL_GetWindowFlags(window_);
-  if ((flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED | SDL_WINDOW_MINIMIZED)) != 0 || detect_fullscreen_like_state()) {
+  if ((flags & (SDL_WINDOW_MAXIMIZED | SDL_WINDOW_MINIMIZED)) != 0) {
     return;  // not a size the user chose: keep the previous one
   }
+
+  // The window as the user left it: the windowed size and position, also when the program is closed in fullscreen (the values from before).
   int width = 0;
   int height = 0;
-  SDL_GetWindowSize(window_, &width, &height);
-  if (high_dpi_allowed_) {
-    // --window-size counts drawable pixels with --high-dpi.
-    int drawable_w = 0;
-    int drawable_h = 0;
-    query_render_output_size(drawable_w, drawable_h);
-    if (drawable_w > 0 && drawable_h > 0) {
-      width = drawable_w;
-      height = drawable_h;
+  int x = 0;
+  int y = 0;
+  if ((flags & SDL_WINDOW_FULLSCREEN) != 0 || detect_fullscreen_like_state()) {
+    if (!windowed_position_before_fullscreen_known_ || windowed_size_before_fullscreen_[0] <= 0 || windowed_size_before_fullscreen_[1] <= 0) {
+      return;  // the program started in fullscreen and never was windowed: keep the previous values
+    }
+    width = windowed_size_before_fullscreen_[0];
+    height = windowed_size_before_fullscreen_[1];
+    x = windowed_position_before_fullscreen_[0];
+    y = windowed_position_before_fullscreen_[1];
+    if (high_dpi_allowed_) {
+      // The size before fullscreen is in window units; --window-size counts drawable pixels with --high-dpi.
+      width = static_cast<int>(std::lround(static_cast<float>(width) * drawable_to_window_width_factor_));
+      height = static_cast<int>(std::lround(static_cast<float>(height) * drawable_to_window_height_factor_));
+    }
+  } else {
+    SDL_GetWindowSize(window_, &width, &height);
+    SDL_GetWindowPosition(window_, &x, &y);
+    if (high_dpi_allowed_) {
+      // --window-size counts drawable pixels with --high-dpi.
+      int drawable_w = 0;
+      int drawable_h = 0;
+      query_render_output_size(drawable_w, drawable_h);
+      if (drawable_w > 0 && drawable_h > 0) {
+        width = drawable_w;
+        height = drawable_h;
+      }
     }
   }
   if (width < window_size_setting::kMinDimension || height < window_size_setting::kMinDimension) {
     return;
   }
-  if (settings_store_->set_last_window_size(width, height, high_dpi_allowed_) && !settings_store_->save()) {
-    std::cerr << "Warning: could not save the window size: " << settings_store_->last_error() << std::endl;
+
+  // The display the window is on, to tell a later start whether the monitors are still the same.
+  window_position_setting::Rect display_rect;
+  const bool position_valid = std::abs(x) <= window_position_setting::kMaxCoordinate && std::abs(y) <= window_position_setting::kMaxCoordinate;
+  bool display_known = false;
+  if (position_valid) {
+    int display_index = SDL_GetWindowDisplayIndex(window_);
+    if ((flags & SDL_WINDOW_FULLSCREEN) == 0 && !detect_fullscreen_like_state()) {
+      // The display that holds the title bar, as at the next start (a window half on two displays reports the one with most of its area).
+      std::vector<window_position_setting::Rect> full_bounds;
+      std::vector<window_position_setting::Rect> usable_bounds;
+      collect_display_rects(&full_bounds, &usable_bounds);
+      if (static_cast<int>(full_bounds.size()) == SDL_GetNumVideoDisplays()) {
+        const int under_title = window_position_setting::visible_display_index(x, y, window_width_, usable_bounds);
+        if (under_title >= 0) {
+          display_index = under_title;
+        }
+      }
+    }
+    SDL_Rect bounds{0, 0, 0, 0};
+    if (display_index >= 0 && SDL_GetDisplayBounds(display_index, &bounds) == 0 && bounds.w > 0 && bounds.h > 0) {
+      display_rect = {bounds.x, bounds.y, bounds.w, bounds.h};
+      display_known = true;
+    }
+  }
+
+  bool changed = settings_store_->set_last_window_size(width, height, high_dpi_allowed_);
+  if (position_valid && display_known) {
+    changed = settings_store_->set_last_window_position(x, y, display_rect) || changed;
+  }
+  if (changed && !settings_store_->save()) {
+    std::cerr << "Warning: could not save the window size and position: " << settings_store_->last_error() << std::endl;
+  }
+}
+
+void Display::save_runtime_preference(const SettingId id, const std::string& value) {
+  if (!remember_preferences_ || settings_store_ == nullptr || settings_store_->path().empty() || !is_runtime_persisted_setting(id)) {
+    return;
+  }
+  const SettingDescriptor* descriptor = find_setting_descriptor(id);
+  if (descriptor == nullptr || descriptor->key.empty()) {
+    return;
+  }
+  if (settings_store_->set_preference(descriptor->key, value, descriptor->default_value)) {
+    // Written when the value stays put for a moment: a held key changes it many times a second.
+    preferences_save_pending_ = true;
+    preferences_save_due_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+  }
+}
+
+void Display::flush_pending_preferences(const bool force) {
+  if (!preferences_save_pending_ || (!force && std::chrono::steady_clock::now() < preferences_save_due_)) {
+    return;
+  }
+  preferences_save_pending_ = false;
+  if (settings_store_ != nullptr && !settings_store_->save()) {
+    notify_user("Could not save the settings: " + settings_store_->last_error());
   }
 }
 
@@ -6476,6 +6537,52 @@ void Display::fill_update_snapshot(SettingsSnapshot* snapshot) const {
       snapshot->set_hint(SettingId::AboutUpdateCheck, "Version " + VersionInfo::mod_version + ". " + checked);
       break;
   }
+}
+
+void Display::toggle_help_panel() {
+  if (help_panel_ == nullptr) {
+    help_panel_ = std::make_unique<HelpPanel>(renderer_, font_selection_);
+  }
+  if (help_panel_->is_open()) {
+    help_panel_->close();
+    return;
+  }
+  if (settings_dialog_ != nullptr) {
+    settings_dialog_->close_popover();  // the quick settings and the help do not share the screen
+  }
+  transport_timeline_dragging_ = false;
+  transport_button_pressed_ = false;
+  help_panel_->set_scale(std::max(1.0F, font_scale_ * ui_scale_));
+  help_panel_->open();
+}
+
+// The help panel is modal: while it is open it takes every mouse, wheel and key press (see HelpPanel::handle_event).
+bool Display::handle_help_panel_event(const SDL_Event& event) {
+  if (help_panel_ == nullptr || !help_panel_->wants_events()) {
+    return false;
+  }
+
+  SDL_Event local = event;
+  switch (event.type) {
+    case SDL_MOUSEMOTION:
+      mouse_x_ = event.motion.x;
+      mouse_y_ = event.motion.y;
+      local.motion.x = static_cast<Sint32>(std::lround(static_cast<float>(event.motion.x) * drawable_to_window_width_factor_));
+      local.motion.y = static_cast<Sint32>(std::lround(static_cast<float>(event.motion.y) * drawable_to_window_height_factor_));
+      break;
+    case SDL_MOUSEBUTTONDOWN:
+    case SDL_MOUSEBUTTONUP:
+      mouse_x_ = event.button.x;
+      mouse_y_ = event.button.y;
+      local.button.x = static_cast<Sint32>(std::lround(static_cast<float>(event.button.x) * drawable_to_window_width_factor_));
+      local.button.y = static_cast<Sint32>(std::lround(static_cast<float>(event.button.y) * drawable_to_window_height_factor_));
+      break;
+    default:
+      break;
+  }
+
+  help_panel_->set_scale(std::max(1.0F, font_scale_ * ui_scale_));
+  return help_panel_->handle_event(local);
 }
 
 bool Display::handle_settings_dialog_event(const SDL_Event& event) {

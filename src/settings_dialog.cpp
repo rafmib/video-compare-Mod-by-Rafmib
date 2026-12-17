@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include "dialog_palette.h"
 #include "display_scale.h"
 #include "font_selection.h"
 #include "tone_map.h"
@@ -10,33 +11,8 @@
 namespace {
 
 // ---- Colours ----
-const SDL_Color OVERLAY_COLOR{8, 10, 12, 158};
-const SDL_Color PANEL_COLOR{32, 37, 43, 255};         // #20252b
-const SDL_Color PANEL_BORDER_COLOR{58, 66, 76, 255};  // #3a424c
-const SDL_Color HEADER_COLOR{38, 44, 51, 255};        // #262c33
-const SDL_Color TAB_COLUMN_COLOR{27, 32, 37, 255};
-const SDL_Color TAB_SELECTED_COLOR{47, 54, 62, 255};  // #2f363e
-const SDL_Color TAB_HOVER_COLOR{37, 43, 50, 255};
-const SDL_Color AMBER_TEXT_COLOR{242, 182, 90, 255};  // #f2b65a
-const SDL_Color FOOTER_COLOR{29, 34, 39, 255};        // #1d2227
-const SDL_Color LABEL_COLOR{227, 232, 237, 255};      // #e3e8ed
-const SDL_Color HINT_COLOR{154, 164, 174, 255};       // #9aa4ae
-const SDL_Color TAB_TEXT_COLOR{181, 190, 200, 255};
-const SDL_Color SEPARATOR_COLOR{43, 49, 56, 255};
-const SDL_Color LIVE_TEXT_COLOR{134, 214, 150, 255};  // #86d696
-const SDL_Color LIVE_BG_COLOR{29, 51, 36, 255};       // #1d3324
-const SDL_Color RESTART_TEXT_COLOR{240, 189, 102, 255};  // #f0bd66
-const SDL_Color RESTART_BG_COLOR{58, 46, 24, 255};       // #3a2e18
-const SDL_Color CHOICE_BG_COLOR{35, 41, 48, 255};        // #232930
-const SDL_Color CHOICE_HOVER_COLOR{46, 54, 63, 255};
-const SDL_Color CHOICE_BORDER_COLOR{74, 82, 92, 255};    // #4a525c
-const SDL_Color CHOICE_TEXT_COLOR{201, 209, 217, 255};   // #c9d1d9
-const SDL_Color CURRENT_BG_COLOR{58, 46, 24, 255};       // #3a2e18
-const SDL_Color CURRENT_BORDER_COLOR{168, 120, 46, 255}; // #a8782e
-const SDL_Color SWITCH_OFF_COLOR{58, 66, 76, 255};       // #3a424c
-const SDL_Color SWITCH_ON_COLOR{168, 120, 46, 255};      // #a8782e
-const SDL_Color KNOB_COLOR{227, 232, 237, 255};
-const SDL_Color DISABLED_TEXT_COLOR{110, 119, 128, 255};
+// (shared with the help panel)
+using namespace dialog_palette;
 
 // The file picker and "open folder" exist on Windows only (see shell_actions.h); elsewhere the About tab hides the Open folder button.
 #ifdef _WIN32
@@ -156,7 +132,7 @@ std::vector<SettingDescriptor> build_descriptors() {
   // Display tab
   choice(SettingId::DisplayMode, SettingsTab::Display, "LAYOUT", "Display mode", "Split line, or the videos stacked", "display-mode", {"Split", "V-stack", "H-stack"}, {"split", "vstack", "hstack"}, "split");
   choice(SettingId::AspectLock, SettingsTab::Display, "LAYOUT", "Aspect lock while resizing", "What keeps its ratio when you resize", "aspect-lock", {"Content", "Window", "Off"}, {"content", "window", "off"}, "content");
-  choice(SettingId::WindowSizeAtStart, SettingsTab::Display, "LAYOUT", "Window at start", "At the next launch", "window-size-at-start", {"Default", "Fit to display", "Last size"}, {"default", "fit", "last"}, "default");
+  choice(SettingId::WindowSizeAtStart, SettingsTab::Display, "LAYOUT", "Window at start", "At the next launch", "window-size-at-start", {"Default", "Fit to display", "Last size and position"}, {"default", "fit", "last"}, "last");
   list.back().live = false;
   toggle(SettingId::StartFullscreen, SettingsTab::Display, "LAYOUT", "Fullscreen at start", "", "fullscreen", "off");
   list.back().live = false;
@@ -328,6 +304,24 @@ const char* TAB_TITLES[SETTINGS_TAB_COUNT] = {"Display", "Tone & color", "Playba
 
 bool is_session_setting(SettingId id) {
   return id == SettingId::LoopNow;
+}
+
+bool is_runtime_persisted_setting(SettingId id) {
+  switch (id) {
+    case SettingId::DisplayMode:
+    case SettingId::TextureFiltering:
+    case SettingId::InputAlignment:
+    case SettingId::ToneMode:
+    case SettingId::ToneLook:
+    case SettingId::Dither:
+    case SettingId::TenBpc:
+    case SettingId::SeekMode:
+    case SettingId::SeekAccuracy:
+      return true;
+    default:
+      break;
+  }
+  return false;
 }
 
 bool is_action_setting(SettingId id) {

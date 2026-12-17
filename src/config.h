@@ -10,6 +10,7 @@
 #include "conversion_geometry.h"
 #include "scope_color.h"
 #include "settings_store.h"
+#include "window_position_setting.h"
 #include "tone_map.h"
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -115,5 +116,7 @@ struct VideoCompareConfig {
   std::shared_ptr<SettingsStore> settings_store;
   bool settings_file_applied{false};  // false with --no-settings-file: the store is loaded but its values were not used for this run
   bool window_size_from_settings{false};  // window_size comes from the saved "last window size": a size larger than the display is shrunk to fit it
-  bool remember_window_size{false};       // save the window size when the program quits (the "last" window size choice; never with --no-settings-file or an explicit size option)
+  bool remember_window_size{false};       // save the window size and position when the program quits (the "last" window size choice; never with --no-settings-file or an explicit size option)
+  window_position_setting::SavedPlacement saved_window_placement;  // the saved position to reopen at; position_known is false when it must not be used (no -n, no explicit size, no --no-settings-file)
+  bool remember_preferences{false};       // save the preferences changed with the keys, chips and transport bar (never with --no-settings-file)
 };

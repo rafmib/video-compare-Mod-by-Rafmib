@@ -488,8 +488,44 @@ void test_restart_settings_and_about() {
   }
   check(restart_count == 11, "eleven Restart settings");
 
+  // The settings that are saved when the user changes them with a key, a chip or the transport bar: the preferences about how things are
+  // viewed, with their keys of the settings file. The state of the comparison and the exposure are not saved.
+  {
+    struct Persisted {
+      SettingId id;
+      const char* key;
+    };
+    const Persisted persisted[] = {
+        {SettingId::DisplayMode, "display-mode"},   {SettingId::TextureFiltering, "bilinear-texture"}, {SettingId::InputAlignment, "fast-alignment"},
+        {SettingId::ToneMode, "tone-map-mode"},     {SettingId::ToneLook, "tone-look"},               {SettingId::Dither, "dither"},
+        {SettingId::TenBpc, "10-bpc"},              {SettingId::SeekMode, "seek-mode"},               {SettingId::SeekAccuracy, "seek-accuracy"},
+    };
+    int persisted_count = 0;
+    for (const Persisted& p : persisted) {
+      const SettingDescriptor* d = find_setting_descriptor(p.id);
+      check(is_runtime_persisted_setting(p.id), std::string(p.key) + " is saved when changed at runtime");
+      check(d != nullptr && d->key == p.key && !d->session && (d->kind == SettingKind::Choice || d->kind == SettingKind::Toggle), std::string(p.key) + " has a Choice or Toggle row with its key");
+      bool default_is_a_value = d != nullptr && d->kind == SettingKind::Toggle ? (d->default_value == "on" || d->default_value == "off") : false;
+      if (d != nullptr && d->kind == SettingKind::Choice) {
+        default_is_a_value = std::find(d->choice_values.begin(), d->choice_values.end(), d->default_value) != d->choice_values.end();
+      }
+      check(default_is_a_value, std::string(p.key) + " has a default that is one of its values");
+      ++persisted_count;
+    }
+    int flagged = 0;
+    for (const SettingDescriptor& d : settings_descriptors()) {
+      flagged += is_runtime_persisted_setting(d.id) ? 1 : 0;
+    }
+    check(flagged == persisted_count, "no other setting is saved at runtime");
+    check(!is_runtime_persisted_setting(SettingId::ToneExposure) && !is_runtime_persisted_setting(SettingId::LoopNow) && !is_runtime_persisted_setting(SettingId::AutoLoop) && !is_runtime_persisted_setting(SettingId::TonePeakNits) &&
+              !is_runtime_persisted_setting(SettingId::WindowSizeAtStart) && !is_runtime_persisted_setting(SettingId::AboutResetAll),
+          "the exposure, the loop playing now, the other dialog-only settings and the buttons are not saved at runtime");
+    const SettingDescriptor* window = find_setting_descriptor(SettingId::WindowSizeAtStart);
+    check(window != nullptr && window->default_value == "last" && window->choices.size() == 3 && window->choices[2] == "Last size and position", "Window at start defaults to Last size and position");
+  }
+
   SDL_Rect rect{};
-  // Window at start: a choice (Default, Fit to display, Last size) with the Fullscreen toggle at the end of the same row.
+  // Window at start: a choice (Default, Fit to display, Last size and position) with the Fullscreen toggle at the end of the same row.
   const char* const size_values[3] = {"default", "fit", "last"};
   SDL_Rect size_rects[3];
   for (int i = 0; i < 3; ++i) {
@@ -497,22 +533,22 @@ void test_restart_settings_and_about() {
   }
   check(!dialog.control_rect(SettingId::WindowSizeAtStart, 3, &rect), "only three window size choices");
   check(size_rects[0].x < size_rects[1].x && size_rects[1].x < size_rects[2].x, "the window size choices are in order");
-  // The snapshot says default: clicking Last size gives window-size-at-start = last, clicking Default (current) gives nothing.
-  click(dialog, size_rects[2]);
-  std::vector<SettingChange> changes = dialog.take_changes();
-  check(changes.size() == 1 && changes[0].id == SettingId::WindowSizeAtStart && changes[0].key == "window-size-at-start" && changes[0].value == size_values[2] && !changes[0].reset, "clicking Last size gives window-size-at-start = last");
+  // The snapshot says last (the default): clicking Default gives window-size-at-start = default, clicking Last size and position (current) gives nothing.
   click(dialog, size_rects[0]);
+  std::vector<SettingChange> changes = dialog.take_changes();
+  check(changes.size() == 1 && changes[0].id == SettingId::WindowSizeAtStart && changes[0].key == "window-size-at-start" && changes[0].value == size_values[0] && !changes[0].reset, "clicking Default gives window-size-at-start = default");
+  click(dialog, size_rects[2]);
   check(dialog.take_changes().empty(), "clicking the current window size choice changes nothing");
   click(dialog, size_rects[1]);
   changes = dialog.take_changes();
   check(changes.size() == 1 && changes[0].value == size_values[1], "clicking Fit to display gives window-size-at-start = fit");
   {
     SettingsSnapshot snapshot = defaults_snapshot();
-    snapshot.set(SettingId::WindowSizeAtStart, "last");
+    snapshot.set(SettingId::WindowSizeAtStart, "default");
     dialog.set_snapshot(snapshot);
-    click(dialog, size_rects[0]);
+    click(dialog, size_rects[2]);
     changes = dialog.take_changes();
-    check(changes.size() == 1 && changes[0].value == "default", "clicking Default gives window-size-at-start = default");
+    check(changes.size() == 1 && changes[0].value == "last", "clicking Last size and position gives window-size-at-start = last");
     dialog.set_snapshot(defaults_snapshot());
   }
   rect = size_rects[1];

@@ -80,6 +80,20 @@ tabs. Most apply at once (marked **Live**); start-up settings such as the window
 or hardware decoding apply at the next launch (marked **Restart**). Everything is saved to a settings file that is read at
 start; `--no-settings-file` ignores it.
 
+The program keeps your choices for the next use. A setting you change with the keyboard, a status chip or the transport
+bar is saved as soon as you change it, like one changed in the dialog: the display mode (`Shift+M`), the texture filter (`T`),
+the input alignment filter (`I`), the tone mode (`Ctrl+T`) and its preview look, dither (`G`), the bit depth, the seek mode
+and the seek accuracy. What describes the comparison in progress is not saved: zoom and pan, play and pause, the loop
+button, the position, the active right video, the time shift, swap, the subtraction view, crop, the scopes and the exposure
+(it depends on the content). A value given on the command line is not saved by itself; it replaces the saved one for that
+run only, until you change that setting yourself. With `--no-settings-file` nothing changed with the keys is saved.
+
+**Window at start** defaults to **Last size and position**: the window opens where you left it, with the size you left it.
+The first start has nothing saved and opens as before (on the display under the mouse cursor). If the saved position is no
+longer on a connected display (a monitor was unplugged or its resolution changed), the window opens on the display under the
+mouse cursor as usual. `-n`, `-w`, `-W` and `-u` override the saved position and size for that run. Closing the program in
+fullscreen keeps the windowed size and position it had before.
+
 <p align="center">
   <img src="docs/media/settings-display.jpg" alt="The Display tab of the settings dialog: display mode, window at start, UI scale, interface font, application icon and texture filtering" width="800">
 </p>
@@ -148,7 +162,7 @@ version and its release notes. The check can be turned off there. See [Updating]
 - a bottom transport bar with a seek timeline, frame stepping, loop modes and status chips, source-aware and
   asynchronous seeking, automatic video sync and 1:1 pixel zoom (`4`);
 - high DPI mode and an automatic UI scale by default on Windows, the window opening on the display under the mouse cursor,
-  and a remembered window size;
+  and a remembered window size and position;
 - selectable application icons (`--app-icon`) and a choice of interface font (`--font`);
 - automatic crop detection for mismatched or letterboxed inputs (`--auto-crop`);
 - source frame hints for samples cut from the middle of a film: a separated token such as `F157845` in a file name
@@ -284,99 +298,166 @@ You can specify multiple options in the file. For a configuration stored elsewhe
 
 ## Controls
 
-Press `H` in the program for the on-screen help, or run `video-compare --show-controls`. `Ctrl+,` opens the settings dialog
-(see [Settings dialog and quick settings](#settings-dialog-and-quick-settings)). The long key lists are folded below.
+Press `H` in the program for the help panel: one tab per group of controls, with the keys drawn as keycaps. `Up` / `Down`,
+`Tab` or a click change the tab, `H` or `Escape` close it. `video-compare --show-controls` prints the same groups in the
+console. `Ctrl+,` opens the settings dialog (see [Settings dialog and quick settings](#settings-dialog-and-quick-settings)).
+
+<p align="center">
+  <img src="docs/media/help-panel.jpg" alt="The help panel over the playing comparison: the Crop and capture tab, with each key drawn as a keycap" width="800">
+</p>
+
+The same groups, folded:
 
 <details>
-<summary><b>Basic keyboard shortcuts</b></summary>
+<summary><b>Playback &amp; frames</b> (8)</summary>
 
-- `H`: Toggle on-screen help text for controls
-- `V`: Toggle video info overlay
-- `Space`: Toggle play/pause
-- `,`: Toggle bidirectional in-buffer loop/pause
-- `.`: Toggle forward-only in-buffer loop/pause
-- `Escape`: Quit
-- `Left arrow`: Seek 1 second backward
-- `Right arrow`: Seek 1 second forward
-- `Up arrow`: Seek 15 seconds forward
-- `Down arrow`: Seek 15 seconds backward
-- `Page up`: Seek 600 seconds forward
-- `Page down`: Seek 600 seconds backward
-- `Z`: Magnify area around cursor (shown in lower-left corner)
-- `C`: Magnify area around cursor (shown in lower-right corner)
-- `J`: Reduce playback speed
-- `L`: Increase playback speed
-- `A`: Move to the previous frame in the buffer
-- `D`: Move to the next frame in the buffer
-- `E`: Re-center view around mouse position
-- `R`: Global re-center and reset zoom to 100% (x1)
-- `S`: Swap left and right video
-- `Tab`: Cycle through right videos
-- `1`: Toggle hide/show left video
-- `2`: Toggle hide/show right video
-- `3`: Toggle hide/show HUD and bottom transport bar
-- `4`: Zoom to 1:1 pixels
-- `5`: Zoom 50% (x0.5)
-- `6`: Zoom 100% (x1)
-- `7`: Zoom 200% (x2)
-- `8`: Zoom 400% (x4)
-- `9`: Zoom 800% (x8)
-- `0`: Toggle video/subtraction mode
-- `+`: Time-shift right video 1 frame forward
-- `-`: Time-shift right video 1 frame backward
+| Keys | Action |
+| --- | --- |
+| `Space` | Play or pause |
+| `,` | Toggle the back-and-forth (ping-pong) loop over the frames in the buffer |
+| `.` | Toggle the forward-only loop over the frames in the buffer |
+| `J` / `L` | Slower / faster playback (hold Ctrl or Shift for smaller steps) |
+| `A` / `D` | Previous / next frame in the buffer |
+| `Shift+D` | Decode and advance one frame |
+| `Shift+A` | Seek to the previous frame (best with intra-frame formats) |
+| `Ctrl+Shift+D` / `Ctrl+Shift+A` | Seek to the next / previous keyframe |
 
 </details>
 
 <details>
-<summary><b>Advanced keyboard shortcuts</b></summary>
+<summary><b>Seeking</b> (8)</summary>
 
-- `P`: Print mouse position and pixel value under cursor to console
-- `M`: Print image similarity metrics to console
-- `F`: Save both frames and the on-screen content as PNG images
-- `I`: Toggle fast/high-quality resizing for input alignment
-- `T`: Toggle nearest-neighbor/bilinear video texture filtering
-- `G`: Toggle static blue-noise dither for the 8-bit display path
-- `Y`: Cycle through subtraction modes
-- `U`: Toggle luminance-only subtraction mode
-- `W`: Fit and center window to current video view
-- `X`: Show the current video frame and UI update rates (FPS)
-- `F1`: Toggle Histogram window
-- `F2`: Toggle Vectorscope window
-- `F3`: Toggle Waveform window
-- `F4` / `Shift+F4`: Cycle seek accuracy forward/backward
-- `Ctrl+F4`: Toggle responsive/legacy seek mode
-- `Alt+Enter`: Toggle fullscreen
-- `Shift+L`: Crop left video interactively
-- `Ctrl+L`: Clear crop on left video
-- `Ctrl+Shift+L`: Copy left crop to all right videos
-- `Shift+R`: Crop right video interactively
-- `Ctrl+R`: Clear crop on right video
-- `Ctrl+Shift+R`: Copy right crop to left
-- `Shift+B`: Crop both videos to the same area
-- `Backspace`: Undo last crop operation
-- `Shift+D`: Decode and advance one frame
-- `Shift+A`: Seek to the previous frame (best with intra-frame formats)
-- `Ctrl+Shift+D`: Seek to the next keyframe
-- `Ctrl+Shift+A`: Seek to the previous keyframe
-- `Shift+M`: Cycle display mode
-- `Shift+S`: Cycle aspect view mode
-- `Shift+F`: Select a region and save cutouts as PNGs
-- `Shift+4..9`: Physical pixel scale 25–800%
-- `Shift+X`: Print display state to console
-- `Shift+W`: Restore saved window size
-- `Ctrl+W`: Restore startup window size
-- `Ctrl+Shift+W`: Save current window size
-- `Ctrl+Shift+1..0`: Switch directly to right video 1–10
-- `Ctrl+T` / `Ctrl+Shift+T`: Cycle the tone mode (Raw HDR / SDR Mobius / SDR BT.2390) forward/backward for all inputs
-- `Ctrl+B` / `Ctrl+Shift+B`: Exposure +/- 0.5 EV for all inputs (hidden in Raw HDR)
-- `Ctrl+C` / `Cmd+C`: Copy the current timestamp of the left video to the clipboard
-- `Ctrl+V` / `Cmd+V`: Paste a timestamp from the clipboard and seek to that position
-- `Ctrl` + `+/-`: Time-shift right video by 10 frames
-- `Alt` + `+/-`: Time-shift right video by 100 frames
+Clicking the timeline or the video area seeks too (see Mouse).
+
+| Keys | Action |
+| --- | --- |
+| `Left arrow` / `Right arrow` | Seek 1 second backward / forward |
+| `Down arrow` / `Up arrow` | Seek 10 seconds backward / forward |
+| `Page down` / `Page up` | Seek 600 seconds backward / forward |
+| `Ctrl` / `Shift` | Hold with the keys above for seeks four times smaller |
+| `Ctrl+C` | Copy the timestamp of the left video to the clipboard (Cmd+C on macOS) |
+| `Ctrl+V` | Paste a timestamp from the clipboard and seek exactly to that frame (Cmd+V on macOS) |
+| `F4` / `Shift+F4` | Cycle the seek accuracy forward / backward |
+| `Ctrl+F4` | Toggle the responsive / legacy seek mode |
 
 </details>
 
-### Mouse Controls
+<details>
+<summary><b>Zoom &amp; view</b> (6)</summary>
+
+The mouse wheel zooms on the pixel under the cursor, and the right button pans (see Mouse).
+
+| Keys | Action |
+| --- | --- |
+| `4` | Zoom to 1:1 pixels |
+| `5..9` | Zoom to 50%, 100%, 200%, 400% or 800% |
+| `Shift+4..9` | Physical pixel scale from 25% to 800% |
+| `Z` / `C` | Hold to magnify the area around the cursor in the lower-left / lower-right corner |
+| `E` | Re-center the view around the mouse position |
+| `R` | Re-center the view and reset the zoom to 100% (x1) |
+
+</details>
+
+<details>
+<summary><b>Layout &amp; window</b> (7)</summary>
+
+| Keys | Action |
+| --- | --- |
+| `Shift+M` / `Ctrl+Shift+M` | Cycle the display mode (split, vertical stack, horizontal stack) forward / backward |
+| `Shift+S` / `Ctrl+Shift+S` | Cycle the aspect view mode forward / backward |
+| `W` | Fit and center the window to the current video view |
+| `Shift+W` | Restore the saved window size |
+| `Ctrl+W` | Restore the window size of the start |
+| `Ctrl+Shift+W` | Save the current window size |
+| `Alt+Enter` | Toggle fullscreen |
+
+</details>
+
+<details>
+<summary><b>Comparison</b> (10)</summary>
+
+| Keys | Action |
+| --- | --- |
+| `S` | Swap the left and right videos |
+| `Tab` / `Shift+Tab` | Next / previous right video |
+| `Ctrl+Shift+1..0` | Switch directly to right video 1 to 10 |
+| `1` / `2` | Hide or show the left / right video |
+| `0` | Toggle the subtraction (difference) view |
+| `Y` / `Shift+Y` | Cycle the subtraction mode forward / backward |
+| `U` | Toggle the luminance-only subtraction |
+| `+` / `-` | Time-shift the right video by 1 frame forward / backward |
+| `Ctrl++` / `Ctrl+-` | Time-shift the right video by 10 frames |
+| `Alt++` / `Alt+-` | Time-shift the right video by 100 frames |
+
+</details>
+
+<details>
+<summary><b>Color &amp; HDR</b> (5)</summary>
+
+The tone mode, dither, texture filter and input alignment are remembered for the next use.
+
+| Keys | Action |
+| --- | --- |
+| `Ctrl+T` / `Ctrl+Shift+T` | Cycle the tone mode (Raw HDR, SDR Mobius, SDR BT.2390) forward / backward, for all inputs |
+| `Ctrl+B` / `Ctrl+Shift+B` | Raise / lower the exposure by 0.5 EV for all inputs (hidden in Raw HDR) |
+| `G` | Toggle the static blue-noise dither for the 8-bit display path |
+| `T` | Toggle nearest-neighbor / bilinear video texture filtering |
+| `I` | Toggle fast / high-quality resizing for input alignment |
+
+</details>
+
+<details>
+<summary><b>Scopes &amp; measures</b> (7)</summary>
+
+| Keys | Action |
+| --- | --- |
+| `F1` / `Shift+1` | Toggle the histogram window |
+| `F2` / `Shift+2` | Toggle the vectorscope window |
+| `F3` / `Shift+3` | Toggle the waveform window |
+| `M` | Print the image similarity metrics to the console |
+| `P` | Print the mouse position and the pixel value under the cursor to the console |
+| `X` | Hold to show the video frame rate and the UI update rate (FPS) |
+| `Shift+X` | Print the display state to the console |
+
+</details>
+
+<details>
+<summary><b>Crop &amp; capture</b> (9)</summary>
+
+After a crop or region key, drag with the left mouse button over the video to select the area.
+
+| Keys | Action |
+| --- | --- |
+| `Shift+L` | Crop the left video interactively |
+| `Shift+R` | Crop the right video interactively |
+| `Shift+B` | Crop both videos to the same area |
+| `Ctrl+L` / `Ctrl+R` | Clear the crop of the left / right video |
+| `Ctrl+Shift+L` | Copy the left crop to all right videos |
+| `Ctrl+Shift+R` | Copy the right crop to the left video |
+| `Backspace` | Undo the last crop operation |
+| `F` | Save both frames and the on-screen content as PNG images |
+| `Shift+F` | Select a region and save the cutouts as PNG images |
+
+</details>
+
+<details>
+<summary><b>Interface</b> (5)</summary>
+
+Press H or Escape to close this help.
+
+| Keys | Action |
+| --- | --- |
+| `H` | Show or hide this help |
+| `V` | Toggle the video info overlay |
+| `3` | Hide or show the HUD and the bottom transport bar |
+| `Ctrl+,` | Open or close the settings dialog |
+| `Escape` | Quit |
+
+</details>
+
+### Mouse controls
+
+The help panel lists these in its **Mouse** tab.
 
 Move the mouse horizontally to adjust the movable slider position.
 
@@ -386,7 +467,7 @@ Use the bottom timeline to seek. Click or drag the timeline for absolute time na
 
 Use the bottom transport buttons for play/pause, frame stepping, short seeks, loop mode, and active right-video switching. The Loop button cycles `OFF`, `FW` (loop forward), `BW` (loop backward, as the Play backward button) and `PP` (ping-pong).
 
-The bottom status row shows compact comparison state, including left/right video info, active right index, current time, display mode, seek mode, seek accuracy, tone mode, exposure (not in Raw HDR), playback speed, right offset, loop mode, and buffer position. Click the `Tone` chip to cycle `Raw HDR`, `SDR Mobius` and `SDR BT.2390`, and the `Expo` chip to step the exposure.
+The bottom status row shows compact comparison state, including left/right video info, active right index, current time, display mode, seek mode, seek accuracy, tone mode, exposure (not in Raw HDR), playback speed, right offset, loop mode, and buffer position. Click the `Tone` chip to cycle `Raw HDR`, `SDR Mobius` and `SDR BT.2390`, and the `Expo` chip to step the exposure; a right-click on a chip steps backward.
 
 When HDR content-light metadata is present, the HUD also shows compact lower-corner labels for each visible
 side, such as `MaxCLL 1082 nits | MaxFALL 664 nits`. These labels are useful for spotting different HDR tags

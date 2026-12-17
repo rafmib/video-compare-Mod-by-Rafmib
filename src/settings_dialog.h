@@ -76,6 +76,11 @@ enum class SettingId {
 // True for the session controls of the popover (the loop playing now): they have no key, are not shown in the dialog, are not saved
 // and are not reset by "Reset this tab" or "Reset all".
 bool is_session_setting(SettingId id);
+// True for the settings that are also changed while the program runs, with a key, a chip of the status line or the transport bar, and
+// that are saved at that moment: how the user likes to view things (display mode, texture filter, input alignment, tone mode and preview
+// look, dither, bit depth, seek mode and accuracy). Not saved: the state of the comparison (zoom, pan, position, playback, the loop playing
+// now, active right video, offsets, swap, subtraction view, crop, scopes) and the exposure, which depends on the content.
+bool is_runtime_persisted_setting(SettingId id);
 // True for the buttons (About tab, Explorer menu registration); their SettingChange has an empty key and value.
 bool is_action_setting(SettingId id);
 // True for the settings of the Windows integration tab that Display stores in the explorer-* lists (entries and file types).

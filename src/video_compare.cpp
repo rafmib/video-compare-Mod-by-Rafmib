@@ -1738,9 +1738,10 @@ VideoCompare::VideoCompare(const VideoCompareConfig& config, playback_keyframe::
   perf.sample_memory("constructor_before_display");
   display_ = std::make_unique<Display>(config_.display_number, config_.display_mode, config_.verbose, config_.fit_window_to_usable_bounds, config_.high_dpi_allowed, config_.ui_scale, config_.font_selection, config_.aspect_lock_mode,
                                        config_.aspect_view_mode, use_10_bpc_, use_fast_input_alignment(config_), config_.bilinear_texture_filtering, config_.conversion_fit, config_.window_size, canvas_width_, canvas_height_,
-                                       common_source_start_pts_ * AV_TIME_TO_SEC, shortest_duration_, config_.wheel_sensitivity, config_.start_in_subtraction_mode, config_.start_in_fullscreen, config_.app_icon, config_.window_size_from_settings, config_.left.file_name, right_file_name);
+                                       common_source_start_pts_ * AV_TIME_TO_SEC, shortest_duration_, config_.wheel_sensitivity, config_.start_in_subtraction_mode, config_.start_in_fullscreen, config_.app_icon, config_.window_size_from_settings, config_.saved_window_placement, config_.left.file_name, right_file_name);
   display_->set_settings_store(config_.settings_store);
   display_->set_remember_window_size(config_.remember_window_size);
+  display_->set_remember_preferences(config_.remember_preferences);
   display_->set_fps_pinned(config_.show_rates);
   if (config_.verbose) {
     const ToneSettings tone = config_.tone;
@@ -2555,8 +2556,20 @@ void VideoCompare::announce_mode_change(const std::string& message, std::string*
 }
 
 bool VideoCompare::apply_tone_settings(const ToneSettings& next) {
-  if (tone_state_ == nullptr || !tone_state_->set(next)) {
+  if (tone_state_ == nullptr) {
     return false;
+  }
+  const ToneSettings previous = tone_state_->get();
+  if (!tone_state_->set(next)) {
+    return false;
+  }
+  // The tone mode and the preview look are preferences: kept for the next start. The exposure depends on the content and the source peak
+  // is only changed in the settings dialog (which saves it): neither is saved here.
+  if (next.mode != previous.mode) {
+    display_->save_runtime_preference(SettingId::ToneMode, tone_mode_cli_name(next.mode));
+  }
+  if (next.preview_look != previous.preview_look) {
+    display_->save_runtime_preference(SettingId::ToneLook, next.preview_look ? "on" : "off");
   }
   for (auto& pair : video_filterers_) {
     pair.second->sync_tone_state();
@@ -2622,6 +2635,7 @@ bool VideoCompare::set_dither_enabled(const bool enabled, std::string* notificat
     return false;
   }
   dither_enabled_ = enabled;
+  display_->save_runtime_preference(SettingId::Dither, enabled ? "on" : "off");
   pending_dither_change_ = true;
   scope_update_state_.reset();
   announce_mode_change(string_sprintf("Dither set to '%s'%s (refreshing current position)", dither_enabled_ ? "ON" : "OFF", use_10_bpc_ ? " (no effect in 10-bit mode)" : ""), notification);
@@ -2633,6 +2647,7 @@ void VideoCompare::set_seek_mode(const SeekMode mode, std::string* notification)
     return;
   }
   seek_mode_ = mode;
+  display_->save_runtime_preference(SettingId::SeekMode, mode == SeekMode::Legacy ? "legacy" : "responsive");
   announce_mode_change(string_sprintf("Seek mode set to '%s'", seek_mode_name(seek_mode_)), notification);
 }
 
@@ -2641,6 +2656,7 @@ void VideoCompare::set_seek_accuracy(const SeekAccuracy accuracy, std::string* n
     return;
   }
   seek_accuracy_ = accuracy;
+  display_->save_runtime_preference(SettingId::SeekAccuracy, accuracy == SeekAccuracy::Exact ? "exact" : (accuracy == SeekAccuracy::Hybrid ? "hybrid" : "keyframe"));
   announce_mode_change(string_sprintf("Seek accuracy set to '%s'", seek_accuracy_name(seek_accuracy_)), notification);
 }
 
@@ -2777,6 +2793,7 @@ bool VideoCompare::handle_pending_mode_requests(std::string* notification) {
 
   if (display_->get_bit_depth_toggle_requested()) {
     use_10_bpc_ = !use_10_bpc_;
+    display_->save_runtime_preference(SettingId::TenBpc, use_10_bpc_ ? "on" : "off");
     pending_bit_depth_change_ = true;
     force_seek_current_position = true;
     scope_update_state_.reset();

@@ -407,7 +407,12 @@ int main() {
   // The window size at start: window-size-at-start, the old window-fit-display flag, and the saved last size.
   {
     SettingsStore store;
-    check(store.window_size_mode() == WindowSizeMode::Default && tokens_of(store).empty(), "no key: default window size, no tokens");
+    check(store.window_size_mode() == WindowSizeMode::Last && tokens_of(store).empty() && !store.last_window_size_applies(), "no key: the last size and position are remembered, but a first run has none saved, so no tokens");
+    store.set("last-window-size", "1280x720");
+    check_equal(join(tokens_of(store)), join({"--window-size", "1280x720"}), "no choice made and a saved size: the saved size is applied (Last is the default)");
+    check(store.last_window_size_applies() && !store.last_window_size_applies({"window-size-at-start"}), "the default choice applies the saved size unless it is skipped");
+    check(tokens_of(store, {"window-size-at-start"}).empty() && tokens_of(store, {"window-fit-display"}).size() == 2, "skipping window-size-at-start drops the size of the default choice");
+    store.erase("last-window-size");
 
     store.set("window-fit-display", "on");  // a file written by an older build
     check(store.window_size_mode() == WindowSizeMode::Fit, "the old window-fit-display flag still reads as fit");
@@ -441,7 +446,10 @@ int main() {
     check_equal(join(tokens_of(store)), join({"--window-fit-display"}), "an unknown value gives the old flag's tokens");
     store.erase("window-size-at-start");
     store.erase("window-fit-display");
-    check(store.window_size_mode() == WindowSizeMode::Default && tokens_of(store).empty(), "erasing both keys gives the default");
+    check(store.window_size_mode() == WindowSizeMode::Last, "erasing both keys gives the default, which is Last");
+    store.set("window-fit-display", "off");
+    check(store.window_size_mode() == WindowSizeMode::Default && tokens_of(store).empty(), "the old flag off still reads as Default");
+    store.erase("window-fit-display");
 
     // set_last_window_size reports a change only when the value is new, so the caller saves only then.
     SettingsStore remembered;
@@ -523,6 +531,53 @@ int main() {
     check(reader.set_last_window_size(1920, 1080, false) && reader.save(), "a new size is saved");
     check(read_all(size_path).find("last-window-size = 1920x1080") != std::string::npos && read_all(size_path).find("window-size-at-start = last") != std::string::npos, "the file holds the new size and keeps the other keys");
     remove_file(size_path);
+  }
+
+  // The saved window position and the bounds of the display it was on.
+  {
+    using window_position_setting::Rect;
+    SettingsStore store;
+    window_position_setting::SavedPlacement placement = store.last_window_placement();
+    check(!placement.position_known && !placement.display_known, "nothing saved: no position");
+    check(store.set_last_window_position(120, -40, Rect{-1920, 0, 1920, 1080}), "a new position is a change");
+    check(!store.set_last_window_position(120, -40, Rect{-1920, 0, 1920, 1080}), "the same position and display is not a change");
+    check(store.set_last_window_position(121, -40, Rect{-1920, 0, 1920, 1080}), "another position is a change");
+    check(store.set_last_window_position(121, -40, Rect{0, 0, 1920, 1080}), "the same position on another display is a change");
+    placement = store.last_window_placement();
+    check(placement.position_known && placement.x == 121 && placement.y == -40 && placement.display_known && placement.display == Rect{0, 0, 1920, 1080}, "the stored position and display read back");
+    std::string text;
+    check(store.get("last-window-position", &text) && text == "121,-40" && store.get("last-window-display", &text) && text == "0,0,1920x1080", "the keys hold <X>,<Y> and <X>,<Y>,<W>x<H>");
+    check(tokens_of(store).empty(), "the position never becomes a command-line token");
+    store.set("last-window-position", "garbage");
+    placement = store.last_window_placement();
+    check(!placement.position_known && placement.display_known, "an invalid position is ignored, the display stays");
+    store.set("last-window-position", "10,20");
+    store.set("last-window-display", "0,0");
+    placement = store.last_window_placement();
+    check(placement.position_known && !placement.display_known, "an invalid display is ignored, the position stays");
+    store.clear_settings();
+    check(!store.last_window_placement().position_known, "Reset all forgets the position");
+  }
+
+  // A preference changed while the program runs: written only when it differs from what is saved (or from the default when nothing is).
+  {
+    SettingsStore store;
+    check(!store.set_preference("dither", "on", "on"), "the default value with no saved key is not a change");
+    std::string value;
+    check(!store.get("dither", &value), "nothing was written for the default value");
+    check(store.set_preference("dither", "off", "on") && store.get("dither", &value) && value == "off", "a value other than the default is written");
+    check(!store.set_preference("dither", "off", "on"), "the same value again is not a change");
+    check(!store.set_preference("dither", "OFF", "on"), "the case of a switch is ignored");
+    store.set("dither", "false");  // a hand-written synonym
+    check(!store.set_preference("dither", "off", "on"), "a synonym of the same switch is not a change");
+    check(store.set_preference("dither", "on", "on") && store.get("dither", &value) && value == "on", "back to the default, with a different key saved: written, so the saved choice follows");
+    check(store.set_preference("tone-map-mode", "bt2390", "mobius") && store.get("tone-map-mode", &value) && value == "bt2390", "a word value is written");
+    check(!store.set_preference("tone-map-mode", " BT2390 ", "mobius"), "a word value is compared without case and spaces");
+    check(store.set_preference("tone-map-mode", "mobius", "mobius") && store.get("tone-map-mode", &value) && value == "mobius", "the default is written when another value was saved");
+    check(!store.set_preference("seek-accuracy", "keyframe", "keyframe"), "a word default with no saved key is not a change");
+    check(store.set_preference("seek-accuracy", "exact", "keyframe") && !store.set_preference("seek-accuracy", "exact", "keyframe"), "a word value changes once");
+    store.set("10-bpc", "yes");
+    check(!store.set_preference("10-bpc", "on", "off") && store.set_preference("10-bpc", "off", "off"), "yes is on; switching to off is a change even when off is the default");
   }
 
   // A failed save keeps the previous file and reports an error; a save with no path fails cleanly.

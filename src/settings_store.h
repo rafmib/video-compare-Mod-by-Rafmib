@@ -2,6 +2,7 @@
 #include <set>
 #include <string>
 #include <vector>
+#include "window_position_setting.h"
 
 // How a key of the settings file becomes command-line tokens.
 enum class SettingsKeyKind {
@@ -28,9 +29,12 @@ std::string quote_options_file_token(const std::string& token);
 std::string settings_parent_folder(const std::string& path);
 
 // How the window size is chosen at start. Keys: "window-size-at-start" (default, fit or last); a file written by an older build has
-// only the flag "window-fit-display", which still reads as fit. "last-window-size" ("<W>x<H>", the units of --window-size) holds the
+// only the flag "window-fit-display", which still reads as fit. With neither key the choice is Last (the size and position of the previous
+// run; a first run has none saved and opens like Default). "last-window-size" ("<W>x<H>", the units of --window-size) holds the
 // size saved when the program quit, and is used only in the last mode. "last-window-size-high-dpi" (on or off) says which units that
 // size is in: drawable pixels with high-DPI mode, window units without it. A size saved without the tag (an older build) counts as off.
+// "last-window-position" ("<X>,<Y>", SDL desktop coordinates of the window's client area) and "last-window-display" ("<X>,<Y>,<W>x<H>", the
+// bounds of the display it was on) are saved with the size and used in the same last mode; see window_position_setting.h.
 enum class WindowSizeMode { Default, Fit, Last };
 const char* window_size_mode_text(WindowSizeMode mode);  // "default", "fit" or "last"
 
@@ -67,6 +71,16 @@ class SettingsStore {
   bool high_dpi_enabled() const;
   // Stores the size and its units in memory; false (and nothing changed) when both are already the saved values. The caller saves the file.
   bool set_last_window_size(int width, int height, bool high_dpi);
+
+  // The saved window position and the bounds of the display it was on (each part may be missing or invalid).
+  window_position_setting::SavedPlacement last_window_placement() const;
+  // Stores the position and the display bounds in memory; false (and nothing changed) when both are already the saved values.
+  bool set_last_window_position(int x, int y, const window_position_setting::Rect& display);
+
+  // Stores a preference the user changed while the program runs. Returns false (nothing changed, nothing to save) when the value is already
+  // the effective saved one: the saved text, with on/off synonyms and case ignored, or default_value when the key is not in the file.
+  // Otherwise writes the key and returns true; the caller saves the file.
+  bool set_preference(const std::string& key, const std::string& value, const std::string& default_value);
 
   // Creates the folder, writes <path>.tmp, then replaces <path> with it. The previous file stays intact when anything fails.
   bool save() const;

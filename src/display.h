@@ -21,6 +21,7 @@
 #include "hud_text_cache.h"
 #include "row_workers.h"
 #include "scope_window.h"
+#include "help_panel.h"
 #include "settings_dialog.h"
 #include "settings_store.h"
 #include "update_check.h"
@@ -253,10 +254,15 @@ class Display {
   // User-saved window size snapshot (save: Ctrl+Shift+W, restore: Shift+W).
   std::array<int, 2> saved_window_size_{{-1, -1}};
   bool remember_window_size_{false};
-  // Windowed size to restore when exiting fullscreen.
+  // Windowed size and position to restore when exiting fullscreen (and to save at quit when the program is closed in fullscreen).
   std::array<int, 2> windowed_size_before_fullscreen_{{-1, -1}};
+  std::array<int, 2> windowed_position_before_fullscreen_{{0, 0}};
+  bool windowed_position_before_fullscreen_known_{false};
+  // Preferences changed with the keys, chips and transport bar are saved to the settings file (see save_runtime_preference).
+  bool remember_preferences_{false};
+  bool preferences_save_pending_{false};  // the store holds a change that is not written yet (a held key changes it many times a second)
+  std::chrono::steady_clock::time_point preferences_save_due_;
 
-  bool show_help_{false};
   bool show_metadata_{false};
   bool quit_{false};
   bool play_{true};
@@ -480,6 +486,8 @@ class Display {
 
   // Settings dialog (opened by the gear button or Ctrl+,). Created on first use.
   std::unique_ptr<SettingsDialog> settings_dialog_;
+  // Help panel (the H key), created on first use. Modal like the settings dialog.
+  std::unique_ptr<HelpPanel> help_panel_;
   std::shared_ptr<SettingsStore> settings_store_;
   SettingsSnapshot external_settings_snapshot_;  // values owned by VideoCompare, given once per loop
   std::vector<SettingChange> pending_setting_changes_;
@@ -505,6 +513,8 @@ class Display {
   SettingsDialog& ensure_settings_dialog();
   SettingsSnapshot build_settings_snapshot() const;
   bool handle_settings_dialog_event(const SDL_Event& event);
+  bool handle_help_panel_event(const SDL_Event& event);
+  void toggle_help_panel();
   void apply_settings_dialog_changes();
   void apply_setting_changes(std::vector<SettingChange>& changes, bool reset_all);
   bool handle_settings_action(SettingId id);
@@ -541,10 +551,6 @@ class Display {
   std::string right_file_name_;
   std::string last_window_title_;
 
-  std::vector<SDL_Texture*> help_textures_;
-  int help_total_height_{0};
-  int help_y_offset_{0};
-
   // Thread pool for parallel processing
   RowWorkers row_workers_;
 
@@ -558,7 +564,6 @@ class Display {
   void release_transport_icon_textures();
   void update_hud_text_layout();
   void rebuild_side_ui_textures();
-  void rebuild_help_textures();
   void clamp_overlay_offsets();
   bool detect_fullscreen_like_state() const;
   void query_render_output_size(int& drawable_w, int& drawable_h) const;
@@ -674,7 +679,6 @@ class Display {
 
   std::string compute_psnr(const float* left_plane, const float* right_plane, const int width, const int height);
 
-  void render_help();
   void render_content_light_osd(const AVFrame* left_frame, const AVFrame* right_frame);
   void render_metadata_overlay();
   void refresh_display_side_mapping();
@@ -734,6 +738,7 @@ class Display {
           const bool start_in_fullscreen,
           const AppIcon app_icon,
           const bool clamp_window_size_to_display,
+          const window_position_setting::SavedPlacement& saved_placement,
           const std::string& left_file_name,
           const std::string& right_file_name);
   ~Display();
@@ -760,9 +765,18 @@ class Display {
   void set_settings_store(std::shared_ptr<SettingsStore> store);
   // "Last size" at start: the window size is saved when the program quits, if the saved choice is Last and this run allows it.
   void set_remember_window_size(const bool remember) { remember_window_size_ = remember; }
-  // Saves the size of the main window (in the units of --window-size) as the last window size in the settings file. Nothing is written
-  // when the choice is not Last, the window is fullscreen, maximised or minimised (the previous size stays), or the size is unchanged.
+  // Saves the size (in the units of --window-size) and the position of the main window as the last window size and position in the
+  // settings file. Nothing is written when the choice is not Last, the window is maximised or minimised (the previous values stay), or
+  // nothing changed. A window closed in fullscreen saves the windowed size and position it had before.
   void remember_window_size_for_next_start();
+  // Runtime preferences: a setting the user changed with a key, a chip or the transport bar (not in the settings dialog, which saves by
+  // itself) is written to the settings file once the value has been steady for a moment. Off with --no-settings-file.
+  void set_remember_preferences(const bool remember) { remember_preferences_ = remember; }
+  // Records the new value of a setting that is_runtime_persisted_setting() lists; value is in the spelling of the settings file. Nothing
+  // happens when the value is already the saved one. The file is written by flush_pending_preferences().
+  void save_runtime_preference(SettingId id, const std::string& value);
+  // Writes a recorded preference change when it is due (or at once with force), before quitting for example.
+  void flush_pending_preferences(bool force);
   // Values of the settings owned by VideoCompare (tone, dither, seek, auto-loop), refreshed once per loop for the dialog to show.
   void set_settings_snapshot(const SettingsSnapshot& snapshot);
   // Changes made in the dialog to settings owned by VideoCompare; moved out and cleared.
