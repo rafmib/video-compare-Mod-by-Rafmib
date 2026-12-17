@@ -308,11 +308,23 @@ void test_picker(const std::string& folder) {
   run_picker_launcher({"--no-settings-file"}, env);
   check(recorder.starts.size() == 1 && recorder.starts[0].size() == 4 && recorder.starts[0][0] == "--no-settings-file", "picker: the launcher's arguments come first");
 
-  // One file only: the "Select two or more videos" message as information, nothing starts.
+  // One file only: the left video is asked for, as "Compare with..." does; the file chosen first goes on the right.
   recorder.starts.clear();
   env.pick_videos = []() { return std::vector<std::string>({"D:\\v\\only.mkv"}); };
+  std::string asked_for;
+  env.pick_left_file = [&asked_for](const std::string& right_file) {
+    asked_for = right_file;
+    return std::string("D:\\v\\left.mkv");
+  };
   check_equal(run_picker_launcher({}, env), 0, "picker with one file exits with 0");
-  check(recorder.starts.empty() && recorder.messages.size() == 1 && recorder.messages[0].first == EXPLORER_NEED_TWO_MESSAGE && !recorder.messages[0].second, "picker with one file: the message, as information, and no start");
+  check(asked_for == "D:\\v\\only.mkv", "picker with one file: the left video is asked for that file");
+  check(recorder.starts.size() == 1 && recorder.starts[0] == std::vector<std::string>({"D:\\v\\left.mkv", "D:\\v\\only.mkv"}) && recorder.messages.empty(), "picker with one file: one start, the second choice on the left, no message");
+
+  // One file, then the second dialog cancelled: nothing starts, nothing is shown.
+  recorder.starts.clear();
+  env.pick_left_file = [](const std::string&) { return std::string(); };
+  check_equal(run_picker_launcher({}, env), 0, "picker with one file, second dialog cancelled, exits with 0");
+  check(recorder.starts.empty() && recorder.messages.empty(), "picker with one file, second dialog cancelled: nothing starts and nothing is shown");
 
   // Cancelled: quietly, exit code 0.
   recorder.messages.clear();

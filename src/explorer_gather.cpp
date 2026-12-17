@@ -399,8 +399,13 @@ ExplorerOutcome run_picker_command(const ExplorerEnvironment& environment) {
     return outcome;  // cancelled: nothing to say
   }
   if (paths.size() < 2) {
-    outcome.kind = ExplorerOutcomeKind::Message;
-    outcome.message = EXPLORER_NEED_TWO_MESSAGE;
+    // One video chosen: ask for the other one, as "Compare with..." does (the one chosen now goes on the left).
+    const std::string left = environment.pick_left_file ? environment.pick_left_file(paths[0]) : std::string();
+    if (left.empty()) {
+      return outcome;  // cancelled
+    }
+    outcome.kind = ExplorerOutcomeKind::Compare;
+    outcome.videos = {left, paths[0]};
     return outcome;
   }
   sort_paths_natural(&paths);

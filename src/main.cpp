@@ -32,6 +32,8 @@ static const std::regex REQUIRED_DIMS_RE("^(\\d+)x(\\d+)$");
 #ifdef _WIN32
 #include <Windows.h>
 #undef RELATIVE
+#include "shell_launcher_args.h"
+#include "utf8_win.h"
 
 // Credits to Mircea Neacsu, https://github.com/neacsum/utf8
 char** get_argv(int* argc, char** argv) {
@@ -54,6 +56,46 @@ void free_argv(int argc, char** argv) {
     delete argv[i];
   }
   delete argv;
+}
+
+// video-compare.exe opened from Explorer (double-click, or one video dropped on it) has a console window of its own and nothing to
+// compare: hand over to video-compare-shell.exe, which asks for the videos in a file dialog, instead of flashing the usage text.
+// Returns true when the launcher was started. Started from a terminal (the console is shared), nothing changes.
+bool hand_over_to_file_dialog(const int argc, char** argv) {
+  const bool no_arguments = argc == 1;
+  const bool one_file = argc == 2 && argv[1] != nullptr && argv[1][0] != '-';
+  if (!no_arguments && !one_file) {
+    return false;
+  }
+  DWORD processes[2];
+  if (GetConsoleProcessList(processes, 2) != 1) {
+    return false;
+  }
+  std::wstring folder(32768, L'\0');
+  folder.resize(GetModuleFileNameW(nullptr, &folder[0], static_cast<DWORD>(folder.size())));
+  const size_t slash = folder.find_last_of(L"\\/");
+  folder = slash == std::wstring::npos ? std::wstring() : folder.substr(0, slash + 1);
+  const std::wstring program = folder + L"video-compare-shell.exe";
+  if (GetFileAttributesW(program.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    return false;
+  }
+  std::wstring command_line = quote_command_line_argument(program);
+  if (one_file) {
+    command_line += L" --explorer-compare-with " + quote_command_line_argument(utf8_to_wide(argv[1]));
+  }
+  ShowWindow(GetConsoleWindow(), SW_HIDE);
+  STARTUPINFOW startup;
+  ZeroMemory(&startup, sizeof(startup));
+  startup.cb = sizeof(startup);
+  PROCESS_INFORMATION process;
+  ZeroMemory(&process, sizeof(process));
+  if (CreateProcessW(program.c_str(), &command_line[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process) == 0) {
+    ShowWindow(GetConsoleWindow(), SW_SHOW);
+    return false;
+  }
+  CloseHandle(process.hThread);
+  CloseHandle(process.hProcess);
+  return true;
 }
 #else
 #define UNUSED(x) (void)(x)
@@ -676,6 +718,13 @@ static argagg::parser_results parse_arguments(const argagg::parser& parser, std:
 int main(int argc, char** argv) {
   char** argv_decoded = get_argv(&argc, argv);
   int exit_code = 0;
+
+#ifdef _WIN32
+  if (hand_over_to_file_dialog(argc, argv_decoded)) {
+    free_argv(argc, argv_decoded);
+    return 0;
+  }
+#endif
   std::string settings_error_hint;  // set when settings file values were part of the run, to point at --no-settings-file on an error
 
 #if (LIBAVCODEC_VERSION_INT < AV_VERSION_INT(58, 6, 102))
@@ -722,7 +771,7 @@ int main(int argc, char** argv) {
          {"color-range", {"-A", "--color-range"}, "set the color range, specified as [range] for the same on both sides, or [l-range?]:[r-range?] for different values (e.g. 'tv', ':pc' or 'pc:tv')", 1},
          {"color-primaries", {"-P", "--color-primaries"}, "set the color primaries, specified as [primaries] for the same on both sides, or [l-primaries?]:[r-primaries?] for different values (e.g. 'bt709' or 'bt2020:bt709')", 1},
          {"color-trc", {"-N", "--color-trc"}, "set the transfer characteristics (transfer curve), specified as [trc] for the same on both sides, or [l-trc?]:[r-trc?] for different values (e.g. 'bt709' or 'smpte2084:')", 1},
-         {"tone-map-mode", {"-T", "--tone-map-mode"}, "HDR (PQ/HLG) to SDR display transform, one value shared by all inputs: 'mobius' (default; the Mobius curve, peak 10000 nits; 'auto' and 'on' are aliases), 'bt2390' (BT.2408 203 nit white + BT.2390 roll-off up to --tone-peak-nits) or 'off' (PQ brut: no tone mapping, code values shown as SDR); HDR side data (MaxCLL, mastering display, RPU) is ignored", 1},
+         {"tone-map-mode", {"-T", "--tone-map-mode"}, "HDR (PQ/HLG) to SDR display transform, one value shared by all inputs: 'mobius' (default; the Mobius curve, peak 10000 nits; 'auto' and 'on' are aliases), 'bt2390' (BT.2408 203 nit white + BT.2390 roll-off up to --tone-peak-nits) or 'off' (Raw HDR: no tone mapping, code values shown as SDR); HDR side data (MaxCLL, mastering display, RPU) is ignored", 1},
          {"tone-peak-nits", {"--tone-peak-nits"}, "source peak luminance in nits for the bt2390 mode, shared by all inputs (1-10000), default is 1000", 1},
          {"tone-exposure", {"--tone-exposure"}, "exposure in EV applied to all inputs before the tone curve (-3 to 3, in 0.5 steps), default is 0; ignored when --tone-map-mode is off", 1},
          {"tone-look", {"--tone-look"}, "preview look in the mobius mode (a brightness/contrast/gamma/saturation tweak): off (default, bare tone map) or on", 1},

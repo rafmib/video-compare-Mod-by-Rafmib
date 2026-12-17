@@ -9,7 +9,7 @@
 // and starts video-compare.exe (from its own folder, with CREATE_NO_WINDOW) without waiting for it. Messages are message boxes.
 // Started without any of these options (the Start menu and desktop shortcuts), it opens a file dialog (several files can be selected,
 // filtered to the video extensions of explorer_extensions.h plus All files) and starts video-compare.exe with the files chosen: the first
-// on the left, the others on the right, in natural order. One file only gives the "Select two or more videos" message; Cancel exits quietly.
+// on the left, the others on the right, in natural order. One file only opens a second dialog for the left video; Cancel exits quietly.
 // It links neither SDL nor FFmpeg, and video-compare.exe contains none of this code.
 //
 // Test hook (for the unit and scratch tests, not for users): when the environment variable VIDEO_COMPARE_SHELL_TEST_DIR names a folder,

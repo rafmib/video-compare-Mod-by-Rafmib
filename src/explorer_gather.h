@@ -96,7 +96,7 @@ ExplorerOutcome run_explorer_command(const ExplorerInvocation& invocation, const
 // the first is the folder and the others are file names. Returns the full paths (folder joined with a backslash).
 std::vector<std::string> explorer_join_picker_selection(const std::vector<std::string>& parts);
 
-// Cancelled: Exit. One file: the "Select two or more videos" message. Otherwise Compare with the files in natural order.
+// Cancelled: Exit. One file: pick_left_file asks for the left video (cancelled: Exit). Otherwise Compare with the files in natural order.
 ExplorerOutcome run_picker_command(const ExplorerEnvironment& environment);
 
 // True when the path names an existing file (UTF-8).

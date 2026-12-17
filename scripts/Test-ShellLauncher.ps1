@@ -121,11 +121,16 @@ Wait-All @(Start-Shell @())
 $lines = @(Read-Lines $log)
 Check ($lines.Count -eq 1 -and $lines[0] -eq 'start | D:\v\Show S01E1.mkv | D:\v\Show S01E2.mkv | D:\v\Show S01E10.mkv') "no --explorer-* option, three files picked: one start, natural order, first on the left ($($lines -join ' / '))"
 Remove-Item $log -ErrorAction SilentlyContinue
+$pickLeftFile = Join-Path $work 'pick.txt'
+Remove-Item $pickLeftFile -ErrorAction SilentlyContinue
 Set-Content -LiteralPath $pickFile -Value @('D:\v\only.mkv') -Encoding UTF8
 Wait-All @(Start-Shell @())
-Check (-not (Test-Path $log)) 'no --explorer-* option, one file picked: nothing starts'
-Check (@(Read-Lines $messages) -contains 'INFO: Select two or more videos, or use Set as left reference.') 'no --explorer-* option, one file picked: the "Select two or more videos" message'
-Remove-Item $messages, $pickFile -ErrorAction SilentlyContinue
+Check (-not (Test-Path $log) -and -not (Test-Path $messages)) 'no --explorer-* option, one file picked, second dialog cancelled: nothing starts, nothing is shown'
+Set-Content -LiteralPath $pickLeftFile -Value 'D:\v\left.mkv' -Encoding UTF8
+Wait-All @(Start-Shell @())
+$lines = @(Read-Lines $log)
+Check ($lines.Count -eq 1 -and $lines[0] -eq 'start | D:\v\left.mkv | D:\v\only.mkv') "no --explorer-* option, one file picked: the left video is asked for, then one start ($($lines -join ' / '))"
+Remove-Item $messages, $log, $pickFile, $pickLeftFile -ErrorAction SilentlyContinue
 Set-Content -LiteralPath $pickFile -Value @("D:\v\caf$([char]0xE9).mkv", 'D:\v\b.mkv') -Encoding UTF8
 Wait-All @(Start-Shell @('--no-settings-file'))
 $lines = @(Read-Lines $log)
