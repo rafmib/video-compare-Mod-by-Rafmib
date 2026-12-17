@@ -332,7 +332,7 @@ class Display {
     std::string seek_mode{"RESPONSIVE"};
     std::string seek_accuracy{"KEYFRAME"};
     std::string tone_mapping{"SDR Mobius"};
-    std::string tone_exposure;  // empty when the Expo chip is hidden (PQ brut)
+    std::string tone_exposure;  // empty when the Expo chip is hidden (Raw HDR)
     std::string bit_depth{"8 bits"};
     std::string dither;
     std::string right_offset{"R offset +0fr +0.000s"};

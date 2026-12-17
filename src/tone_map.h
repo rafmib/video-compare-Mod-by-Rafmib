@@ -63,7 +63,7 @@ HdrTransfer hdr_transfer_from_trc(AVColorTransferCharacteristic trc);
 // off | mobius | bt2390; auto and on are silent aliases of mobius. Returns false on unknown values.
 bool parse_tone_mode(const std::string& value, ToneMode* mode);
 const char* tone_mode_cli_name(ToneMode mode);  // off / mobius / bt2390
-const char* tone_mode_label(ToneMode mode);     // PQ brut / SDR Mobius / SDR BT.2390
+const char* tone_mode_label(ToneMode mode);     // Raw HDR / SDR Mobius / SDR BT.2390
 ToneMode cycle_tone_mode(ToneMode mode, int delta);
 double clamp_exposure_ev(double ev);
 

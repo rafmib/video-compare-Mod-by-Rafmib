@@ -2587,7 +2587,7 @@ bool VideoCompare::set_tone_exposure(const double exposure_ev, std::string* noti
   if (!apply_tone_settings(next)) {
     return false;
   }
-  announce_mode_change(string_sprintf("Exposure set to %+.1f EV%s (refreshing current position)", next.exposure_ev, next.mode == ToneMode::Off ? " (no effect in 'PQ brut')" : ""), notification);
+  announce_mode_change(string_sprintf("Exposure set to %+.1f EV%s (refreshing current position)", next.exposure_ev, next.mode == ToneMode::Off ? " (no effect in 'Raw HDR')" : ""), notification);
   return true;
 }
 
@@ -2754,7 +2754,7 @@ bool VideoCompare::handle_pending_mode_requests(std::string* notification) {
     if (tone_exposure_delta != 0) {
       if (next.mode == ToneMode::Off) {
         if (tone_mapping_delta == 0) {
-          notify_mode_change("Exposure has no effect in 'PQ brut'");
+          notify_mode_change("Exposure has no effect in 'Raw HDR'");
         }
       } else {
         constexpr int exposure_steps = static_cast<int>((TONE_EXPOSURE_MAX_EV - TONE_EXPOSURE_MIN_EV) / TONE_EXPOSURE_STEP_EV) + 1;

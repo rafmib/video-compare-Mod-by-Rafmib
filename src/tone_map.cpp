@@ -63,7 +63,7 @@ const char* tone_mode_cli_name(const ToneMode mode) {
 const char* tone_mode_label(const ToneMode mode) {
   switch (mode) {
     case ToneMode::Off:
-      return "PQ brut";
+      return "Raw HDR";
     case ToneMode::Bt2390:
       return "SDR BT.2390";
     case ToneMode::Mobius:

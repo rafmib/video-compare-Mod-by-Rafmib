@@ -202,7 +202,7 @@ std::vector<SettingDescriptor> build_descriptors() {
   choice(SettingId::InputAlignment, SettingsTab::Display, "VIDEO", "Input alignment scaling", "Resize filter for inputs of other sizes", "fast-alignment", {"High quality", "Fast"}, {"off", "on"}, "off");
 
   // Tone & color tab
-  choice(SettingId::ToneMode, SettingsTab::ToneColor, "HDR TO SDR", "Tone mapping", "HDR to SDR conversion for display", "tone-map-mode", {"Mobius", "BT.2390", "Off (PQ brut)"}, {"mobius", "bt2390", "off"}, "mobius");
+  choice(SettingId::ToneMode, SettingsTab::ToneColor, "HDR TO SDR", "Tone mapping", "HDR to SDR conversion for display", "tone-map-mode", {"Mobius", "BT.2390", "Off (raw HDR)"}, {"mobius", "bt2390", "off"}, "mobius");
   stepper(SettingId::ToneExposure, SettingsTab::ToneColor, "HDR TO SDR", "Exposure", "Brightness of the SDR picture", "tone-exposure", 0.5, TONE_EXPOSURE_MIN_EV, TONE_EXPOSURE_MAX_EV, 1, " EV", false, "0.0");
   stepper(SettingId::TonePeakNits, SettingsTab::ToneColor, "HDR TO SDR", "Source peak for BT.2390", "Peak brightness of the HDR source", "tone-peak-nits", 100.0, 100.0, 10000.0, 0, " nits", false, "1000");
   toggle(SettingId::ToneLook, SettingsTab::ToneColor, "HDR TO SDR", "Preview look", "Brightness, contrast and saturation tweak", "tone-look", "off");

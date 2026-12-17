@@ -2477,8 +2477,8 @@ void Display::layout_transport_chips(std::vector<TransportChip>& chips, const in
       legacy_seek_mode ? "Accuracy is disabled while Seek is LEGACY.\nSwitch Seek to RESPONSIVE to use these modes.\nKEYFRAME: fastest rough snapping.\nHYBRID: preview, then refine.\nEXACT: wait for the requested frame."
                        : "Accuracy (RESPONSIVE only)\nKEYFRAME: fastest rough preview; stop there.\nHYBRID: display the same preview first, then Syncing refines toward exact.\nEXACT: wait for the requested frame before showing it.";
   const std::string tone_tooltip =
-      "Tone (one shared transform for all inputs; refreshes the current frame; right click or Shift+click = previous; Ctrl+T)\nPQ brut: no tone mapping, the PQ/HLG code values are shown as if they were SDR.\nSDR Mobius: the Mobius tone curve (peak 10000 nits), with an optional preview look.\nSDR BT.2390: standards-based mapping, 203 nit reference white and a BT.2390 roll-off up to the shared peak (--tone-peak-nits).\nHDR side data (MaxCLL, mastering display, RPU) is ignored, so a missing tag cannot change the picture.";
-  const std::string exposure_tooltip = "Exposure for all inputs, in EV (before the tone curve)\nClick: +0.5 EV (wraps from +3 to -3). Right click or Shift+click: -0.5 EV. Ctrl+B / Ctrl+Shift+B.\nHidden in PQ brut.";
+      "Tone (one shared transform for all inputs; refreshes the current frame; right click or Shift+click = previous; Ctrl+T)\nRaw HDR: no tone mapping, the PQ/HLG code values are shown as if they were SDR.\nSDR Mobius: the Mobius tone curve (peak 10000 nits), with an optional preview look.\nSDR BT.2390: standards-based mapping, 203 nit reference white and a BT.2390 roll-off up to the shared peak (--tone-peak-nits).\nHDR side data (MaxCLL, mastering display, RPU) is ignored, so a missing tag cannot change the picture.";
+  const std::string exposure_tooltip = "Exposure for all inputs, in EV (before the tone curve)\nClick: +0.5 EV (wraps from +3 to -3). Right click or Shift+click: -0.5 EV. Ctrl+B / Ctrl+Shift+B.\nHidden in Raw HDR.";
   const std::string bit_depth_tooltip = "Video bit depth\n8 bits: safer default display path.\n10 bits: higher precision for banding/gradient checks; may depend on GPU driver support.";
   const std::string dither_tooltip =
       "Dither (8-bit display only)\nDither: high-bit-depth content is quantised to 8 bits with a static blue-noise dither (identical pattern on both sides, so identical content gives no difference).\nNo dither: plain rounding, which can show banding in smooth gradients. Shortcut: G.";
@@ -5336,7 +5336,8 @@ void Display::handle_event(const SDL_Event& event) {
       break;
     case SDL_MOUSEWHEEL:
       if (mouse_is_inside_window_ && event_.wheel.y != 0 && !is_mouse_in_transport_panel()) {
-        float delta_zoom = wheel_sensitivity_ * event_.wheel.y * (event_.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -1 : 1);
+        // Wheel up (away from the user) zooms in, as in image viewers; upstream zooms out. A negative sensitivity inverts it.
+        float delta_zoom = -wheel_sensitivity_ * event_.wheel.y * (event_.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -1 : 1);
         if (delta_zoom > 0) {
           delta_zoom /= 2.0F;
         }
