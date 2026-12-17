@@ -1,110 +1,207 @@
-# <img src="assets/icons/icon-1-split.svg" alt="Logo" width="32"/>&nbsp; video-compare Mod by Rafmib
+<p align="center">
+  <img src="assets/icons/icon-1-split.svg" alt="video-compare Mod by Rafmib icon" width="128" height="128">
+</p>
 
-A modified version of [pixop/video-compare](https://github.com/pixop/video-compare) by Jon Frydensbjerg.
-See [What this mod adds over upstream](#what-this-mod-adds-over-upstream) and [Credits and licence](#credits-and-licence).
+<h1 align="center">video-compare Mod by Rafmib</h1>
 
-Split-screen video comparison tool written in C++14, utilizing FFmpeg libraries and SDL2. It provides
-interactive navigation and playback controls, along with various analysis tools and customizable display options.
+<p align="center">
+  <b>Play two videos in sync and see exactly what an encode, a resize or a filter changed.</b>
+</p>
 
-`video-compare` can be used to visually compare the impact of codecs, resizing algorithms, and other modifications
-on two video files played in sync. The tool is versatile, allowing videos of differing resolutions, frame rates,
-scanning methods, color formats, dynamic ranges, input protocols, container formats, codecs, or durations.
+<p align="center">
+  <a href="https://github.com/rafmib/video-compare-Mod-by-Rafmib/releases">Download</a>
+  &nbsp;|&nbsp;
+  <a href="https://github.com/rafmib/video-compare-Mod-by-Rafmib/issues">Issues</a>
+  &nbsp;|&nbsp;
+  <a href="https://github.com/pixop/video-compare">Upstream</a>
+</p>
 
-Thanks to FFmpeg's flexibility, `video-compare` is also capable of comparing images or image sequences.
+<p align="center">
+  <img alt="Platform: Windows" src="https://img.shields.io/badge/platform-Windows-0078D6?style=flat-square">
+  <img alt="Language: C++14" src="https://img.shields.io/badge/language-C%2B%2B14-00599C?style=flat-square">
+  <img alt="Licence: GPL v2" src="https://img.shields.io/badge/licence-GPL%20v2-blue?style=flat-square">
+</p>
 
-### What this mod adds over upstream
+<p align="center">
+  <img src="docs/media/hero.jpg" alt="Split view of a source video (left) and a low-bitrate encode (right), with the transport bar at the bottom" width="900">
+</p>
 
-This is a fork of [pixop/video-compare](https://github.com/pixop/video-compare) (upstream version shown first by
-`--version`, followed by `[Mod by Rafmib]`). It tracks upstream and adds:
+`video-compare` shows two videos in one window, played in sync, with a movable split line, a magnifier, a subtraction
+view and stacked layouts. It is built for judging codecs, encoder settings, resizing algorithms, denoisers and other
+processing: you can see where the picture got worse, and by how much. The two inputs may differ in resolution,
+frame rate, scanning method, color format, dynamic range, container, codec or duration, and FFmpeg's flexibility also lets
+it compare images and image sequences.
+
+This is an independent fork of [pixop/video-compare](https://github.com/pixop/video-compare) by Jon Frydensbjerg. It is
+**not affiliated with or endorsed by pixop**; all credit for the original program goes to its authors (see
+[Credits and licence](#credits-and-licence)). The fork keeps following upstream and adds a Windows installer, a settings
+screen, a transport bar, Explorer integration and more, listed below.
+
+> The screenshots show a short extract of *Tears of Steel* (see [Footage credit](#footage-credit)) next to a copy of it
+> re-encoded with x264 at CRF 36, a deliberately poor encode so that the differences are easy to see.
+
+**Jump to:** [Features](#features) | [Install](#install-windows) | [Usage](#usage) | [Controls](#controls) | [Build](#build) | [Credits and licence](#credits-and-licence)
+
+## Features
+
+### Split, zoom and difference views
+
+Move the mouse across the window to slide the split line between the two videos. Scroll to zoom on the pixel under the
+cursor, press `4` to `9` for fixed zoom levels, and hold `Z` (or `C`) to get a magnifier that shows the area around the cursor,
+split between the two videos, in a lower corner.
+
+<p align="center">
+  <img src="docs/media/zoom-loupe.jpg" alt="The magnifier in the lower-left corner showing the same detail of the source and of the encode, the encode being blocky" width="800">
+</p>
+
+Press `0` for the subtraction view, which shows the difference between the two videos, and `Y` or `U` to cycle through
+its variants (luminance only, for example). Identical content shows no difference.
+
+<p align="center">
+  <img src="docs/media/subtraction.jpg" alt="Subtraction view: the left half shows the source, the right half the difference between source and encode" width="800">
+</p>
+
+Prefer both pictures in full? `Shift+M` cycles the layout between the split view, a vertical stack and a horizontal stack
+(`-m vstack` or `-m hstack` on the command line).
+
+<p align="center">
+  <img src="docs/media/side-by-side.jpg" alt="Horizontal stack: the source on the left and the encode on the right" width="900">
+</p>
+
+Comparing a reference against several renditions works too: give more than two files and switch the right video with `Tab`.
+HDR10, HLG, HDR10+ and Dolby Vision sources are shown through one shared tone mapping for both sides, so the comparison is
+fair (see [Usage](#usage)).
+
+### Settings dialog and quick settings
+
+Press `Ctrl+,` (or click the gear button at the right end of the transport bar, then **All settings...**) to open the
+settings dialog. Display, tone and color, playback and seeking, performance and Windows integration settings are in
+tabs. Most apply at once (marked **Live**); start-up settings such as the window at start, 10-bit output, the frame buffer
+or hardware decoding apply at the next launch (marked **Restart**). Everything is saved to a settings file that is read at
+start; `--no-settings-file` ignores it.
+
+<p align="center">
+  <img src="docs/media/settings-display.jpg" alt="The Display tab of the settings dialog: display mode, window at start, UI scale, interface font, application icon and texture filtering" width="800">
+</p>
+
+A click on the gear button opens a **quick settings** popover with the settings you change most often during a comparison:
+tone mapping, exposure, dither, texture filtering, layout, seek accuracy and the loop mode, each with its keyboard
+shortcut. It does not dim or pause the video; a click elsewhere or `Escape` closes it.
+
+<p align="center">
+  <img src="docs/media/quick-settings.jpg" alt="The quick settings popover above the gear button, over the playing comparison" width="800">
+</p>
+
+### Windows Explorer integration
+
+Register a **Video-compare** submenu in the right-click menu of video files, from the **Windows integration** tab (or with
+the Register button of the quick settings popover). It is registered for the current user only and needs no administrator
+rights. Its entries:
+
+- **Compare selected videos**: select two or more videos, right-click one and choose this entry. One window opens with the
+  first file (in natural name order, so `Film 2` comes before `Film 10`) on the left and the others as right videos.
+- **Set as left reference** and **Compare with left reference**: mark a video in one folder as the left side, then
+  right-click a video in another folder to compare it with that reference.
+- **Compare with...**: right-click a video, then choose the left video in a file dialog.
+
+The switches sit next to their labels, with a small preview of the menu on the right. You also choose whether the entries sit
+in the submenu or directly in the menu, and which file types get them. **Unregister** removes everything again.
+
+<p align="center">
+  <img src="docs/media/settings-windows-integration.jpg" alt="The Windows integration tab: registration status, one switch per menu entry, a preview of the right-click menu, placement and file types" width="800">
+</p>
+
+<details>
+<summary>How the menu works</summary>
+
+The default file types are `.mkv`, `.mp4`, `.m2ts`, `.ts`, `.mov`, `.webm` and `.hevc`; `.avi`, `.h264` and `.y4m` can be
+added. The tab follows the application icon you choose. The menu entries start `video-compare-shell.exe`, a small
+program shipped next to `video-compare.exe`. It has no console window and does the work of the menu itself: it gathers the
+files of a multi-selection, remembers the left reference (`left-reference.txt`, next to the settings file), shows the
+file dialog of **Compare with...** and any message, then starts `video-compare.exe` once with the videos. Keep the two
+files in the same folder: **Register** is refused with a message when `video-compare-shell.exe` is missing.
+**Re-register** after moving the program or changing the options.
+
+</details>
+
+Started without any file, `video-compare-shell.exe` (what the Start menu and desktop shortcuts of the setup program run)
+opens a file dialog instead; see [Starting without files](#starting-without-files).
+
+### Automatic updates
+
+Installed and portable copies check GitHub once a day for a newer release and tell you with an **Update available** chip
+in the transport bar. Nothing is downloaded until you click **Install** in the **About** tab, which also shows the new
+version and its release notes. The check can be turned off there. See [Updating](#updating) for what exactly happens.
+
+<p align="center">
+  <img src="docs/media/settings-about-updates.jpg" alt="The About tab with the UPDATES section: an update is available, with Check now and Install buttons and the automatic check switch" width="800">
+</p>
+
+> The update shown here is an illustration: the version number and the release notes line are placeholders.
+
+### More features
 
 - a shared HDR (PQ/HLG) to SDR display transform (`--tone-map-mode mobius|bt2390|off`, `--tone-peak-nits`,
-  `--tone-exposure`, `--tone-look`) computed once per frame in the converter;
-  it replaces upstream's FFmpeg `tonemap` algorithms (`-M/--tone-map-algorithm` and per-side peak/boost options are
-  reported as removed);
+  `--tone-exposure`, `--tone-look`) computed once per frame in the converter; it replaces upstream's FFmpeg `tonemap`
+  algorithms (`-M/--tone-map-algorithm` and the per-side peak and boost options are reported as removed);
 - static blue-noise dithering of 10-bit and HDR sources to 8-bit output (`--no-dither`, `G`);
-- a bottom transport bar, source-aware and asynchronous seeking, automatic video sync and 1:1 pixel zoom (`4`);
-- a quick settings popover (a click on the gear button at the right end of the transport bar) with the settings changed
-  most often during a comparison: tone mapping, exposure, dither, texture filtering, layout, seek accuracy and the loop playing now
-  (Off, Forward, Backward, Ping-pong: the same state as the transport bar's Loop button, not saved),
-  each with its keyboard shortcut where one exists, the Explorer menu status with a Register or Unregister button, and an
-  "All settings..." link; it does not dim or pause the video, and a click elsewhere or Escape closes it;
-- a settings dialog (Ctrl+comma, or "All settings..." in the popover) with display, tone, playback and interface font
-  settings that apply at once ("Live"), start-up settings that apply at the next launch ("Restart": window at start
-  (default size, fit to display, or the last window size; and fullscreen),
-  10 bits per component, automatic crop, frame buffer size and on-demand history, hardware decoding, scope windows),
-  and an About tab with the version, a copy button, the settings folder, an export of the saved settings as an options
-  file and a "Reset all". Everything is saved to a settings file that is read at start (`--no-settings-file` ignores it);
-- a built-in updater for the installed and portable Windows copies (see [Updating](#updating)), and a file picker when
-  the program is started without files (see [Starting without files](#starting-without-files-windows));
+- a bottom transport bar with a seek timeline, frame stepping, loop modes and status chips, source-aware and
+  asynchronous seeking, automatic video sync and 1:1 pixel zoom (`4`);
+- high DPI mode and an automatic UI scale by default on Windows, the window opening on the display under the mouse cursor,
+  and a remembered window size;
 - selectable application icons (`--app-icon`) and a choice of interface font (`--font`);
 - automatic crop detection for mismatched or letterboxed inputs (`--auto-crop`);
+- source frame hints for samples cut from the middle of a film: a separated token such as `F157845` in a file name
+  (`movie.mkv` against `movie-sample F157845.mkv`) makes that file's first frame source frame 157845, and the comparison
+  starts at the first frame both files share;
 - `--frame-buffer-on-demand` and other measured performance work (threaded conversion, upload and text caches,
-  `scripts/Run-PerformanceScenario.ps1`).
+  `scripts/Run-PerformanceScenario.ps1`);
+- everything upstream offers, such as scopes (histogram, vectorscope, waveform), interactive crop, time shift, per-side
+  filters, decoders and hardware acceleration, and image similarity metrics (`M`).
 
-## Installation
+The program prints `[Mod by Rafmib]` after the upstream version in `--version`.
 
-The package-manager installs below provide the upstream `video-compare`, not this mod. For this mod, use the
-Windows releases or [build it yourself](#build).
+## Install (Windows)
 
-### Arch Linux
+Windows 10 or later, 64-bit. Releases are on the [releases page](https://github.com/rafmib/video-compare-Mod-by-Rafmib/releases).
 
-Install [via AUR](https://aur.archlinux.org/packages/video-compare):
+**With the setup program (recommended):**
 
-```sh
-git clone https://aur.archlinux.org/video-compare.git
-cd video-compare
-makepkg -sic
-```
+1. Download `video-compare-<version>-win64-setup.exe` from the latest release.
+2. Run it. It installs for the current user only, without administrator rights, into
+   `%LOCALAPPDATA%\Programs\video-compare`, with a Start menu shortcut, an optional desktop shortcut and an entry in
+   Windows' list of installed apps.
+3. Start **video-compare** from the Start menu and pick your videos (see [Starting without files](#starting-without-files)),
+   or register the Explorer menu from the settings.
 
-### Homebrew
+The uninstaller removes the Explorer menu entries and asks whether to delete the settings.
 
-Install [via Homebrew](https://formulae.brew.sh/formula/video-compare):
+**As a portable copy:**
 
-```sh
-brew install video-compare
-```
+1. Download `video-compare-<version>-win64-portable.zip`.
+2. Extract it anywhere you can write to (a folder of your own, a USB stick).
+3. Run `video-compare-shell.exe` to pick videos, or `video-compare.exe` from a command prompt. The `portable.txt` file in the
+   archive marks the copy as portable; nothing is written outside the folder except the settings file in
+   `%APPDATA%\video-compare` (use `--no-settings-file` to avoid that).
 
-For more advanced use cases, it is also recommended to install [ffmpeg-full](https://formulae.brew.sh/formula/ffmpeg-full)
-instead of the default FFmpeg:
+Both packages already contain FFmpeg, SDL2 and SDL2_ttf, so there is nothing else to install. The release also carries
+`video-compare-<version>-win64-app.zip`, `video-compare-ffmpeg-<version>-win64.zip` and `update.json`: these are what the
+built-in updater downloads (the FFmpeg package only when the FFmpeg version changes), you do not need them by hand.
 
-```sh
-brew install ffmpeg-full
-```
+The packages are not code-signed, so Windows SmartScreen may warn about the setup program the first time.
+`licenses\FFMPEG-SOURCE.txt` in every package says where the source of the bundled FFmpeg build comes from.
+A copy that was only extracted from another zip, or built from source, has neither marker file and never updates itself.
 
-The standard formula is somewhat minimal, while `ffmpeg-full` adds broader codec and format support (e.g., JPEG XL).
-
-### Pre-compiled Windows 10 binaries
-
-Pre-built Windows 10 x86 64-bit releases of this mod are available from the [releases page](../../releases). Each release has
-three ways to get the program:
-
-- **Setup program** (`video-compare-<version>-win64-setup.exe`): installs for the current user only, without administrator
-  rights, into `%LOCALAPPDATA%\Programs\video-compare`, with a Start menu shortcut and an optional desktop shortcut, and
-  an entry in Windows' list of installed apps. The uninstaller also removes the Explorer menu entries and asks whether to
-  delete the settings.
-- **Portable archive** (`video-compare-<version>-win64-portable.zip`): extract it anywhere you can write to (a folder
-  of your own, a USB stick). The `portable.txt` file in the archive marks the copy as portable; nothing is written
-  outside the folder except the settings file in `%APPDATA%\video-compare` (use `--no-settings-file` to avoid that).
-- **Packages for the updater** (`...-win64-app.zip` and `...-ffmpeg-<version>-win64.zip`, plus `update.json`): these are
-  what the built-in updater downloads; you do not need them by hand. The app package has the program and its licences
-  without the FFmpeg, SDL2 and SDL2_ttf libraries; the FFmpeg package has those libraries.
-
-A copy that was only extracted from a zip other than the portable archive, or built from source, has neither marker file
-and never updates itself.
-
-The setup program, the portable archive and the packages are not code-signed, so Windows SmartScreen may warn about the
-setup program the first time. `licenses\FFMPEG-SOURCE.txt` in every package says where the source of the bundled FFmpeg
-build comes from.
-
-#### Starting without files (Windows)
+### Starting without files
 
 Start `video-compare-shell.exe` (this is what the Start menu and desktop shortcuts of the setup program run) without any
 file and it opens a file dialog where you select two or more videos with Ctrl or Shift: the first selected file (in
-natural name order) is the left video and the others are right videos, and `video-compare.exe` starts with them. Cancelling the dialog does
-nothing. Selecting only one file shows a short message, because a comparison needs at least two. Starting
-`video-compare.exe` yourself from a command prompt works as before.
+natural name order) is the left video and the others are right videos, and `video-compare.exe` starts with them.
+Selecting only one file opens a second dialog for the left video. Cancelling a dialog does nothing.
+Double-clicking `video-compare.exe` itself, or dropping one video on it, opens the same dialogs instead of flashing a
+console window. Started from a command prompt, `video-compare.exe` works as before.
 
-#### Updating
+### Updating
 
 The setup program and the portable archive put a marker file (`installed.txt` or `portable.txt`) next to the program. Only a
 copy with a marker, in a folder the current user can write to, takes part in updates. The built-in updater is opt-out and
@@ -128,229 +225,48 @@ never installs anything by itself:
 The updater does not run any other program, writes nothing to the registry and uses no administrator rights. The
 update packages are unpacked with [miniz](https://github.com/richgel999/miniz) (MIT licence).
 
-### Compile from source
-
-[Build it yourself](#build).
-
-## GUI Launchers
-
-### Windows
-
-[Video-Compare GUI](https://github.com/TetzkatLipHoka/VideoCompareGUI) provides a graphical frontend with `video-compare` bundled, so no separate installation is required. Other community options include integration with **Beyond Compare** or **Total Commander**; see the [discussion](https://github.com/pixop/video-compare/issues/81).
-
-### macOS
-
-[Video-Compare GUI (macOS)](https://github.com/suomi35/VideoCompareGUI) is a native macOS frontend with drag-and-drop file selection, graphical configuration, and live command previews. It requires `video-compare` to be pre-installed.
-
-## Screenshots
-
-Visual compare mode:
-![Visual compare mode](docs/images/screenshot_1.jpg?raw=true)
-
-Subtraction mode (plus time-shift, 200% zoom, and magnification):
-![Subtraction mode"](docs/images/screenshot_2.jpg?raw=true)
-
-Vertically stacked mode:
-![Stacked mode"](docs/images/screenshot_3.jpg?raw=true)
+On Linux and macOS, or to install through a package manager (Arch Linux AUR, Homebrew), see the
+[upstream project](https://github.com/pixop/video-compare): those packages provide upstream `video-compare`, not this
+fork. To use the fork there, [build it yourself](#build).
 
 ## Usage
 
-Three defaults depend on the display, so that the window looks right on a scaled 4K monitor without any option:
+On Windows you rarely need the command line: start from the Explorer menu or the Start menu, and change the options in
+the settings dialog (gear button or `Ctrl+,`), which saves them for the next launch. The command line is still there for
+scripts and one-off runs:
 
-- **High DPI mode is on by default on Windows.** The window is sharp (no bitmap stretching by the system) and video
-  pixels are shown "1-to-1" where possible; `-w` and the saved last window size then count drawable pixels. Use
-  `--no-high-dpi` to turn it off (the settings dialog has a **High DPI rendering** switch on the Display tab, a restart
-  setting). `-d` / `--high-dpi` is still accepted, and is how to turn the mode on on other systems, where it is off by
-  default (for example to display UHD 4K video on a Retina 5K display).
-- **The UI scale is automatic.** `--ui-scale auto` (the default) uses the DPI scale of the display the window is on
-  (1.5 at 150 % scaling) and follows the window when it is moved to a display with another scaling. Give a number such
-  as `--ui-scale 1.25` for a fixed scale. In the settings dialog the UI scale row has an **Auto** button next to the
-  stepper (the stepper shows the value in use); pressing - or + switches to a fixed value. A `ui-scale = 1.25` line
-  written by an older version keeps working. Without high-DPI mode Windows already stretches the window itself, so
-  the automatic scale is 1.0.
-- **The window opens on the display under the mouse cursor** (the primary display when the cursor position is not
-  known). `-n` / `--display-number` opens it on a given display instead. Fit to display, the last window size (shrunk
-  to fit that display) and fullscreen use the same display.
+    video-compare [OPTIONS]... LEFT RIGHT [RIGHT2 RIGHT3 ...]
 
-    video-compare video1.mp4 video2.mp4
-    video-compare --no-high-dpi --ui-scale 1.25 -n 1 video1.mp4 video2.mp4
+| Example | What it does |
+|---|---|
+| `video-compare source.mkv encode.mkv` | Compare two videos in split view |
+| `video-compare source.mkv encode1.mkv encode2.mkv` | One reference on the left, several renditions on the right (switch with `Tab`) |
+| `video-compare -m vstack source.mkv encode.mkv` | Stack the videos (`hstack` for side by side) instead of the split view |
+| `video-compare -t 0.080 source.mkv encode.mkv` | Shift the right video by 80 ms when the two are not aligned |
+| `video-compare -l crop=iw:ih-240 -r format=gray source.mkv encode.mkv` | Apply FFmpeg filters to the left (`-l`), right (`-r`) or both (`-i`) inputs |
+| `video-compare path/to/video.mkv __` | Compare a video with itself, e.g. with different filters on each side |
+| `video-compare --tone-map-mode bt2390 hdr_source.mkv hdr_encode.mkv` | Choose the HDR to SDR transform (`mobius`, `bt2390` or `off`) |
+| `video-compare -w 1280x720 source.mkv encode.mkv` | Open the window at a given size (`-W` fits the display) |
+| `video-compare --hwaccel cuda source.mkv encode.mkv` | Decode with hardware acceleration |
 
-When a stream carries no color matrix tag, one is assumed by resolution: BT.2020 NCL for HDR (PQ/HLG), BT.601
-(`smpte170m`) for SD content up to 576 lines high, and BT.709 otherwise (range defaults to limited). Use
-`--color-space` to override. A warning names the matrix actually assumed.
+Run `video-compare --help` for every option. Most of them work as in upstream, whose
+[README](https://github.com/pixop/video-compare#usage) has more examples (demuxers, decoders, per-video options with `::`).
 
-Increase bit depth to 10 bits per color component (8 bits is the default). Fidelity is increased while
-performance takes a hit. Significantly reduces visible banding on systems with a higher grade display
-and driver support for 30-bit color:
+<details>
+<summary><b>HDR tone mapping</b></summary>
 
-    video-compare -b video1.mp4 video2.mp4
+HDR inputs (HDR10, HLG, HDR10+, Dolby Vision) are converted to SDR for display by one shared, static transform, the
+same for every input, so that two encodes of the same source can be compared fairly. HDR side data (MaxCLL, mastering
+display, RPU) is ignored, so a missing tag cannot change the picture.
 
-In 8-bit mode, content with more than 8 bits per component (10-bit video, HDR/tone-mapped output, 16-bit images)
-is quantised to 8 bits with a static 64x64 blue-noise dither instead of plain rounding. The pattern is fixed in
-time and follows the frame coordinates (not the screen, so zooming and panning never re-dither), and both sides use
-the identical pattern, so identical content still gives a zero difference. 8-bit sources are not dithered. Dithering
-is on by default; `--no-dither` selects plain rounding, and the `Dither` / `No dither` transport chip or the `G` key
-toggles it at runtime (the current position is refreshed). It has no effect with `--10-bpc`, where 16-bit samples are
-rounded to 10 bits:
+- `mobius` (default): the Mobius tone curve, source peak 10000 nits.
+- `bt2390`: BT.2408 reference white (203 nits) and a BT.2390 roll-off up to `--tone-peak-nits`.
+- `off` (shown as `Raw HDR`): no tone mapping; the PQ/HLG code values are shown as if they were SDR.
 
-    video-compare --no-dither video1.mp4 video2.mp4
+`--tone-exposure` shifts the exposure of all inputs by -3 to +3 EV. In the status bar, the `Tone` chip cycles the modes
+and the `Expo` chip steps the exposure (`Ctrl+T` and `Ctrl+B` from the keyboard).
 
-Use a specific window size instead of deriving the window size from the video dimensions. The video
-frame will be scaled to fit. If either width or height is left out, the missing value will be calculated
-from the other specified dimension so that aspect ratio is maintained. Useful for downscaling high resolution
-video onto a low resolution display:
-
-    video-compare -w 1280x720 video1.mp4 video2.mp4
-
-Size the window to fit the usable display bounds while maintaining the video’s aspect ratio. This option adjusts
-for elements like taskbars or OS menus. Ideal for maximizing the viewing area while keeping the video dimensions
-proportional to the screen:
-
-    video-compare -W video1.mp4 video2.mp4
-
-In the settings dialog, **Window at start** (Display tab) chooses how the window is sized at the next launch: **Default**
-(from the video dimensions), **Fit to display** (like `-W`) or **Last size**, which reopens the window at the size it had
-when you last quit the program (the size is saved only when the program quits normally, and not while it is fullscreen,
-maximised or minimised; a saved size larger than the display is shrunk to fit it). **Fullscreen** is a separate switch.
-The size is saved in `settings.ini` as `last-window-size = <width>x<height>`, counted like `-w` (drawable pixels with
-high-DPI mode, window units without it); `last-window-size-high-dpi` records which, and a size saved in the other units
-than the next run uses (for example after switching **High DPI rendering**) is not applied once.
-An explicit `-w`, `-W` or `-u` in `video-compare.opt`, `--options-file` or on the command line wins over
-the saved choice for that run (and `-w` or `-W` runs do not change the saved size), and `--no-settings-file` neither
-uses nor saves the size.
-
-Interactive window resizing keeps the opened comparison content aspect ratio by default, including the bottom
-transport bar height. Explicit startup/scripted window sizes and crop/filter-driven relayouts are still
-respected as provided. Use `--aspect-lock off` if you want freeform manual resizing/stretching, or
-`--aspect-lock window` to preserve the initial whole-window ratio.
-
-Automatic in-buffer loop playback, triggered when the buffer fills or end-of-file is reached, streamlines
-video analysis by eliminating the need for manual replay initiation (bidirectional "ping-pong" mode, `pp`, is
-also available):
-
-    video-compare -a on video1.mp4 video2.mp4
-
-Shift the presentation time stamps of the right video instead of assuming the videos are aligned. A
-positive amount has the effect of delaying the left video while negative values conversely delays the
-right video. Useful when videos are slightly out of sync:
-
-    video-compare -t 0.080 video1.mp4 video2.mp4
-
-If an input filename contains a separated source frame token such as `F157845`, video-compare treats that
-file's first decoded frame as source frame 157845. This is useful for sample encodes cut from the middle of
-a film, for example `movie_master.mkv` compared with `sample-MASTER F157845.mov`; startup automatically
-seeks the comparison to the first common hinted source frame.
-
-Display videos stacked vertically at full size without a slider (`hstack` for horizontal stacking is
-also supported):
-
-    video-compare -m vstack video1.mp4 video2.mp4
-
-Perform simpler comparison of a video with itself using double underscore (`__`) as a placeholder. This
-enables tasks such as comparing the video with a time-shifted version of itself or testing various sets
-of filters, without the need to enter the same, potentially long path twice:
-
-    video-compare some/very/long/and/complicated/video/path.mp4 __
-
-Preprocess one or both inputs via a list of FFmpeg video filters specified on the command line
-(see [FFmpeg's video filters documentation](https://ffmpeg.org/ffmpeg-filters.html#Video-Filters)).
-The Swiss Army knife for cropping/padding (comparing videos with different aspect ratios),
-adjusting colors, deinterlacing, denoising, speeding up/slowing down, etc.:
-
-    video-compare -l crop=iw:ih-240 -r format=gray,pad=iw+320:ih:160:0 video1.mp4 video2.mp4
-
-For a normal two-input comparison, video-compare automatically adds a crop filter by default when it can
-match mismatched source dimensions with a centered crop or detect black bars with bounded FFmpeg cropdetect.
-When both decoded videos already have the same dimensions, pixel cropdetect is skipped and the videos are left
-uncropped by default.
-Use `--auto-crop dimension` to keep only the deterministic dimension-based crop and skip pixel cropdetect.
-Use `--auto-crop off` or `--no-auto-crop` to disable automatic crop detection. `--no-auto-filters` disables
-auto-crop together with the other default injected filters such as deinterlacing, display-aspect correction,
-frame-rate harmonization, rotation, and color metadata normalization.
-
-Select a demuxer that cannot be auto-detected (such as VapourSynth):
-
-    video-compare --left-demuxer vapoursynth script.vpy video.mp4
-
-Explicit decoder selection for the right video:
-
-    video-compare --right-decoder h264_cuvid video1.mp4 video2.mp4
-
-Compare an AV1 video against itself with and without film grain synthesis applied (requires `libdav1d`; `export_side_data=film_grain` disables grain synthesis during decoding):
-
-    video-compare --right-decoder libdav1d:export_side_data=film_grain input_av1.mkv __
-
-Set the same hardware acceleration type for both videos:
-
-    video-compare --hwaccel cuda video1.mp4 video2.mp4
-
-Set the hardware acceleration type for the left video only:
-
-    video-compare --left-hwaccel videotoolbox video1.mp4 video2.mp4
-
-HDR inputs (HDR10, HLG, HDR10+, Dolby Vision) are converted to SDR for display by one shared, static transform
-that runs natively in the format converter, identically for every input. It never reads per-file HDR side data
-(MaxCLL, mastering display, HDR10+/Dolby Vision metadata), so two encodes of the same source cannot be tone mapped
-differently just because one of them lost a metadata tag, and it never adapts to the picture. The result then goes
-through the same static blue-noise dither as before. Use `--tone-map-mode` (`-T`) to choose the transform; it is a
-single value shared by all inputs:
-
-- `mobius` (default; `auto` and `on` are aliases): the Mobius tone curve (parameter 0.35, source peak 10000 nits),
-  then a BT.1886 output. An optional preview look, a brightness/contrast/gamma/saturation tweak that lifts blacks to
-  about 3.7 %, is off by default (it hides shadow banding) and is switched on with `--tone-look on` (the settings
-  dialog calls it "Preview look").
-- `bt2390`: a standards-based mapping. BT.2408 reference white (203 nits) is the SDR scale, a BT.2390 EETF rolls the
-  highlights off up to one shared source peak (`--tone-peak-nits`, default 1000), then BT.2020 is converted to BT.709
-  with a luminance-preserving desaturation of out-of-gamut colors.
-- `off` (shown as `PQ brut`): no tone mapping. The PQ/HLG code values are displayed as if they were SDR, through the
-  normal matrix conversion. Use it to inspect the raw signal.
-
-`--tone-exposure` shifts the exposure of all inputs by -3 to +3 EV (0.5 steps, default 0) before the tone curve; it
-has no effect with `--tone-map-mode off`. HLG sources are decoded with the BT.2100 inverse OETF and OOTF for a
-1000-nit display and then follow the same profile. SDR inputs pass through unchanged; non-BT.709 SDR inputs are
-color-normalized unless the mode is `off`. Dolby Vision profile 5 (IPT-PQ-c2) has no usable base layer, so it is
-converted to PQ BT.2020 by `libplacebo` (using the RPU, no tone mapping) before the shared transform; without
-`libplacebo` in the FFmpeg build its colors are wrong and a warning is shown. When only some inputs are HDR, a
-warning is shown: this is often an encode that lost its transfer tag.
-
-    video-compare hdr_source.mkv hdr_encode.mkv
-    video-compare --tone-map-mode bt2390 --tone-peak-nits 4000 hdr_source.mkv hdr_encode.mkv
-    video-compare --tone-map-mode off hdr_source.mkv hdr_encode.mkv
-
-The old `left:right` form of `--tone-map-mode` is still accepted but only the left value is used (with a warning),
-and `rel` maps to `mobius` with a warning. The per-side tone options `--tone-map-curve`, `--tone-map-engine`,
-`--libplacebo-map`, `--libplacebo-peak-detect`, `--libplacebo-dolbyvision`, `--boost-tone` (`-B`),
-`--left-peak-nits` (`-L`) and `--right-peak-nits` (`-R`) were removed and give an error that names the replacement
-(`--tone-map-mode`, `--tone-exposure`, `--tone-peak-nits`). The same keys are rejected in right video
-specifications.
-
-In the bottom status bar, the `Tone` chip cycles `PQ brut`, `SDR Mobius` and `SDR BT.2390` (click, or
-right click / Shift+click to go back) and the `Expo` chip steps the exposure in 0.5 EV steps (click `+`, right
-click or Shift+click `-`, wrapping at the ends; hidden in `PQ brut`). Both apply to all inputs and refresh the
-current frame.
-
-Apply common filters to both videos and extend them with additional side-specific filters using the
-placeholder resolution functionality. This structure also works for demuxer, decoder, and hardware
-acceleration settings:
-
-    video-compare -i yadif,hqdn3d -l setfield=bff,__ -r __,scale=iw/2:ih/2 video1.mp4 video2.mp4
-
-Compare a reference (left) video against multiple renditions (right) by specifying more than two input paths.
-Useful for comparing a reference encode to multiple renditions (e.g. different bitrates or encoder settings),
-or for comparing ground truth, input, and model output in one session. Command-line settings are shared for all
-right videos, and the active right video can be switched within the UI:
-
-    video-compare reference.mp4 rendition1.mp4 rendition2.mp4
-
-Override any command-line option for individual right videos using the `::` separator. Global settings
-apply to all right videos by default, but can be overridden per-video:
-
-    video-compare -r yadif input.mp4 output1.mp4 \
-        output2.mp4::filters=__,scale=1920:-1 \
-        output3.mp4::filters=::hwaccel=videotoolbox
-
-The above features can be combined in any order, of course. Launch `video-compare` without any arguments to
-see all supported options.
+</details>
 
 ## Configuration file
 
@@ -368,7 +284,11 @@ You can specify multiple options in the file. For a configuration stored elsewhe
 
 ## Controls
 
-### Basic
+Press `H` in the program for the on-screen help, or run `video-compare --show-controls`. `Ctrl+,` opens the settings dialog
+(see [Settings dialog and quick settings](#settings-dialog-and-quick-settings)). The long key lists are folded below.
+
+<details>
+<summary><b>Basic keyboard shortcuts</b></summary>
 
 - `H`: Toggle on-screen help text for controls
 - `V`: Toggle video info overlay
@@ -405,7 +325,10 @@ You can specify multiple options in the file. For a configuration stored elsewhe
 - `+`: Time-shift right video 1 frame forward
 - `-`: Time-shift right video 1 frame backward
 
-### Advanced
+</details>
+
+<details>
+<summary><b>Advanced keyboard shortcuts</b></summary>
 
 - `P`: Print mouse position and pixel value under cursor to console
 - `M`: Print image similarity metrics to console
@@ -444,24 +367,26 @@ You can specify multiple options in the file. For a configuration stored elsewhe
 - `Ctrl+W`: Restore startup window size
 - `Ctrl+Shift+W`: Save current window size
 - `Ctrl+Shift+1..0`: Switch directly to right video 1–10
-- `Ctrl+T` / `Ctrl+Shift+T`: Cycle the tone mode (PQ brut / SDR Mobius / SDR BT.2390) forward/backward for all inputs
-- `Ctrl+B` / `Ctrl+Shift+B`: Exposure +/- 0.5 EV for all inputs (hidden in PQ brut)
+- `Ctrl+T` / `Ctrl+Shift+T`: Cycle the tone mode (Raw HDR / SDR Mobius / SDR BT.2390) forward/backward for all inputs
+- `Ctrl+B` / `Ctrl+Shift+B`: Exposure +/- 0.5 EV for all inputs (hidden in Raw HDR)
 - `Ctrl+C` / `Cmd+C`: Copy the current timestamp of the left video to the clipboard
 - `Ctrl+V` / `Cmd+V`: Paste a timestamp from the clipboard and seek to that position
 - `Ctrl` + `+/-`: Time-shift right video by 10 frames
 - `Alt` + `+/-`: Time-shift right video by 100 frames
 
+</details>
+
 ### Mouse Controls
 
 Move the mouse horizontally to adjust the movable slider position.
 
-Use the mouse wheel to zoom in/out on the pixel under the cursor. Pan the view by moving the mouse while holding down the right button.
+Scroll the mouse wheel up to zoom in and down to zoom out, on the pixel under the cursor. Pan the view by moving the mouse while holding down the right button.
 
 Use the bottom timeline to seek. Click or drag the timeline for absolute time navigation. You can also left-click the video area to seek by horizontal position, matching the original quick-seek behavior.
 
 Use the bottom transport buttons for play/pause, frame stepping, short seeks, loop mode, and active right-video switching. The Loop button cycles `OFF`, `FW` (loop forward), `BW` (loop backward, as the Play backward button) and `PP` (ping-pong).
 
-The bottom status row shows compact comparison state, including left/right video info, active right index, current time, display mode, seek mode, seek accuracy, tone mode, exposure (not in PQ brut), playback speed, right offset, loop mode, and buffer position. Click the `Tone` chip to cycle `PQ brut`, `SDR Mobius` and `SDR BT.2390`, and the `Expo` chip to step the exposure.
+The bottom status row shows compact comparison state, including left/right video info, active right index, current time, display mode, seek mode, seek accuracy, tone mode, exposure (not in Raw HDR), playback speed, right offset, loop mode, and buffer position. Click the `Tone` chip to cycle `Raw HDR`, `SDR Mobius` and `SDR BT.2390`, and the `Expo` chip to step the exposure.
 
 When HDR content-light metadata is present, the HUD also shows compact lower-corner labels for each visible
 side, such as `MaxCLL 1082 nits | MaxFALL 664 nits`. These labels are useful for spotting different HDR tags
@@ -475,40 +400,29 @@ Availability may depend on conflicts with application shortcuts or operating sys
 
 ## Build
 
-### Requirements
+The Windows build is what the releases are made from. For Linux and macOS, follow the build instructions of the
+[upstream project](https://github.com/pixop/video-compare); the fork's sources build there too, with the system FFmpeg, SDL2
+and SDL2_ttf development packages, but only Windows is tested and released.
 
-Requires FFmpeg headers and development libraries to be installed, along with SDL2 and
-its TrueType font rendering add on (libsdl2_ttf). SDL2 version 2.0.10 or later is now
-specifically required for subpixel accuracy rendering capabilities. Users may need to
-upgrade their existing SDL2 installation before compiling.
+### Windows
 
-On Debian GNU/Linux the required development packages can be installed via `apt`:
-
-```sh
-apt install build-essential libavformat-dev libavcodec-dev libavfilter-dev libavutil-dev libswscale-dev libswresample-dev libsdl2-dev libsdl2-ttf-dev
-```
-
-On Fedora Linux the required development packages can be installed via `dnf`:
+Requirements: a MinGW-w64 toolchain with GNU Make (for example [w64devkit](https://github.com/skeeto/w64devkit), or the
+`mingw-w64-x86_64-gcc`, `mingw-w64-x86_64-make` and `mingw-w64-x86_64-binutils` packages of MSYS2 MINGW64), plus `wget`,
+`unzip`, `tar` and `7z` for the dependency script. The script downloads the pinned FFmpeg, SDL2 and SDL2_ttf development
+packages, checks their SHA-256 and unpacks them next to the sources (the versions are in `windows_deps.mk`):
 
 ```sh
-dnf install make gcc-c++ ffmpeg-devel SDL2-devel SDL2_ttf-devel
+./download_and_extract_windows_deps.sh ffmpeg
+./download_and_extract_windows_deps.sh sdl2
+./download_and_extract_windows_deps.sh sdl2_ttf
+make -j8
 ```
 
-### Instructions
-
-Compile the source code via GNU Make:
-
-```sh
-make
-```
-
-The linked `video-compare` executable will be created in the repository root. To perform a system wide installation:
-
-```sh
-make install
-```
-
-Note that root privileges are required to perform this operation in most environments (hint: use e.g. `sudo`).
+(`mingw32-make -j8` with MSYS2.) The build produces three programs in the repository root: `video-compare.exe` (the
+comparison program), `video-compare-shell.exe` (the launcher used by the Explorer menu and the Start menu shortcuts) and
+`video-compare-update.exe` (the updater helper). Run them with the DLL folders of FFmpeg, SDL2 and SDL2_ttf on `PATH`, or
+copy the DLLs next to the programs. `scripts\Publish-Release.ps1` builds the release packages (setup program, portable
+archive and updater packages) from a finished build. `make check` runs the unit tests.
 
 ## Notes
 
@@ -530,56 +444,42 @@ Note that root privileges are required to perform this operation in most environ
 - `hybrid`: It shows a fast preview after longer seeks, then refines toward the exact target frame.
 - `exact`: Most precise seeking. It waits for the pipeline to land on the requested frame, which can feel slower.
 
-## Practical tips
-
-### Explorer context menu (Windows)
-
-`video-compare` can add a **Video-compare** submenu to the right-click menu of video files, for the current user only and
-without administrator rights. Open the settings (**Ctrl+,**, or the gear button and **All settings...**), go to **Windows
-integration** and click **Register** (the quick settings popover of the gear button also has a Register / Unregister button). **Unregister** removes it again; **Re-register** after moving `video-compare.exe` or changing the options.
-
-The entries of the submenu:
-
-- **Compare selected videos**: select two or more videos, right-click one and choose this entry. One window opens with the
-  first file (in natural name order, so `Film 2` comes before `Film 10`) on the left and the others as right videos.
-- **Set as left reference** and **Compare with left reference**: mark a video in one folder as the left side, then
-  right-click a video in another folder to compare it with that reference.
-- **Compare with...**: right-click a video, then choose the left video in a file dialog.
-
-The switches sit next to their labels, with a small preview of the menu on the right. The tab also chooses whether the entries sit in the submenu or directly in the menu, which entries and which file types
-(`.mkv`, `.mp4`, `.m2ts`, `.ts`, `.mov`, `.webm`, `.hevc`, and optionally `.avi`, `.h264`, `.y4m`) get them, and follows
-the application icon you choose. The menu entries start `video-compare-shell.exe`, a small program shipped next to
-`video-compare.exe`. It has no console window and does the work of the menu itself: it gathers the files of a
-multi-selection, remembers the left reference (`left-reference.txt`, next to the settings file), shows the file dialog of
-**Compare with...** and any message, then starts `video-compare.exe` once with the videos. Keep the two files in the
-same folder: **Register** is refused with a message when `video-compare-shell.exe` is missing, because
-`video-compare.exe` itself no longer understands the menu commands.
-
 ## Contributing
 
-We're always looking for ways to improve and expand the tool. Your feedback and contributions are appreciated.
+We're always looking for ways to improve and expand the tool. Your feedback and contributions are appreciated: open an
+[issue](https://github.com/rafmib/video-compare-Mod-by-Rafmib/issues) for bugs and ideas. Changes to the parts that come
+from upstream may be better proposed to the [upstream project](https://github.com/pixop/video-compare) too.
 
 ## Credits and licence
 
 This is a modified version of [video-compare](https://github.com/pixop/video-compare), which was created by
-Jon Frydensbjerg (pixop; email: jon@pixop.com). The upstream code is mainly based on the excellent video player
-GitHub project: https://github.com/pockethook/player
+Jon Frydensbjerg (pixop) and is maintained with the help of its community. The upstream code is mainly based on the
+excellent video player GitHub project: https://github.com/pockethook/player
 
 The modifications (2026) are by Rafmib: the settings dialog and settings file, the bottom transport bar and
 source-aware seeking, the shared HDR to SDR tone mapping options, automatic crop detection, the on-demand frame buffer
-and other performance work, blue-noise dithering, selectable application icons and the interface font choice.
+and other performance work, blue-noise dithering, selectable application icons, the interface font choice, the Explorer
+integration, the installer and the updater.
 
 Third-party parts (see [licenses/THIRD-PARTY-NOTICES.txt](licenses/THIRD-PARTY-NOTICES.txt) for the licence texts):
 
-- [FFmpeg](https://github.com/FFmpeg/FFmpeg) (decoding, filters, scaling), [SDL2](https://github.com/libsdl-org/SDL)
-  and [SDL2_ttf](https://github.com/libsdl-org/SDL_ttf);
-- [stb](https://github.com/nothings/stb) (`stb_image_write.h`);
+- [FFmpeg](https://github.com/FFmpeg/FFmpeg) (decoding, filters, scaling; the Windows packages bundle the Gyan.dev
+  GPL full shared build), [SDL2](https://github.com/libsdl-org/SDL) and [SDL2_ttf](https://github.com/libsdl-org/SDL_ttf)
+  (zlib licence);
+- [stb](https://github.com/nothings/stb) (`stb_image_write.h`, MIT licence);
 - [miniz](https://github.com/richgel999/miniz) (MIT licence, `third_party/miniz.c`): unpacks the update packages in
   `video-compare-update.exe`;
-- the embedded fonts Source Code Pro (SIL Open Font License 1.1) and Inter (SIL Open Font License 1.1,
+- the embedded fonts Source Code Pro and Inter (SIL Open Font License 1.1,
   [licenses/LICENSE-Inter-OFL-1.1.txt](licenses/LICENSE-Inter-OFL-1.1.txt));
 - the Mobius tone curve, after the `tonemap` filter of FFmpeg (`vf_tonemap`), and the BT.2390 EETF, after
   ITU-R BT.2390.
+
+### Footage credit
+
+The screenshots in this README were made from the open movie
+[*Tears of Steel*](https://mango.blender.org/) (c) Blender Foundation | mango.blender.org, released under the
+[Creative Commons Attribution 3.0](https://creativecommons.org/licenses/by/3.0/) licence. A cropped extract of the
+1080p version was compared with a copy of itself re-encoded with x264 at CRF 36.
 
 ### License
 

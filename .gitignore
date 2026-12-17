@@ -83,6 +83,9 @@ AGENTS.md
 docs/*.md
 docs/debug/
 docs/images/transport-control-bar-mockup.*
+# README pictures (rendered from free footage) are tracked, in any of the two formats
+!/docs/media/*.png
+!/docs/media/*.jpg
 
 # Licence texts of the bundled libraries are tracked although *.txt is ignored (FFMPEG-SOURCE.txt, above, stays generated)
 !licenses/LICENSE-*.txt
