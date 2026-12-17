@@ -443,7 +443,7 @@ try {
     $exists = Invoke-Native $gh.Source @('release', 'view', $Version, '--repo', $Repo)
     if ($exists.ExitCode -eq 0) { throw "A release $Version already exists in $Repo." }
     # A draft first, so the updater (which asks for the latest published release) never sees a release with missing files.
-    $create = Invoke-Native $gh.Source @('release', 'create', $Version, '--repo', $Repo, '--draft', '--target', $headSha, '--title', "video-compare Mod by Rafmib $Version", '--notes-file', $notesFile)
+    $create = Invoke-Native $gh.Source @('release', 'create', $Version, '--repo', $Repo, '--draft', '--target', $headSha, '--title', "video-compare-$Version-[Mod-by-Rafmib]", '--notes-file', $notesFile)
     $create.Output | ForEach-Object { Write-Host $_ }
     if ($create.ExitCode -ne 0) { throw 'gh release create failed.' }
     $up = Invoke-Native $gh.Source (@('release', 'upload', $Version, '--repo', $Repo) + $files)
