@@ -38,6 +38,8 @@ tests/test_row_workers$(EXE): TEST_LIBS = -pthread
 
 tests/test_playback_timing$(EXE): TEST_LIBS = $(LDLIBS)
 
+tests/test_decoded_pts$(EXE): TEST_LIBS = $(LDLIBS)
+
 tests/test_playback_seek$(EXE): TEST_LIBS = $(LDLIBS)
 
 tests/test_playback_navigation$(EXE): TEST_LIBS = $(LDLIBS)

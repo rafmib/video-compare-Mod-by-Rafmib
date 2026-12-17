@@ -4,6 +4,7 @@
 #include <iostream>
 #include <string>
 #include <thread>
+#include "decoded_pts.h"
 #include "ffmpeg.h"
 #include "string_utils.h"
 
@@ -226,8 +227,8 @@ bool VideoDecoder::receive(AVFrame* frame, Demuxer* demuxer) {
   const bool use_avframe_state = trust_decoded_pts_ || next_pts_ == AV_NOPTS_VALUE || is_key || frame->pts == first_pts_;
   const int64_t avframe_pts = frame->pts != AV_NOPTS_VALUE ? frame->pts : (frame->best_effort_timestamp != AV_NOPTS_VALUE ? frame->best_effort_timestamp : 0);
 
-  // use an increasing timestamp via pkt_duration between keyframes; otherwise, fall back to the best effort timestamp when PTS is not available
-  frame->pts = (use_avframe_state || (next_pts_ + 1) == avframe_pts) ? avframe_pts : next_pts_;
+  // use an increasing timestamp via pkt_duration between keyframes unless the decoded one only differs by rounding; otherwise, fall back to the best effort timestamp when PTS is not available
+  frame->pts = decoded_pts::resolve(use_avframe_state, avframe_pts, next_pts_, ffmpeg::frame_duration(frame));
 
   if (rewrite_duration_) {
     const auto derive_input = DurationDeriver::Input{ffmpeg::frame_duration(frame), metadata_duration(demuxer, frame), avframe_pts, previous_pts_, previous_pts_ != AV_NOPTS_VALUE};
