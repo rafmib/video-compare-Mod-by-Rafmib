@@ -22,6 +22,7 @@ extern "C" {
 #define O_BINARY 0
 #endif
 #else
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 

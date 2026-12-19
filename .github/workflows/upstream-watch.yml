@@ -1,0 +1,62 @@
+# Once a week, lists the commits of pixop/video-compare that this fork does not have yet in one issue, which is updated
+# in place and closed when nothing is missing. It never merges anything.
+name: Upstream watch
+
+on:
+  schedule:
+    - cron: "17 6 * * 1" # Mondays, 06:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: upstream-watch
+
+jobs:
+  watch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Compare with upstream and update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: "Upstream: new commits in pixop/video-compare"
+        run: |
+          set -euo pipefail
+          git fetch --no-tags https://github.com/pixop/video-compare.git master:refs/remotes/upstream/master
+          count="$(git rev-list --count HEAD..refs/remotes/upstream/master)"
+          echo "Missing upstream commits: $count" | tee -a "$GITHUB_STEP_SUMMARY"
+          issue="$(gh issue list -R "$GITHUB_REPOSITORY" --state open --author "app/github-actions" --limit 100 --json number,title --jq 'map(select(.title == env.TITLE)) | .[0].number // empty')"
+
+          if [ "$count" -eq 0 ]; then
+            if [ -n "$issue" ]; then
+              gh issue close "$issue" -R "$GITHUB_REPOSITORY" --comment "Everything from upstream is merged."
+            fi
+            exit 0
+          fi
+
+          base="$(git merge-base HEAD refs/remotes/upstream/master)"
+          head="$(git rev-parse refs/remotes/upstream/master)"
+          {
+            echo "$count commit(s) of upstream \`master\` are not in this fork."
+            echo
+            echo "[See the changes](https://github.com/pixop/video-compare/compare/$base...$head)"
+            echo
+            # In a code block, so that names and #numbers of the messages neither notify people nor link to unrelated issues.
+            echo '~~~~text'
+            git log --no-merges --max-count=200 --date=short --format='%h %ad %s' HEAD..refs/remotes/upstream/master | tr -d '~'
+            echo '~~~~'
+          } > body.md
+          cat body.md >> "$GITHUB_STEP_SUMMARY"
+
+          if [ -n "$issue" ]; then
+            gh issue edit "$issue" -R "$GITHUB_REPOSITORY" --body-file body.md
+          else
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$TITLE" --body-file body.md
+          fi

@@ -3,7 +3,7 @@
   Builds the release packages of video-compare Mod by Rafmib on this machine and, only with -Upload, publishes them as a GitHub release.
 
 .DESCRIPTION
-  No GitHub Actions are involved. The script:
+  Runs on this machine; .github/workflows/release.yml also runs it, without -Upload, to prepare a draft release from a pushed tag. The script:
     1. reads the release version from src/version.cpp (VersionInfo::mod_version, "<upstream date>-mod.<n>"),
     2. checks the git tree (clean, HEAD tagged) and that OutDir is new or empty,
     3. builds with the normal make command (skip with -NoBuild; -ExeDir takes the executables from another folder),

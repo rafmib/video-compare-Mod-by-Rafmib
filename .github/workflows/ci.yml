@@ -1,0 +1,185 @@
+# Builds the program and runs the unit and integration tests on Windows, Linux and macOS.
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "ci/**"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch replaces the run in progress.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows
+    runs-on: windows-2025
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up MSYS2 (MINGW64)
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
+        with:
+          # The same import libraries and DLLs as the releases (windows_deps.mk), so what is tested is what ships.
+          msystem: MINGW64
+          suppress-deprecation-warnings: msystem-mingw64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-make
+            mingw-w64-x86_64-binutils
+            coreutils
+            wget
+            unzip
+            tar
+            p7zip
+
+      - name: Cache FFmpeg, SDL2 and SDL2_ttf
+        id: deps
+        uses: actions/cache@v5
+        with:
+          path: |
+            ffmpeg-*-full_build-shared
+            SDL2-devel-*-mingw
+            SDL2_ttf-devel-*-mingw
+            licenses/FFMPEG-SOURCE.txt
+          key: windows-deps-${{ hashFiles('windows_deps.mk', 'download_and_extract_windows_deps.sh') }}
+
+      - name: Download FFmpeg, SDL2 and SDL2_ttf
+        if: steps.deps.outputs.cache-hit != 'true'
+        timeout-minutes: 10
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # A stalled connection is dropped and retried (wget waits 15 minutes by default).
+          printf 'timeout = 30\ntries = 5\nwaitretry = 5\n' > ~/.wgetrc
+          for dep in ffmpeg sdl2 sdl2_ttf; do bash ./download_and_extract_windows_deps.sh "$dep"; done
+
+      - name: Put the libraries on the PATH of the tests
+        run: |
+          set -euo pipefail
+          # Programs and tests find their DLLs (and the tests the ffmpeg command) there.
+          {
+            echo "export PATH=\"$(echo "$PWD"/ffmpeg-*-full_build-shared/bin):$(echo "$PWD"/SDL2-devel-*-mingw/SDL2-*/x86_64-w64-mingw32/bin):$(echo "$PWD"/SDL2_ttf-devel-*-mingw/SDL2_ttf-*/x86_64-w64-mingw32/bin):\$PATH\""
+          } > ~/vc-env.sh
+          cat ~/vc-env.sh
+
+      - name: Build
+        run: mingw32-make -j"$(nproc)"
+
+      - name: Check the split between the executables
+        run: mingw32-make check-exe-split
+
+      - name: Unit tests
+        run: |
+          set -euo pipefail
+          . ~/vc-env.sh
+          mingw32-make -j"$(nproc)" check
+
+      - name: Integration tests
+        run: |
+          set -euo pipefail
+          . ~/vc-env.sh
+          mingw32-make -j"$(nproc)" integration
+
+      - name: Strip the executables
+        run: strip -s video-compare.exe video-compare-shell.exe video-compare-update.exe
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: video-compare-windows-x86_64
+          path: |
+            video-compare.exe
+            video-compare-shell.exe
+            video-compare-update.exe
+            README.md
+            LICENSE.md
+            licenses/
+          retention-days: 14
+
+  linux:
+    name: Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential ffmpeg libavformat-dev libavcodec-dev libavfilter-dev libavutil-dev \
+            libswscale-dev libswresample-dev libsdl2-dev libsdl2-ttf-dev xvfb xauth libgl1-mesa-dri
+
+      - name: Build
+        run: make -j"$(nproc)"
+
+      - name: Unit tests
+        run: make -j"$(nproc)" check
+
+      - name: Accelerated progress rendering equivalence (Mesa OpenGL)
+        run: |
+          xvfb-run -a -s '-screen 0 1280x720x24 +extension GLX' ./tests/test_progress_dots --accelerated
+          SDL_RENDER_LINE_METHOD=2 xvfb-run -a -s '-screen 0 1280x720x24 +extension GLX' ./tests/test_progress_dots --accelerated
+
+      - name: Integration tests
+        run: make -j"$(nproc)" integration
+
+      - name: Strip the executable
+        run: strip video-compare
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: video-compare-linux-x86_64
+          path: |
+            video-compare
+            README.md
+            LICENSE.md
+            licenses/
+          retention-days: 14
+
+  macos:
+    name: macOS
+    runs-on: macos-15 # Apple Silicon
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install dependencies
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+        run: brew install ffmpeg sdl2 sdl2_ttf
+
+      - name: Build
+        run: make -j"$(sysctl -n hw.ncpu)"
+
+      - name: Unit tests
+        run: make -j"$(sysctl -n hw.ncpu)" check
+
+      - name: Integration tests
+        run: make -j"$(sysctl -n hw.ncpu)" integration
+
+      - name: Strip the executable
+        run: strip video-compare
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: video-compare-macos-arm64
+          path: |
+            video-compare
+            README.md
+            LICENSE.md
+            licenses/
+          retention-days: 14

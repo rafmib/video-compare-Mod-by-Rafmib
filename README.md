@@ -17,7 +17,8 @@
 </p>
 
 <p align="center">
-  <img alt="Platform: Windows" src="https://img.shields.io/badge/platform-Windows-0078D6?style=flat-square">
+  <a href="https://github.com/rafmib/video-compare-Mod-by-Rafmib/actions/workflows/ci.yml"><img alt="CI status" src="https://img.shields.io/github/actions/workflow/status/rafmib/video-compare-Mod-by-Rafmib/ci.yml?branch=main&label=CI&style=flat-square"></a>
+  <img alt="Platforms: Windows, Linux, macOS" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-0078D6?style=flat-square">
   <img alt="Language: C++14" src="https://img.shields.io/badge/language-C%2B%2B14-00599C?style=flat-square">
   <img alt="Licence: GPL v2" src="https://img.shields.io/badge/licence-GPL%20v2-blue?style=flat-square">
 </p>
@@ -265,9 +266,12 @@ never installs anything by itself:
 The updater does not run any other program, writes nothing to the registry and uses no administrator rights. The
 update packages are unpacked with [miniz](https://github.com/richgel999/miniz) (MIT licence).
 
-On Linux and macOS, or to install through a package manager (Arch Linux AUR, Homebrew), see the
-[upstream project](https://github.com/pixop/video-compare): those packages provide upstream `video-compare`, not this
-fork. To use the fork there, [build it yourself](#build).
+### Linux and macOS
+
+[Build it yourself](#linux-and-macos-1): it takes a few commands and uses the FFmpeg and SDL2 of your system. The comparison
+program is the same; the setup program, the Explorer menu and the built-in updater exist on Windows only.
+
+The packages of Arch Linux (AUR) and Homebrew provide upstream `video-compare`, not this fork.
 
 ## Usage
 
@@ -524,9 +528,7 @@ Availability may depend on conflicts with application shortcuts or operating sys
 
 ## Build
 
-The Windows build is what the releases are made from. For Linux and macOS, follow the build instructions of the
-[upstream project](https://github.com/pixop/video-compare); the fork's sources build there too, with the system FFmpeg, SDL2
-and SDL2_ttf development packages, but only Windows is tested and released.
+Every change is built and tested on Windows, Ubuntu 24.04 and macOS (Apple Silicon) by GitHub Actions.
 
 ### Windows
 
@@ -547,6 +549,30 @@ comparison program), `video-compare-shell.exe` (the launcher used by the Explore
 `video-compare-update.exe` (the updater helper). Run them with the DLL folders of FFmpeg, SDL2 and SDL2_ttf on `PATH`, or
 copy the DLLs next to the programs. `scripts\Publish-Release.ps1` builds the release packages (setup program, portable
 archive and updater packages) from a finished build. `make check` runs the unit tests.
+
+### Linux and macOS
+
+Install the compiler and the libraries, on Ubuntu 24.04 or Debian:
+
+```sh
+sudo apt-get install build-essential libavformat-dev libavcodec-dev libavfilter-dev libavutil-dev \
+  libswscale-dev libswresample-dev libsdl2-dev libsdl2-ttf-dev
+```
+
+or on macOS with [Homebrew](https://brew.sh):
+
+```sh
+brew install ffmpeg sdl2 sdl2_ttf
+```
+
+then build and start the program from the repository root:
+
+```sh
+make -j8
+./video-compare left.mkv right.mkv
+```
+
+`make check` runs the unit tests and `make integration` the integration tests (they need the `ffmpeg` command).
 
 ## Notes
 

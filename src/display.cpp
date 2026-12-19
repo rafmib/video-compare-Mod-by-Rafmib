@@ -30,7 +30,7 @@
 #include "transport_button_art.h"
 #include "vmaf_calculator.h"
 #ifdef _WIN32
-#include "SDL_syswm.h"
+#include <SDL2/SDL_syswm.h>
 #endif
 #include "window_fit.h"
 #include "window_size_setting.h"

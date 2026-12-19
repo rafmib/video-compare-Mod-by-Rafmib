@@ -1,0 +1,182 @@
+# Prepares a release when a version tag (YYYYMMDD-mod.<n>) is pushed: builds the packages on GitHub's machines, attests where
+# they come from, and leaves them in a DRAFT release. Nobody sees a draft, and the built-in updater ignores it, until it is
+# published by hand. The text of an annotated tag (git tag -a) becomes the release notes shown by the updater.
+# Started by hand, or by a change of the packaging files on a ci/ branch, it is a dry run: the packages are only workflow artifacts.
+name: Release
+
+on:
+  push:
+    tags:
+      - "20[0-9][0-9][0-9][0-9][0-9][0-9]-mod.*"
+    branches:
+      - "ci/**"
+    paths:
+      - .github/workflows/release.yml
+      - scripts/Publish-Release.ps1
+      - scripts/Check-Defender.ps1
+      - packaging/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  windows:
+    name: Windows packages
+    runs-on: windows-2025
+    timeout-minutes: 40
+    env:
+      # The compiler of the local releases. Update the version and the hash together.
+      W64DEVKIT_VERSION: "2.8.0"
+      W64DEVKIT_SHA256: 6252bf34fe2231a55ac7f03d482b36d2c7c58697990551bba508102cfb3f342e
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
+        with:
+          msystem: MINGW64
+          suppress-deprecation-warnings: msystem-mingw64
+          install: wget unzip tar p7zip
+
+      - name: Download the compiler and the libraries
+        shell: msys2 {0}
+        timeout-minutes: 10
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # A stalled connection is dropped and retried (wget waits 15 minutes by default).
+          printf 'timeout = 30\ntries = 5\nwaitretry = 5\n' > ~/.wgetrc
+          archive="w64devkit-x64-$W64DEVKIT_VERSION.7z.exe"
+          mkdir -p build-deps
+          wget -q -O "build-deps/$archive" "https://github.com/skeeto/w64devkit/releases/download/v$W64DEVKIT_VERSION/$archive"
+          echo "$W64DEVKIT_SHA256  build-deps/$archive" | sha256sum -c -
+          7z x -y -obuild-deps "build-deps/$archive" > /dev/null
+          for dep in ffmpeg sdl2 sdl2_ttf; do bash ./download_and_extract_windows_deps.sh "$dep"; done
+
+      - name: Build the packages
+        shell: pwsh
+        env:
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/') }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $options = @{ OutDir = "$env:RUNNER_TEMP\packages"; Jobs = [int]$env:NUMBER_OF_PROCESSORS }
+          if ($env:IS_TAG -eq 'true') {
+            $options.Version = $env:TAG   # the script refuses a tag that differs from src/version.cpp
+            # The checkout may hold a lightweight copy of an annotated tag: fetch the real one for its text.
+            git fetch --quiet --force --depth=1 origin "refs/tags/${env:TAG}:refs/tags/${env:TAG}"
+            if ((git cat-file -t "refs/tags/$env:TAG") -eq 'tag') {
+              $notes = "$env:RUNNER_TEMP\notes.md"
+              (git for-each-ref --format='%(contents:subject)%0a%0a%(contents:body)' "refs/tags/$env:TAG") -join "`n" | Set-Content -LiteralPath $notes -Encoding utf8
+              $options.Notes = $notes
+            }
+          }
+          .\scripts\Publish-Release.ps1 @options
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages-windows
+          path: |
+            ${{ runner.temp }}/packages/*.zip
+            ${{ runner.temp }}/packages/*.exe
+            ${{ runner.temp }}/packages/update.json
+          if-no-files-found: error
+
+  unix:
+    name: ${{ matrix.name }} package
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          - name: Linux
+            runner: ubuntu-24.04
+            suffix: linux-x86_64-ubuntu24.04
+          - name: macOS
+            runner: macos-15
+            suffix: macos-arm64
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libavformat-dev libavcodec-dev libavfilter-dev libavutil-dev \
+            libswscale-dev libswresample-dev libsdl2-dev libsdl2-ttf-dev
+
+      - name: Install dependencies (macOS)
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+        run: brew install ffmpeg sdl2 sdl2_ttf
+
+      - name: Build and package
+        env:
+          SUFFIX: ${{ matrix.suffix }}
+        run: |
+          set -euo pipefail
+          make -j"$(getconf _NPROCESSORS_ONLN)"
+          strip video-compare
+          version="$(sed -n 's/.*VersionInfo::mod_version *= *"\([^"]*\)".*/\1/p' src/version.cpp)"
+          ./video-compare --version | tee /dev/stderr | grep -qF "$version"
+          name="video-compare-$version-$SUFFIX"
+          mkdir "$name"
+          cp -R video-compare README.md LICENSE.md licenses "$name/"
+          tar -czf "$name.tar.gz" "$name"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages-${{ matrix.name }}
+          path: video-compare-*.tar.gz
+          if-no-files-found: error
+
+  draft:
+    name: Draft release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [windows, unix]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # create the draft
+      id-token: write # sign the attestation
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: packages-*
+          path: packages
+          merge-multiple: true
+
+      - name: Look for an existing release
+        id: existing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # scripts/Publish-Release.ps1 -Upload publishes from a PC and creates the tag: that release is left alone.
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "Release $TAG already exists: nothing to do." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/attest-build-provenance@v4
+        if: steps.existing.outputs.found != 'true'
+        with:
+          subject-path: packages/*
+
+      - name: Create the draft
+        if: steps.existing.outputs.found != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          jq -r .notes packages/update.json > notes.md
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --draft --verify-tag --title "video-compare-$TAG-[Mod-by-Rafmib]" --notes-file notes.md packages/*
+          echo "Draft ready: check it, then publish it at https://github.com/$GITHUB_REPOSITORY/releases" >> "$GITHUB_STEP_SUMMARY"

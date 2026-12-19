@@ -288,7 +288,7 @@ void FormatConverter::create_sws_context() {
         conversion_context_ = context;
         sws_dst_frame_ = av_frame_alloc();
       } else {
-        sws_free_context(&context);
+        sws_freeContext(context);
       }
     }
   }
