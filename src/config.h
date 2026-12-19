@@ -102,6 +102,7 @@ struct VideoCompareConfig {
   bool frame_buffer_on_demand{false};
 
   TimeShiftConfig time_shift;
+  bool auto_sync_on_open{false};  // run Auto video sync once at start when the frame rates differ (main.cpp: on unless --time-shift is given)
 
   float wheel_sensitivity{1};
 

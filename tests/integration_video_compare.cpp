@@ -745,6 +745,12 @@ struct SeekSyncAction {
 const SeekSyncAction seek_sync_actions[] = {{"00:00:06.680", 6.68, 1}, {"00:00:02.440", 2.44, -1}, {"00:00:07.520", 7.52, 1}, {"00:00:01.120", 1.12, -1}, {nullptr, 0, 1}, {nullptr, 0, 1}, {nullptr, 0, -1}};
 constexpr size_t seek_sync_count = sizeof(seek_sync_actions) / sizeof(seek_sync_actions[0]);
 
+// SEEK_SYNC_AUTO=1: the right video has another frame rate and a lead-in; the app must sync it by itself when opening.
+bool seek_sync_auto_on_open() {
+  const char* value = std::getenv("SEEK_SYNC_AUTO");
+  return value != nullptr && value[0] == '1';
+}
+
 std::string fixture_stem(const std::string& path) {
   const std::string name = path.substr(path.find_last_of("/\\") + 1);
   return name.substr(0, name.find_last_of('.'));
@@ -1007,6 +1013,13 @@ void run_event_script(const Scenario scenario, std::atomic<bool>& finished, cons
     push_copy_timestamp();
     sleep_ms(300);
   } else if (scenario == Scenario::SeekSync) {
+    if (seek_sync_auto_on_open()) {
+      // The offset must be found and applied without any input. Playback then resumes, so the Space below pauses it.
+      for (int tries = 0; tries < 100 && !finished.load() && capture.snapshot().find(" right offset ") == std::string::npos; ++tries) {
+        sleep_ms(50);
+      }
+      sleep_ms(500);
+    }
     push_keydown(SDLK_SPACE, SDL_SCANCODE_SPACE, 0);
     sleep_ms(300);
     for (size_t i = 0; i < seek_sync_count && !finished.load(); ++i) {
@@ -1511,6 +1524,9 @@ int run_scenario(const Scenario scenario, const std::vector<std::string>& files)
     config.high_dpi_allowed = true;
     // The requested dimensions refer to physical pixels in high-DPI mode.
     config.window_size = std::make_tuple(640, 360);
+  }
+  if (scenario == Scenario::SeekSync) {
+    config.auto_sync_on_open = seek_sync_auto_on_open();
   }
   const char* shift_env = std::getenv("KEYFRAME_NAV_SHIFT_MS");
   if (shift_env != nullptr && shift_env[0] != '\0') {

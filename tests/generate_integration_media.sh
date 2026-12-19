@@ -128,6 +128,15 @@ for variant in seek_marked seek_marked_alt; do
   done
 done
 
+# The same marked pictures at another frame rate: the app matches the speed, so pictures must stay paired one to one.
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i "nullsrc=s=128x96:r=26,geq=lum='if(bitand(N,pow(2,floor(X/16))),235,16)':cb=128:cr=128" \
+  -frames:v 250 "$@" -g 75 "$out_dir/seek_marked_26fps.mkv"
+# The same with a 13-frame lead-in, for the automatic sync when the videos are opened.
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i "nullsrc=s=128x96:r=26,geq=lum='if(bitand(max(N-13,0),pow(2,floor(X/16))),235,16)':cb=128:cr=128" \
+  -frames:v 263 "$@" -g 75 "$out_dir/seek_marked_26fps_lead_in.mkv"
+
 # Also exercise independently encoded 10-bit HEVC/Matroska in software
 # when the FFmpeg CLI provides a 10-bit x265 encoder.
 if ffmpeg -hide_banner -h encoder=libx265 2>&1 | grep -q 'yuv420p10le'; then

@@ -179,6 +179,9 @@ class VideoCompare {
   void wait_for_pipeline_state_change(const char* reason, uint32_t timeout_ms);
   void wait_for_pipeline_state_change(const char* reason, uint32_t timeout_ms, const std::function<bool()>& should_wake);
 
+  // The user's --time-shift multiplier, else the one that matches the right frame rate to the left one.
+  AVRational compute_right_time_multiplier(const Side& right_side) const;
+
   bool compute_single_decoder_mode(const int right_time_shift, const AVRational& right_time_multiplier) const;
   void update_decoder_mode(const int right_time_shift, const AVRational& right_time_multiplier);
 

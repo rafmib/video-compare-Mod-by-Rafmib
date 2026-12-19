@@ -25,7 +25,7 @@ Integration scenarios (one fresh process each):
 - `baseline`
 - `event-injection`
 - `seek`
-- `seek-sync` — CPU-only, repeated absolute and relative seeks through the real app with independently encoded 25 fps marked pictures (different GOP lengths) in MPEG-TS, MP4 and Matroska. Reads the full-frame PNGs exported by the application and checks both source picture numbers, the copied timestamp, and seek movement. Also exercises 10-bit HEVC in Matroska when the FFmpeg CLI supports 10-bit x265.
+- `seek-sync` — CPU-only, repeated absolute and relative seeks through the real app with independently encoded 25 fps marked pictures (different GOP lengths) in MPEG-TS, MP4 and Matroska. Reads the full-frame PNGs exported by the application and checks both source picture numbers, the copied timestamp, and seek movement. Also pairs the same pictures at 25 and 26 fps (automatic speed matching), once with a lead-in and `SEEK_SYNC_AUTO=1` to check the automatic sync on open, and exercises 10-bit HEVC in Matroska when the FFmpeg CLI supports 10-bit x265.
 - `still-seek`
 - `sync-mismatch`
 - `multi-right-sync`

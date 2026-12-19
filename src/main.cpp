@@ -745,7 +745,7 @@ int main(int argc, char** argv) {
          {"seek-accuracy", {"--seek-accuracy"}, "responsive seek accuracy: 'keyframe' (default) snaps to the fastest rough preview frame, 'hybrid' previews then refines, 'exact' waits for the requested frame", 1},
          {"frame-buffer-size", {"-f", "--frame-buffer-size"}, "frame buffer size (e.g. 10, 70 or 150), default is 50", 1},
          {"frame-buffer-on-demand", {"--frame-buffer-on-demand"}, "keep only the displayed frame in RAM and rebuild the frame buffer history by re-decoding when previous-frame stepping or in-buffer loops are requested (saves a lot of RAM with UHD videos)", 0},
-         {"time-shift", {"-t", "--time-shift"}, "shift the time stamps of the right video by a user-specified time offset, optionally with a multiplier (e.g. 0.150, -0.1, x1.04+0.1, x25.025/24-1:30.5)", 1},
+         {"time-shift", {"-t", "--time-shift"}, "shift the time stamps of the right video by a user-specified time offset, optionally with a multiplier (e.g. 0.150, -0.1, x1.04+0.1, x25.025/24-1:30.5); also turns off the automatic sync done when videos with different frame rates are opened", 1},
          {"wheel-sensitivity", {"-s", "--wheel-sensitivity"}, "mouse wheel zoom sensitivity (e.g. 0.5, -1 or 1.7), default is 1 (wheel up zooms in); negative values invert the direction", 1},
          {"color-space", {"-C", "--color-space"}, "set the color space matrix, specified as [matrix] for the same on both sides, or [l-matrix?]:[r-matrix?] for different values (e.g. 'bt709' or 'bt2020nc:'); when the stream is untagged the matrix is assumed to be bt2020nc for HDR (PQ/HLG), smpte170m (BT.601) for SD (height <= 576) and bt709 otherwise", 1},
          {"color-range", {"-A", "--color-range"}, "set the color range, specified as [range] for the same on both sides, or [l-range?]:[r-range?] for different values (e.g. 'tv', ':pc' or 'pc:tv')", 1},
@@ -1127,6 +1127,7 @@ int main(int argc, char** argv) {
       if (config.frame_buffer_on_demand && config.auto_loop_mode != Display::Loop::Off) {
         throw std::logic_error{"Cannot combine --frame-buffer-on-demand with --auto-loop-mode"};
       }
+      config.auto_sync_on_open = !args["time-shift"];
       if (args["time-shift"]) {
         const std::string time_shift_arg = args["time-shift"];
 

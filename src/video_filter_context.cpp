@@ -4,8 +4,8 @@ extern "C" {
 #include <libavutil/rational.h>
 }
 
-void VideoFilterContext::add(const Side& side, const Demuxer* demuxer, const VideoDecoder* decoder, const std::string& custom_color_trc) {
-  videos_[side] = VideoInfo{demuxer, decoder, custom_color_trc};
+void VideoFilterContext::add(const Side& side, const Demuxer* demuxer, const VideoDecoder* decoder, const std::string& custom_color_trc, const double time_multiplier) {
+  videos_[side] = VideoInfo{demuxer, decoder, custom_color_trc, time_multiplier};
 }
 
 bool VideoFilterContext::is_interlaced(const VideoDecoder* decoder) {
@@ -19,7 +19,7 @@ double VideoFilterContext::get_max_frame_rate_excluding(const Side& side) const 
     const Side& other_side = pair.first;
     if (other_side != side) {
       const VideoInfo& info = pair.second;
-      double frame_rate = av_q2d(info.demuxer->guess_frame_rate());
+      double frame_rate = av_q2d(info.demuxer->guess_frame_rate()) * info.time_multiplier;
 
       // Account for interlacing
       if (is_interlaced(info.decoder)) {
@@ -30,7 +30,7 @@ double VideoFilterContext::get_max_frame_rate_excluding(const Side& side) const 
     }
   }
 
-  return max_frame_rate;
+  return max_frame_rate / videos_.at(side).time_multiplier;
 }
 
 unsigned VideoFilterContext::get_max_peak_luminance_excluding(const Side& side) const {

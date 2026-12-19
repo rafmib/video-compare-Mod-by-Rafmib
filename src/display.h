@@ -306,6 +306,7 @@ class Display {
   int seek_accuracy_delta_{0};
   bool toggle_seek_mode_requested_{false};
   bool auto_video_sync_requested_{false};
+  bool resume_after_auto_sync_{false};
   // Auto sync button feedback: Searching from the request until the result is known, then Applied/NoMatch until the
   // deadline (SDL_GetTicks ms), then back to Idle. Only touched from the main thread.
   AutoSyncUiState auto_sync_ui_state_{AutoSyncUiState::Idle};
@@ -824,6 +825,10 @@ class Display {
   bool get_quit() const;
   bool get_play() const;
   void pause_playback();
+  // Auto video sync started by the program, not by the button: playback resumes after the search if it was running.
+  void request_automatic_video_sync();
+  // Returns true when playback was resumed. Does nothing if the user changed play/pause during the search.
+  bool resume_playback_after_auto_sync();
   Loop get_buffer_play_loop_mode() const;
   void set_buffer_play_loop_mode(const Loop& mode);
   bool get_buffer_play_forward() const;

@@ -27,6 +27,8 @@ int main() {
   using playback_timing::calculate_dynamic_time_shift;
   using playback_timing::compute_frame_delay;
   using playback_timing::compute_min_delta;
+  using playback_timing::duration_aligned_time_shift;
+  using playback_timing::frame_rate_matching_multiplier;
   using playback_timing::is_behind;
   using playback_timing::is_in_sync;
   using playback_timing::normalized_delta;
@@ -66,6 +68,18 @@ int main() {
   expect_i64("unity multiplier", calculate_dynamic_time_shift(AVRational{1, 1}, 1000000, false), 0);
   expect_i64("forward 1001/1000", calculate_dynamic_time_shift(AVRational{1001, 1000}, 1000000, false), 1000);
   expect_i64("inverse 1001/1000", calculate_dynamic_time_shift(AVRational{1001, 1000}, 1000000, true), 999);
+
+  const AVRational matched = frame_rate_matching_multiplier(AVRational{24000, 1001}, AVRational{24, 1});
+  expect_i64("matched 23.976 vs 24 fps num", matched.num, 1000);
+  expect_i64("matched 23.976 vs 24 fps den", matched.den, 1001);
+  const AVRational unknown_rate = frame_rate_matching_multiplier(AVRational{24, 1}, AVRational{0, 1});
+  expect_bool("unknown rate keeps x1", unknown_rate.num == unknown_rate.den, true);
+
+  expect_i64("duration shift, same rate", duration_aligned_time_shift(5589376000, 5605209000, AVRational{1, 1}), 15833000);
+  // 134011 frames at 23.976 fps vs 134525 frames at 24 fps: 514 extra frames are 21.438 s of left time, not 15.833 s.
+  expect_i64("duration shift, 23.976 vs 24 fps", duration_aligned_time_shift(5589376000, 5605209000, AVRational{1000, 1001}), 21438209);
+  // PAL speed-up of the same 144000 frames: 6006 s at 23.976 fps, 5760 s at 25 fps.
+  expect_i64("duration shift, 23.976 vs 25 fps", duration_aligned_time_shift(6006000000, 5760000000, AVRational{960, 1001}), 0);
 
   if (failures != 0) {
     std::fprintf(stderr, "%d failure(s)\n", failures);

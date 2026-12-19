@@ -130,6 +130,7 @@ static auto avframe_and_data_deleter = [](AVFrame* frame) {
 using playback_timing::calculate_dynamic_time_shift;
 using playback_timing::compute_frame_delay;
 using playback_timing::compute_min_delta;
+using playback_timing::duration_aligned_time_shift;
 using playback_timing::is_behind;
 using playback_timing::is_in_sync;
 using playback_timing::normalized_delta;
@@ -923,8 +924,10 @@ static AutoSyncResult match_auto_sync_features(const std::vector<AutoSyncFeature
     }
     second_best_score = std::min(second_best_score, candidate_scores[candidate]);
   }
-  if (!std::isinf(second_best_score) && best_score > 0.0) {
-    result.confidence_gap = (second_best_score - best_score) / best_score;
+  if (!std::isinf(second_best_score)) {
+    // A perfect match scores 0 (identical pictures): the floor keeps it the most confident result instead of a rejected one.
+    constexpr double min_score_divisor = 1e-3;
+    result.confidence_gap = (second_best_score - best_score) / std::max(best_score, min_score_divisor);
   }
   result.search_edge_match = candidate_count > 1 && (best_start == 0 || best_start + 1 == candidate_count);
   result.edge_side = !result.search_edge_match ? 0 : (best_start == 0 ? -1 : 1);
@@ -1142,7 +1145,7 @@ static AutoSyncResult find_auto_video_sync(const InputVideo& left_input,
   if (left_duration_pts > 0 && right_duration_pts > 0 && !skip_duration_hint) {
     AutoSyncResult duration_hint;
     duration_hint.valid = true;
-    duration_hint.right_time_shift = right_duration_pts - left_duration_pts;
+    duration_hint.right_time_shift = duration_aligned_time_shift(left_duration_pts, right_duration_pts, right_time_multiplier);
     PerfMetrics::instance().set_gauge("autosync.duration_hint_us", static_cast<double>(duration_hint.right_time_shift), "us");
     AutoSyncResult hinted = refine_coarse_result(duration_hint, AutoSyncPhase::HintFineRight, AutoSyncPhase::HintFineMatch, "autosync.hint_fine_right");
     if (auto_sync_cancel_requested(progress)) {
@@ -1554,7 +1557,7 @@ VideoCompare::VideoCompare(const VideoCompareConfig& config, playback_keyframe::
   for (size_t i = 0; i < config.right_videos.size(); ++i) {
     const auto& right_config = config.right_videos[i];
     Side right_side = Side::Right(i);
-    video_filter_context.add(right_side, demuxers_[right_side].get(), video_decoders_[right_side].get(), right_config.color_trc);
+    video_filter_context.add(right_side, demuxers_[right_side].get(), video_decoders_[right_side].get(), right_config.color_trc, av_q2d(compute_right_time_multiplier(right_side)));
   }
 
   perf.sample_memory("constructor_before_auto_crop");
@@ -2172,6 +2175,13 @@ void VideoCompare::quit_all_queues() {
     packet_queues_[side]->quit();
   }
   notify_pipeline_state_changed();
+}
+
+AVRational VideoCompare::compute_right_time_multiplier(const Side& right_side) const {
+  if (time_shift_.multiplier.num != time_shift_.multiplier.den) {
+    return time_shift_.multiplier;
+  }
+  return playback_timing::frame_rate_matching_multiplier(demuxers_.at(LEFT)->guess_frame_rate(), demuxers_.at(right_side)->guess_frame_rate());
 }
 
 bool VideoCompare::compute_single_decoder_mode(const int right_time_shift, const AVRational& right_time_multiplier) const {
@@ -2961,23 +2971,6 @@ void VideoCompare::compare() {
     int64_t manual_right_time_shift = 0;
     int64_t static_right_time_shift = time_shift_offset_av_time_;
     int total_right_time_shifted = 0;
-    auto compute_right_time_multiplier = [&](const Side& right_side) {
-      if (time_shift_.multiplier.num != time_shift_.multiplier.den) {
-        return time_shift_.multiplier;
-      }
-
-      const AVRational left_rate = demuxers_.at(LEFT)->guess_frame_rate();
-      const AVRational right_rate = demuxers_.at(right_side)->guess_frame_rate();
-      AVRational multiplier{1, 1};
-      if (left_rate.num > 0 && left_rate.den > 0 && right_rate.num > 0 && right_rate.den > 0) {
-        av_reduce(&multiplier.num,
-                  &multiplier.den,
-                  static_cast<int64_t>(left_rate.num) * static_cast<int64_t>(right_rate.den),
-                  static_cast<int64_t>(left_rate.den) * static_cast<int64_t>(right_rate.num),
-                  MAX_AVRATIONAL_REDUCE);
-      }
-      return multiplier;
-    };
     AVRational right_time_multiplier = compute_right_time_multiplier(active_right);
     auto notify_frame_rate_multiplier = [&]() {
       if (right_time_multiplier.num == right_time_multiplier.den) {
@@ -3102,6 +3095,7 @@ void VideoCompare::compare() {
       }
     };
     AutoSyncJobState auto_sync_job;
+    bool auto_sync_on_open_pending = config_.auto_sync_on_open;
 
     const bool log_event_routing = env_flag_enabled("VIDEO_COMPARE_LOG_EVENT_ROUTING");
     auto pump_pending_events = [&]() {
@@ -3362,6 +3356,24 @@ void VideoCompare::compare() {
             if (config_.verbose) {
               std::cout << "Auto video sync failed: " << e.what() << std::endl;
             }
+          }
+          if (display_->resume_playback_after_auto_sync()) {
+            timer_->reset();
+          }
+        }
+      }
+
+      // Different frame rates usually mean different masters with different lead-ins: search the offset once, as soon as
+      // both videos show frames. Not for still images, nor when the filenames already give the source positions.
+      if (auto_sync_on_open_pending && !left.frames_.empty() && !right_ptr->frames_.empty()) {
+        const auto left_cardinality = media_frame_detection_states_.at(LEFT).cardinality.load(std::memory_order_relaxed);
+        const auto right_cardinality = media_frame_detection_states_.at(active_right).cardinality.load(std::memory_order_relaxed);
+        if (left_cardinality != MediaFrameCardinality::Unknown && right_cardinality != MediaFrameCardinality::Unknown) {
+          auto_sync_on_open_pending = false;
+          const bool multi_frame = left_cardinality == MediaFrameCardinality::MultiFrame && right_cardinality == MediaFrameCardinality::MultiFrame;
+          const bool has_source_positions = left.source_start_pts_ != 0 || right_ptr->source_start_pts_ != 0;
+          if (multi_frame && !has_source_positions && !auto_sync_job.active && std::fabs(av_q2d(right_time_multiplier) - 1.0) > 0.0005) {
+            display_->request_automatic_video_sync();
           }
         }
       }

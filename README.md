@@ -66,7 +66,8 @@ the content and the machine.
 - Seeking is asynchronous: a preview frame shows at once while the exact frame is decoded, and the window stays
   responsive during long seeks.
 - Auto video sync first checks the offset suggested by the two durations, then searches nearby, and only falls back to
-  the wide search when needed.
+  the wide search when needed. It runs by itself when the opened videos have different frame rates (23.976 and 24 fps for
+  example), unless `--time-shift` is given; the speed is matched too, so the same frames stay paired.
 - Pixel format conversion runs on its own threads, and only the part of the picture that changed is uploaded to the GPU.
 - `--frame-buffer-on-demand` keeps only the displayed frame pair in RAM instead of the 50-pair history (about 1.8 GB for
   two 3840x1608 videos); the history is rebuilt when you step backward or loop.

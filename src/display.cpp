@@ -2294,7 +2294,7 @@ void Display::layout_transport_buttons(std::vector<TransportButton>& buttons) co
       case TransportCommand::CycleLoop:
         return LOOP_MODE_TOOLTIP;
       case TransportCommand::AutoVideoSync:
-        return "Pause playback, search the active right video locally first, then widen to +/-60 seconds when needed and apply the detected offset when the match is confident.";
+        return "Auto video sync\nPauses playback, searches the active right video nearby first, then up to +/-60 seconds.\nThe offset is applied only when the match is confident.\nRuns by itself when files with different frame rates are opened (unless --time-shift is given).";
       case TransportCommand::NextRightVideo:
         return "Switch to the next right-side comparison video.";
       case TransportCommand::Settings:
@@ -2500,7 +2500,7 @@ void Display::layout_transport_chips(std::vector<TransportChip>& chips, const in
                          {},
                          string_sprintf("FPS %s vs %s", left_frame_rate.c_str(), right_frame_rate.c_str()),
                          true,
-                         "Frame-rate mismatch\nThese sources use different frame rates, so a fixed right offset may drift over time.\nUse time-shift multiplier/speed matching for stable comparison.",
+                         "Different frame rates\nThe right video speed is matched to the left one, so the same frames stay paired without drift.\nThe speed factor is shown next to the right offset (--time-shift can set another one).\nThe offset is searched when the files are opened (unless --time-shift is given); click Sync to search again.",
                          true,
                          true});
   }
@@ -3109,6 +3109,21 @@ void Display::render_transport_bar(const float left_position, const float right_
 }
 
 bool Display::handle_transport_command(const TransportCommand command) {
+  switch (command) {
+    case TransportCommand::PlayPause:
+    case TransportCommand::Play:
+    case TransportCommand::PlayBackward:
+    case TransportCommand::Pause:
+    case TransportCommand::PreviousFrame:
+    case TransportCommand::NextFrame:
+    case TransportCommand::CycleLoop:
+    case TransportCommand::AutoVideoSync:
+      resume_after_auto_sync_ = false;  // the user's choice wins over the resume that follows an automatic sync
+      break;
+    default:
+      break;
+  }
+
   switch (command) {
     case TransportCommand::PlayPause:
       play_ = !play_;
@@ -5534,6 +5549,7 @@ void Display::handle_event(const SDL_Event& event) {
           break;
         }
         case SDLK_SPACE:
+          resume_after_auto_sync_ = false;
           play_ = !play_;
           buffer_play_loop_mode_ = Loop::Off;
           tick_playback_ = play_;
@@ -6981,6 +6997,24 @@ bool Display::get_play() const {
 void Display::pause_playback() {
   play_ = false;
   tick_playback_ = false;
+}
+
+void Display::request_automatic_video_sync() {
+  const bool was_playing = play_;
+  handle_transport_command(TransportCommand::AutoVideoSync);
+  resume_after_auto_sync_ = was_playing;
+  input_received_ = true;
+}
+
+bool Display::resume_playback_after_auto_sync() {
+  const bool resume = resume_after_auto_sync_ && !play_ && buffer_play_loop_mode_ == Loop::Off;
+  resume_after_auto_sync_ = false;
+  if (resume) {
+    play_ = true;
+    tick_playback_ = true;
+    input_received_ = true;
+  }
+  return resume;
 }
 
 Display::Loop Display::get_buffer_play_loop_mode() const {

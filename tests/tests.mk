@@ -140,6 +140,10 @@ integration: $(integration_bin) tests/test_playback_keyframe$(EXE) tests/test_se
 		echo "Running independently encoded seek synchronization ($$container)"; \
 		$$wrap ./$(integration_bin) seek-sync "$$media/seek_marked.$$container" "$$media/seek_marked_alt.$$container"; \
 	done; \
+	echo "Running seek synchronization with different frame rates (25 vs 26 fps)"; \
+	$$wrap ./$(integration_bin) seek-sync "$$media/seek_marked.mkv" "$$media/seek_marked_26fps.mkv"; \
+	echo "Running automatic sync on open (25 vs 26 fps, 13-frame lead-in)"; \
+	SEEK_SYNC_AUTO=1 $$wrap ./$(integration_bin) seek-sync "$$media/seek_marked.mkv" "$$media/seek_marked_26fps_lead_in.mkv"; \
 	if [ -f "$$media/seek_hevc_marked.mkv" ] && [ -f "$$media/seek_hevc_marked_alt.mkv" ]; then \
 		echo "Running independently encoded seek synchronization (10-bit HEVC Matroska)"; \
 		$$wrap ./$(integration_bin) seek-sync "$$media/seek_hevc_marked.mkv" "$$media/seek_hevc_marked_alt.mkv"; \
