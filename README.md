@@ -41,7 +41,7 @@ screen, a transport bar, Explorer integration and more, listed below.
 > The screenshots show a short extract of *Tears of Steel* (see [Footage credit](#footage-credit)) next to a copy of it
 > re-encoded with x264 at CRF 36, a deliberately poor encode so that the differences are easy to see.
 
-**Jump to:** [Features](#features) | [Install](#install-windows) | [Usage](#usage) | [Controls](#controls) | [Build](#build) | [Credits and licence](#credits-and-licence)
+**Jump to:** [Features](#features) | Install on [Windows](#install-windows) or [Linux and macOS](#install-linux-and-macos) | [Usage](#usage) | [Controls](#controls) | [Build](#build) | [Credits and licence](#credits-and-licence)
 
 ## Features
 
@@ -266,10 +266,32 @@ never installs anything by itself:
 The updater does not run any other program, writes nothing to the registry and uses no administrator rights. The
 update packages are unpacked with [miniz](https://github.com/richgel999/miniz) (MIT licence).
 
-### Linux and macOS
+## Install (Linux and macOS)
 
-[Build it yourself](#linux-and-macos-1): it takes a few commands and uses the FFmpeg and SDL2 of your system. The comparison
-program is the same; the setup program, the Explorer menu and the built-in updater exist on Windows only.
+The [releases page](https://github.com/rafmib/video-compare-Mod-by-Rafmib/releases) has an archive for each system. They use
+the FFmpeg and SDL2 of your system, so install those first.
+
+- **Ubuntu 24.04, 64-bit PC**: `video-compare-<version>-linux-x86_64-ubuntu24.04.tar.gz`
+
+  ```sh
+  sudo apt-get install ffmpeg libsdl2-2.0-0 libsdl2-ttf-2.0-0
+  ```
+
+- **macOS, Apple Silicon**: `video-compare-<version>-macos-arm64.tar.gz`, with [Homebrew](https://brew.sh)
+
+  ```sh
+  brew install ffmpeg sdl2 sdl2_ttf
+  ```
+
+  The program is not code-signed, so macOS may block the first start: allow it in *System Settings > Privacy & Security*.
+
+Then extract the archive and run `./video-compare left.mkv right.mkv` from its folder.
+
+On another distribution, on an Intel Mac, or if the program does not start because a library is missing (each archive needs
+the FFmpeg version it was built with), [build it yourself](#linux-and-macos): it takes a few commands.
+
+The comparison program is the same as on Windows; the setup program, the Explorer menu and the built-in updater exist on
+Windows only. To update, download the new archive.
 
 The packages of Arch Linux (AUR) and Homebrew provide upstream `video-compare`, not this fork.
 
