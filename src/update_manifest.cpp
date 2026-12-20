@@ -420,6 +420,22 @@ bool ffmpeg_version_matches(const std::string& installed, const std::string& pac
   return installed.size() == package_version.size() || installed[package_version.size()] == '-';
 }
 
+// Removes the bold markers and the backquotes of a Markdown line; the text between backquotes is kept as it is.
+static std::string without_inline_markers(const std::string& line) {
+  std::string result;
+  bool in_code = false;
+  for (size_t i = 0; i < line.size(); ++i) {
+    if (line[i] == '`') {
+      in_code = !in_code;
+    } else if (!in_code && line.compare(i, 2, "**") == 0) {
+      ++i;
+    } else {
+      result += line[i];
+    }
+  }
+  return result;
+}
+
 std::string summarize_release_notes(const std::string& notes, const size_t max_lines, const size_t max_chars) {
   std::string result;
   size_t lines = 0;
@@ -436,10 +452,10 @@ std::string summarize_release_notes(const std::string& notes, const size_t max_l
       line.pop_back();
     }
     size_t first = 0;
-    while (first < line.size() && (line[first] == '#' || line[first] == '*' || line[first] == '-' || line[first] == '`' || line[first] == ' ' || line[first] == '\t' || line[first] == '>')) {
+    while (first < line.size() && (line[first] == '#' || line[first] == '*' || line[first] == '-' || line[first] == ' ' || line[first] == '\t' || line[first] == '>')) {
       ++first;
     }
-    line = line.substr(first);
+    line = without_inline_markers(line.substr(first));
     if (line.empty()) {
       continue;
     }

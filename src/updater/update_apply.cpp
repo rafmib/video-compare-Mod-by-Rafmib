@@ -251,6 +251,7 @@ UpdateApplyResult apply_update(const UpdateHelperRequest& request, UpdateApplyHo
     delete_staging_folder(staging);  // what a failed update left behind
   }
   delete_old_files_in(folder);
+  delete_old_files_in(folder + "\\licenses");  // the only folder of the packages
   if (!make_directories_utf8(staging)) {
     return fail("Cannot create the staging folder " + staging);
   }

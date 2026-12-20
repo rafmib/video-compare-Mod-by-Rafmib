@@ -6427,8 +6427,8 @@ void Display::init_updater() {
   if (settings_store_->get("last-update-check", &value)) {
     last_check = std::strtoll(value.c_str(), nullptr, 10);
   }
-  // With no settings file (--no-settings-file) the time of the check cannot be remembered, so there is no automatic check.
-  if (enabled && !settings_store_->path().empty() && update_check_due(last_check, static_cast<long long>(std::time(nullptr)))) {
+  // With --no-settings-file (remember_preferences_ is off) the time of the check is not saved, so there is no automatic check.
+  if (enabled && remember_preferences_ && !settings_store_->path().empty() && update_check_due(last_check, static_cast<long long>(std::time(nullptr)))) {
     update_checker_->start_check(false);
   }
 }
@@ -6442,7 +6442,7 @@ void Display::poll_update_status() {
     return;
   }
   update_seen_generation_ = status.generation;
-  if ((status.state == UpdateState::UpToDate || status.state == UpdateState::Available) && settings_store_ != nullptr && !settings_store_->path().empty()) {
+  if ((status.state == UpdateState::UpToDate || status.state == UpdateState::Available) && remember_preferences_ && settings_store_ != nullptr && !settings_store_->path().empty()) {
     settings_store_->set("last-update-check", std::to_string(status.checked_at));
     if (!settings_store_->save()) {
       std::cerr << "Warning: could not save the time of the update check: " << settings_store_->last_error() << std::endl;

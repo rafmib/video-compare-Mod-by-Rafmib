@@ -28,7 +28,7 @@ struct UpdateEnvironment {
 UpdateEnvironment detect_update_environment();
 UpdateEnvironment detect_update_environment(const std::string& exe_path);
 
-// Deletes the "*.old" files next to the executable that an earlier update left behind (the program that was replaced could not delete
+// Deletes the "*.old" files next to the executable and in its "licenses" folder that an earlier update left behind (the program that was replaced could not delete
 // itself while it ran). Does nothing unless the folder holds installed.txt or portable.txt. Failures are ignored.
 void delete_old_update_files(const UpdateEnvironment& environment);
 

@@ -95,17 +95,20 @@ void delete_old_update_files(const UpdateEnvironment& environment) {
   if (!environment.active) {
     return;
   }
-  WIN32_FIND_DATAW data;
-  const HANDLE handle = FindFirstFileW(utf8_to_wide(environment.folder + "*.old").c_str(), &data);
-  if (handle == INVALID_HANDLE_VALUE) {
-    return;
-  }
-  do {
-    if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-      DeleteFileW(utf8_to_wide(environment.folder).append(data.cFileName).c_str());
+  // "licenses" is the only folder of the packages. Other folders may hold files of the user and are not searched.
+  for (const std::string& folder : {environment.folder, environment.folder + "licenses\\"}) {
+    WIN32_FIND_DATAW data;
+    const HANDLE handle = FindFirstFileW(utf8_to_wide(folder + "*.old").c_str(), &data);
+    if (handle == INVALID_HANDLE_VALUE) {
+      continue;
     }
-  } while (FindNextFileW(handle, &data) != 0);
-  FindClose(handle);
+    do {
+      if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        DeleteFileW(utf8_to_wide(folder).append(data.cFileName).c_str());
+      }
+    } while (FindNextFileW(handle, &data) != 0);
+    FindClose(handle);
+  }
 #else
   (void)environment;
 #endif

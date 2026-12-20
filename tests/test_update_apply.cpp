@@ -244,7 +244,7 @@ void test_apply_app_only() {
   // The next update deletes the .old files of this one first (the program has been restarted by then).
   const Source second = make_source("app_a2", {{"video-compare.exe", "NEWER EXE"}});
   const UpdateApplyResult again = apply_update(request_for(folder, {{"app", second}}), hooks_for({second}));
-  check(again.ok && content_of(folder + "\\video-compare.exe") == "NEWER EXE" && content_of(folder + "\\video-compare.exe.old") == "NEW EXE" && !exists(folder + "\\video-compare-shell.exe.old"), "a second update starts by deleting the .old files of the first");
+  check(again.ok && content_of(folder + "\\video-compare.exe") == "NEWER EXE" && content_of(folder + "\\video-compare.exe.old") == "NEW EXE" && !exists(folder + "\\video-compare-shell.exe.old") && !exists(folder + "\\licenses\\a.txt.old"), "a second update starts by deleting the .old files of the first");
 }
 
 void test_apply_two_packages() {

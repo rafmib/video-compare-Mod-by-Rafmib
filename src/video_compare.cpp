@@ -1742,9 +1742,9 @@ VideoCompare::VideoCompare(const VideoCompareConfig& config, playback_keyframe::
   display_ = std::make_unique<Display>(config_.display_number, config_.display_mode, config_.verbose, config_.fit_window_to_usable_bounds, config_.high_dpi_allowed, config_.ui_scale, config_.font_selection, config_.aspect_lock_mode,
                                        config_.aspect_view_mode, use_10_bpc_, use_fast_input_alignment(config_), config_.bilinear_texture_filtering, config_.conversion_fit, config_.window_size, canvas_width_, canvas_height_,
                                        common_source_start_pts_ * AV_TIME_TO_SEC, shortest_duration_, config_.wheel_sensitivity, config_.start_in_subtraction_mode, config_.start_in_fullscreen, config_.app_icon, config_.window_size_from_settings, config_.saved_window_placement, config_.left.file_name, right_file_name);
-  display_->set_settings_store(config_.settings_store);
   display_->set_remember_window_size(config_.remember_window_size);
   display_->set_remember_preferences(config_.remember_preferences);
+  display_->set_settings_store(config_.settings_store);  // after the two lines above: it may start the daily update check
   display_->set_fps_pinned(config_.show_rates);
   if (config_.verbose) {
     const ToneSettings tone = config_.tone;

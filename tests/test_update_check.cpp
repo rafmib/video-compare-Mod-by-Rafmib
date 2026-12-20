@@ -230,8 +230,15 @@ void test_environment() {
   write_file(folder + "\\video-compare.exe.old", "old");
   write_file(folder + "\\avcodec-63.dll.old", "old");
   write_file(folder + "\\notes.txt", "keep");
+  CreateDirectoryW(utf8_to_wide(folder + "\\licenses").c_str(), nullptr);
+  CreateDirectoryW(utf8_to_wide(folder + "\\mine").c_str(), nullptr);
+  write_file(folder + "\\licenses\\a.txt", "keep");
+  write_file(folder + "\\licenses\\a.txt.old", "old");
+  write_file(folder + "\\mine\\film.old", "keep");
   delete_old_update_files(detect_update_environment(exe));
   check(!exists(folder + "\\video-compare.exe.old") && !exists(folder + "\\avcodec-63.dll.old") && exists(folder + "\\notes.txt") && exists(exe), "*.old files are deleted, nothing else");
+  check(!exists(folder + "\\licenses\\a.txt.old") && exists(folder + "\\licenses\\a.txt"), "*.old files of the licenses folder are deleted too");
+  check(exists(folder + "\\mine\\film.old"), "other folders are not searched");
 
   // Without a marker the *.old files are not touched.
   DeleteFileW(utf8_to_wide(folder + "\\portable.txt").c_str());
@@ -239,10 +246,12 @@ void test_environment() {
   delete_old_update_files(detect_update_environment(exe));
   check(exists(folder + "\\x.old"), "a copy without a marker deletes nothing");
 
-  const char* names[] = {"\\video-compare.exe", "\\x.old", "\\notes.txt"};
+  const char* names[] = {"\\video-compare.exe", "\\x.old", "\\notes.txt", "\\licenses\\a.txt", "\\mine\\film.old"};
   for (const char* name : names) {
     DeleteFileW(utf8_to_wide(folder + name).c_str());
   }
+  RemoveDirectoryW(utf8_to_wide(folder + "\\licenses").c_str());
+  RemoveDirectoryW(utf8_to_wide(folder + "\\mine").c_str());
   RemoveDirectoryW(utf8_to_wide(folder).c_str());
   check(!exists(folder), "the scratch folder is removed");
 }

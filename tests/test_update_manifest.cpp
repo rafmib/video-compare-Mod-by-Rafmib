@@ -150,6 +150,8 @@ void test_decisions() {
   check(!ffmpeg_version_matches("9.1", ""), "ffmpeg: nothing in the package");
 
   check(summarize_release_notes("# Title\n\n- one\n* two\r\n\n`three`\nfour\nfive", 3, 40) == "Title\none\ntwo\n...", "notes: markers removed, three lines then an ellipsis");
+  check(summarize_release_notes("- **Sync**: no click, see `--time-shift`.\n**Bold** 2 * 3\n`a**b` and **c**", 3, 60) == "Sync: no click, see --time-shift.\nBold 2 * 3\na**b and c", "notes: bold markers and backquotes are removed inside a line");
+  check(summarize_release_notes("```\ncode\n```", 3, 40) == "code", "notes: a code fence is not a line");
   check(summarize_release_notes("short", 3, 40) == "short", "notes: one short line");
   check(summarize_release_notes("0123456789012345", 3, 10) == "0123456...", "notes: a long line is cut");
   check(summarize_release_notes("", 3, 10).empty(), "notes: empty");
