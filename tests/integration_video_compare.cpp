@@ -1824,8 +1824,12 @@ int run_scenario(const Scenario scenario, const std::vector<std::string>& files)
       const double to_keyframe = after_next_kf - t0;
       const double return_delta = after_prev_kf - after_next_kf;
       std::printf("keyframe-navigation timestamps: T0=%.3f next_kf=%.3f prev_kf=%.3f jump=%.3f return=%.3f\n", t0, after_next_kf, after_prev_kf, to_keyframe, return_delta);
-      if (to_keyframe < 1.90 || to_keyframe > 2.10) {
-        std::fprintf(stderr, "FAIL next-keyframe jump %.3f not in [1.90, 2.10] (50-frame GOP at 25 fps)\n", to_keyframe);
+      // T0 depends on how long the clip played before the pause, so check where the jump lands, not its length.
+      if (t0 > 1.90) {
+        std::fprintf(stderr, "FAIL keyframe-navigation did not start in the first GOP (T0=%.3f)\n", t0);
+        exit_code = EXIT_FAILURE;
+      } else if (std::fabs(after_next_kf - 2.0) > 0.05) {
+        std::fprintf(stderr, "FAIL next-keyframe did not land on the second keyframe at 2.000 (got %.3f; 50-frame GOP at 25 fps)\n", after_next_kf);
         exit_code = EXIT_FAILURE;
       } else if (return_delta > -1.90 || return_delta < -2.10) {
         std::fprintf(stderr, "FAIL prev-keyframe delta %.3f not in [-2.10, -1.90]\n", return_delta);
