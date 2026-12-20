@@ -4263,6 +4263,10 @@ struct RefreshSectionClock {
 };
 }  // namespace
 
+bool Display::frame_matches_canvas(const AVFrame* frame) const {
+  return frame->width == video_width_ && frame->height == video_height_ && frame->format == (use_10_bpc_ ? AV_PIX_FMT_RGB48LE : AV_PIX_FMT_RGB24);
+}
+
 bool Display::possibly_refresh(const AVFrame* left_frame, const AVFrame* right_frame) {
   PerfScopedTimer refresh_timer("display.possibly_refresh_us");
   RefreshSectionClock refresh_sections;
@@ -4270,6 +4274,11 @@ bool Display::possibly_refresh(const AVFrame* left_frame, const AVFrame* right_f
   poll_update_status();
   flush_pending_preferences(false);
   maybe_auto_switch_right_video();
+
+  if (!frame_matches_canvas(left_frame) || !frame_matches_canvas(right_frame)) {
+    PerfMetrics::instance().increment_counter("display.refresh_skipped_stale_frame");
+    return false;
+  }
 
   const std::string left_frame_key = FrameMetadata::require_key(left_frame);
   const std::string right_frame_key = FrameMetadata::require_key(right_frame);

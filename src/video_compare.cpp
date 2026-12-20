@@ -3836,15 +3836,20 @@ void VideoCompare::compare() {
           int64_t target_right_pts{0};
         };
 
-        display_->set_pending_message("Syncing...");
         const size_t current_common_frame_count = std::min(left.frames_.size(), right_ptr->frames_.size());
         const int current_last_common_frame_index = current_common_frame_count > 0 ? static_cast<int>(current_common_frame_count - 1) : -1;
         if (frame_offset >= 0 && frame_offset <= current_last_common_frame_index) {
           const auto& left_frames_ref = !display_->get_swap_left_right() ? left.frames_ : right_ptr->frames_;
           const auto& right_frames_ref = !display_->get_swap_left_right() ? right_ptr->frames_ : left.frames_;
-          display_refresh_timer.update();
-          update_display_transport_status();
-          display_->possibly_refresh(left_frames_ref[frame_offset].get(), right_frames_ref[frame_offset].get());
+          const AVFrame* left_display_frame = left_frames_ref[frame_offset].get();
+          const AVFrame* right_display_frame = right_frames_ref[frame_offset].get();
+          // A right video selected after another one changed the canvas still holds a frame of the old size: keep the current picture.
+          if (display_->frame_matches_canvas(left_display_frame) && display_->frame_matches_canvas(right_display_frame)) {
+            display_->set_pending_message("Syncing...");
+            display_refresh_timer.update();
+            update_display_transport_status();
+            display_->possibly_refresh(left_display_frame, right_display_frame);
+          }
         }
 
         std::atomic_bool decode_ahead_cancel{false};

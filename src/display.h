@@ -789,6 +789,11 @@ class Display {
   void reinitialize_video_dimensions(unsigned width, unsigned height);
 
   // Copy frame to display
+  // False when the frame was converted for another canvas size or bit depth than the current one. Reading it would run past its buffer: a
+  // right video that is not shown keeps such a frame after a crop of another video changes the canvas, until it is selected and decoded again.
+  bool frame_matches_canvas(const AVFrame* frame) const;
+
+  // Returns false when nothing was drawn (no change, or a frame that does not match the canvas).
   bool possibly_refresh(const AVFrame* left_frame, const AVFrame* right_frame);
 
   // Set a pending message to be displayed
