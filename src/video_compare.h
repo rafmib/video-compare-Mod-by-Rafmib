@@ -192,6 +192,7 @@ class VideoCompare {
   void clear_all_side_seeking();
 
   void refresh_side_filter_metadata(const Side& side, const std::string& filters);
+  void refresh_side_hardware_metadata(const Side& side);
 
   bool handle_pending_crop_request(const Side& active_right);
   bool handle_pending_mode_requests(std::string* notification);

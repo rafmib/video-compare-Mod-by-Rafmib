@@ -29,6 +29,7 @@ tests/test_%$(EXE): tests/test_%.o
 tests/test_duration_deriver$(EXE): src/duration_deriver.o
 
 tests/test_frame_metadata$(EXE): TEST_LIBS = $(LDLIBS)
+tests/test_hw_accel_auto$(EXE): TEST_LIBS = $(LDLIBS)
 tests/test_progress_dots$(EXE): TEST_LIBS = $(LDLIBS)
 tests/test_split_texture_upload_cache$(EXE): TEST_LIBS = $(LDLIBS)
 

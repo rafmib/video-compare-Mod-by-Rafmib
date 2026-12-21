@@ -314,6 +314,7 @@ scripts and one-off runs:
 | `video-compare --tone-map-mode bt2390 hdr_source.mkv hdr_encode.mkv` | Choose the HDR to SDR transform (`mobius`, `bt2390` or `off`) |
 | `video-compare -w 1280x720 source.mkv encode.mkv` | Open the window at a given size (`-W` fits the display) |
 | `video-compare --hwaccel cuda source.mkv encode.mkv` | Decode with hardware acceleration |
+| `video-compare --hwaccel auto source.mkv encode.mkv` | Use the GPU decoder when it works for the stream (D3D11VA on Windows, VideoToolbox on macOS, VAAPI or CUDA on Linux), software otherwise; a stream the GPU cannot decode (for example HEVC 4:2:2) is reopened in multi-threaded software |
 
 Run `video-compare --help` for every option. Most of them work as in upstream, whose
 [README](https://github.com/pixop/video-compare#usage) has more examples (demuxers, decoders, per-video options with `::`).

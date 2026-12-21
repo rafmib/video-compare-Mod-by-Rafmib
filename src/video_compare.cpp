@@ -2263,6 +2263,20 @@ void VideoCompare::refresh_side_filter_metadata(const Side& side, const std::str
   }
 }
 
+void VideoCompare::refresh_side_hardware_metadata(const Side& side) {
+  const auto& decoder = video_decoders_[side];
+  const std::string value = decoder->is_hw_accelerated() ? decoder->hw_accel_name() : "None";
+  if (config_.verbose) {
+    sa_log_info(side, "Metadata: hardware acceleration is now " + value);
+  }
+
+  if (side.is_left()) {
+    left_video_metadata_.set(MetadataProperties::HARDWARE_ACCELERATION, value);
+  } else {
+    right_video_info_[side].metadata.set(MetadataProperties::HARDWARE_ACCELERATION, value);
+  }
+}
+
 bool VideoCompare::handle_pending_crop_request(const Side& active_right) {
   const PendingCropRequest crop_request = display_->get_and_clear_pending_crop_request();
   if (!crop_request.clear_requested && !crop_request.valid) {
@@ -2885,6 +2899,7 @@ struct SideState {
   sorted_flat_deque<int64_t> frame_duration_deque_;
 
   int last_filter_generation_ = -1;
+  unsigned last_hw_fallback_generation_ = 0;
   std::string last_filter_description_;
 };
 
@@ -4801,6 +4816,19 @@ void VideoCompare::compare() {
           bool metadata_changed = false;
           metadata_changed = refresh_from_frame_if_changed(left, left_state_frame) || metadata_changed;
           metadata_changed = refresh_from_frame_if_changed(*right_ptr, right_state_frame) || metadata_changed;
+
+          // An "auto" hardware decoder that found out it cannot decode the stream reopens in software while decoding: the overlay was built before that.
+          auto refresh_hardware_if_changed = [&](SideState& side_state) {
+            const unsigned generation = video_decoders_[side_state.side_]->hw_fallback_generation();
+            if (generation == side_state.last_hw_fallback_generation_) {
+              return false;
+            }
+            side_state.last_hw_fallback_generation_ = generation;
+            refresh_side_hardware_metadata(side_state.side_);
+            return true;
+          };
+          metadata_changed = refresh_hardware_if_changed(left) || metadata_changed;
+          metadata_changed = refresh_hardware_if_changed(*right_ptr) || metadata_changed;
 
           // Rebuild metadata overlay only when at least one side's filter metadata actually changed.
           if (metadata_changed) {

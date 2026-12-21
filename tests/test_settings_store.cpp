@@ -318,6 +318,8 @@ int main() {
     store.set("histogram-window", "on");
     store.set("waveform-window", "on");
     check_equal(join(tokens_of(store)), join({"--window-fit-display", "--10-bpc", "--auto-crop", "dimension", "--frame-buffer-size", "100", "--frame-buffer-on-demand", "--hwaccel", "cuda", "--histogram-window", "--waveform-window"}), "the Restart settings give their options in table order");
+    store.set("hwaccel", "auto");
+    check(join(tokens_of(store)).find("[--hwaccel][auto]") != std::string::npos, "hwaccel = auto writes --hwaccel auto");
     store.set("hwaccel", "none");
     store.set("frame-buffer-on-demand", "off");
     check(join(tokens_of(store)).find("hwaccel") == std::string::npos && join(tokens_of(store)).find("on-demand") == std::string::npos, "hwaccel = none and an off switch write nothing");

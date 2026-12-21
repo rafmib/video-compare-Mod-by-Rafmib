@@ -611,7 +611,15 @@ void test_restart_settings_and_about() {
   check(dialog.control_rect(SettingId::HwAccel, 1, &rect), "hardware decoding choice 1 is shown");
   click(dialog, rect);
   changes = dialog.take_changes();
+  check(changes.size() == 1 && changes[0].key == "hwaccel" && changes[0].value == "auto", "clicking Auto gives hwaccel = auto");
+  check(dialog.control_rect(SettingId::HwAccel, 2, &rect), "hardware decoding choice 2 is shown");
+  click(dialog, rect);
+  changes = dialog.take_changes();
   check(changes.size() == 1 && changes[0].key == "hwaccel" && changes[0].value == "cuda", "clicking CUDA gives hwaccel = cuda");
+  check(dialog.control_rect(SettingId::HwAccel, 3, &rect), "hardware decoding choice 3 is shown");
+  click(dialog, rect);
+  changes = dialog.take_changes();
+  check(changes.size() == 1 && changes[0].key == "hwaccel" && changes[0].value == "d3d11va", "clicking D3D11VA gives hwaccel = d3d11va");
   check(dialog.control_rect(SettingId::HwAccel, 0, &rect), "hardware decoding choice 0 (None) is shown");
   click(dialog, rect);
   check(dialog.take_changes().empty(), "clicking the current hardware decoding choice (None) gives no change");
