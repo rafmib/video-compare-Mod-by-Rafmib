@@ -106,7 +106,7 @@ fair (see [Usage](#usage)).
 Press `Ctrl+,` (or click the gear button at the right end of the transport bar, then **All settings...**) to open the
 settings dialog. Display, tone and color, playback and seeking, performance and Windows integration settings are in
 tabs. Most apply at once (marked **Live**); start-up settings such as the window at start, 10-bit output, the frame buffer
-or hardware decoding apply at the next launch (marked **Restart**). Everything is saved to a settings file that is read at
+or hardware decoding (Auto by default) apply at the next launch (marked **Restart**). Everything is saved to a settings file that is read at
 start; `--no-settings-file` ignores it.
 
 The program keeps your choices for the next use. A setting you change with the keyboard, a status chip or the transport
@@ -313,8 +313,9 @@ scripts and one-off runs:
 | `video-compare path/to/video.mkv __` | Compare a video with itself, e.g. with different filters on each side |
 | `video-compare --tone-map-mode bt2390 hdr_source.mkv hdr_encode.mkv` | Choose the HDR to SDR transform (`mobius`, `bt2390` or `off`) |
 | `video-compare -w 1280x720 source.mkv encode.mkv` | Open the window at a given size (`-W` fits the display) |
-| `video-compare --hwaccel cuda source.mkv encode.mkv` | Decode with hardware acceleration |
-| `video-compare --hwaccel auto source.mkv encode.mkv` | Use the GPU decoder when it works for the stream (D3D11VA on Windows, VideoToolbox on macOS, VAAPI or CUDA on Linux), software otherwise; a stream the GPU cannot decode (for example HEVC 4:2:2) is reopened in multi-threaded software |
+| `video-compare --hwaccel cuda source.mkv encode.mkv` | Force one hardware decoder (here CUDA) |
+| `video-compare source.mkv encode.mkv` | By default (`--hwaccel auto`) the GPU decoder is used when it works for the stream (D3D11VA on Windows, VideoToolbox on macOS, VAAPI or CUDA on Linux), software otherwise; a stream the GPU cannot decode (for example HEVC 4:2:2) is reopened in multi-threaded software |
+| `video-compare --hwaccel none source.mkv encode.mkv` | Always decode in software (`--left-hwaccel` and `--right-hwaccel` do it for one side) |
 
 Run `video-compare --help` for every option. Most of them work as in upstream, whose
 [README](https://github.com/pixop/video-compare#usage) has more examples (demuxers, decoders, per-video options with `::`).

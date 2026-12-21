@@ -608,10 +608,10 @@ void test_restart_settings_and_about() {
   click(dialog, rect);
   changes = dialog.take_changes();
   check(changes.size() == 1 && changes[0].key == "frame-buffer-on-demand" && changes[0].value == "on", "clicking the on-demand switch gives frame-buffer-on-demand = on");
-  check(dialog.control_rect(SettingId::HwAccel, 1, &rect), "hardware decoding choice 1 is shown");
+  check(dialog.control_rect(SettingId::HwAccel, 0, &rect), "hardware decoding choice 0 (None) is shown");
   click(dialog, rect);
   changes = dialog.take_changes();
-  check(changes.size() == 1 && changes[0].key == "hwaccel" && changes[0].value == "auto", "clicking Auto gives hwaccel = auto");
+  check(changes.size() == 1 && changes[0].key == "hwaccel" && changes[0].value == "none", "clicking None gives hwaccel = none");
   check(dialog.control_rect(SettingId::HwAccel, 2, &rect), "hardware decoding choice 2 is shown");
   click(dialog, rect);
   changes = dialog.take_changes();
@@ -620,9 +620,9 @@ void test_restart_settings_and_about() {
   click(dialog, rect);
   changes = dialog.take_changes();
   check(changes.size() == 1 && changes[0].key == "hwaccel" && changes[0].value == "d3d11va", "clicking D3D11VA gives hwaccel = d3d11va");
-  check(dialog.control_rect(SettingId::HwAccel, 0, &rect), "hardware decoding choice 0 (None) is shown");
+  check(dialog.control_rect(SettingId::HwAccel, 1, &rect), "hardware decoding choice 1 (Auto) is shown");
   click(dialog, rect);
-  check(dialog.take_changes().empty(), "clicking the current hardware decoding choice (None) gives no change");
+  check(dialog.take_changes().empty(), "clicking the current hardware decoding choice (Auto, the default) gives no change");
 
   SDL_Rect histogram{};
   SDL_Rect vectorscope{};
@@ -655,7 +655,7 @@ void test_restart_settings_and_about() {
   check(performance_settings == 7 && static_cast<int>(changes.size()) == performance_settings, "Reset this tab on Performance gives one reset for each of its 7 settings");
   bool has_hwaccel_reset = false;
   for (const SettingChange& c : changes) {
-    has_hwaccel_reset = has_hwaccel_reset || (c.key == "hwaccel" && c.reset && c.value == "none");
+    has_hwaccel_reset = has_hwaccel_reset || (c.key == "hwaccel" && c.reset && c.value == "auto");
   }
   check(has_hwaccel_reset, "Reset this tab resets the Restart settings with their defaults");
 

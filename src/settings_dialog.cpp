@@ -205,7 +205,7 @@ std::vector<SettingDescriptor> build_descriptors() {
   list.back().live = false;
   toggle(SettingId::FrameBufferOnDemand, SettingsTab::Performance, "FRAME BUFFER", "Rebuild history on demand", "Keeps one frame in RAM and re-decodes to step back", "frame-buffer-on-demand", "off");
   list.back().live = false;
-  choice(SettingId::HwAccel, SettingsTab::Performance, "DECODING", "Hardware decoding", "Auto uses the GPU when it can, else software", "hwaccel", {"None", "Auto", "CUDA", "D3D11VA"}, {"none", "auto", "cuda", "d3d11va"}, "none");
+  choice(SettingId::HwAccel, SettingsTab::Performance, "DECODING", "Hardware decoding", "Auto uses the GPU when it can; None is software", "hwaccel", {"None", "Auto", "CUDA", "D3D11VA"}, {"none", "auto", "cuda", "d3d11va"}, "auto");
   list.back().live = false;
   group_toggle(SettingId::HistogramWindow, SettingsTab::Performance, "SCOPES", "scope-windows", "Scope windows at start", "Always-on-top windows, applies at the next launch", "Histogram", "histogram-window", false);
   group_toggle(SettingId::VectorscopeWindow, SettingsTab::Performance, "SCOPES", "scope-windows", "Scope windows at start", "Always-on-top windows, applies at the next launch", "Vectorscope", "vectorscope-window", false);

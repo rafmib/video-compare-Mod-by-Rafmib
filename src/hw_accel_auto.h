@@ -25,6 +25,33 @@ inline bool is_auto_hw_accel_name(const std::string& name) {
   return true;
 }
 
+// True when a --hwaccel type name (the part before any ':') asks for software decoding ("none"). Case-insensitive.
+inline bool is_none_hw_accel_name(const std::string& name) {
+  static const char kNone[] = "none";
+  if (name.size() != sizeof(kNone) - 1) {
+    return false;
+  }
+  for (size_t i = 0; i < name.size(); i++) {
+    if (std::tolower(static_cast<unsigned char>(name[i])) != kNone[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// The hwaccel spec used when no --hwaccel option is given.
+inline const char* default_hw_accel_spec() {
+  return "auto";
+}
+
+// Turns a parsed hwaccel spec ("type[:device]") that names "none" into the empty spec, which every decoder path reads as software decoding.
+inline void normalize_none_hw_accel_spec(std::string& spec) {
+  const size_t colon_pos = spec.find(':');
+  if (is_none_hw_accel_name(colon_pos == std::string::npos ? spec : spec.substr(0, colon_pos))) {
+    spec.clear();
+  }
+}
+
 // Candidate hwaccel names for the platform this binary was built for (FFmpeg names, as accepted by --hwaccel).
 inline std::vector<const char*> auto_hw_accel_candidates() {
 #if defined(_WIN32)

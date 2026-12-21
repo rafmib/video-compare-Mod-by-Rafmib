@@ -25,6 +25,33 @@ int main() {
   expect(!is_auto_hw_accel_name("autos"), "autos is not auto");
   expect(!is_auto_hw_accel_name("cuda"), "cuda is not auto");
 
+  expect(is_none_hw_accel_name("none"), "none is recognised");
+  expect(is_none_hw_accel_name("NONE"), "NONE is recognised");
+  expect(is_none_hw_accel_name("None"), "None is recognised");
+  expect(!is_none_hw_accel_name(""), "empty is not none");
+  expect(!is_none_hw_accel_name("auto"), "auto is not none");
+  expect(!is_none_hw_accel_name("nonex"), "nonex is not none");
+  expect(!is_none_hw_accel_name("cuda"), "cuda is not none");
+
+  expect(std::strcmp(default_hw_accel_spec(), "auto") == 0, "the default hwaccel spec is auto");
+  {
+    std::string spec = "NONE";
+    normalize_none_hw_accel_spec(spec);
+    expect(spec.empty(), "none becomes the empty (software) spec");
+    spec = "none:0";
+    normalize_none_hw_accel_spec(spec);
+    expect(spec.empty(), "none with a device part becomes the empty spec");
+    spec = "auto";
+    normalize_none_hw_accel_spec(spec);
+    expect(spec == "auto", "auto is kept");
+    spec = "cuda:1";
+    normalize_none_hw_accel_spec(spec);
+    expect(spec == "cuda:1", "cuda:1 is kept");
+    spec = "";
+    normalize_none_hw_accel_spec(spec);
+    expect(spec.empty(), "empty stays empty");
+  }
+
   const auto candidates = auto_hw_accel_candidates();
   expect(!candidates.empty(), "the platform has at least one candidate");
   for (const char* name : candidates) {

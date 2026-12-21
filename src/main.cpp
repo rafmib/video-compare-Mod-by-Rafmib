@@ -12,6 +12,7 @@
 #include "argagg.h"
 #include "controls.h"
 #include "font_selection.h"
+#include "hw_accel_auto.h"
 #include "perf_metrics.h"
 #include "runtime_notes.h"
 #include "settings_store.h"
@@ -673,6 +674,7 @@ void apply_right_video_spec(InputVideo& video, const RightVideoSpec& spec, const
   }
   if (const std::string* val = get_param("hwaccel")) {
     video.hw_accel_spec = parse_ffmpeg_param_spec(*val, template_video.hw_accel_spec, video.hw_accel_options, "hardware acceleration", 2, false, true);
+    normalize_none_hw_accel_spec(video.hw_accel_spec);
   }
 
   if (get_param("tone-map-mode") != nullptr) {
@@ -793,9 +795,9 @@ int main(int argc, char** argv) {
          {"left-decoder", {"--left-decoder"}, "left FFmpeg video decoder name, specified as [type?][:options?] (e.g. ':strict=-2,trust_dec_pts=1' or 'h264:trust_dec_pts=1,rewrite_duration=1')", 1},
          {"right-decoder", {"--right-decoder"}, "right FFmpeg video decoder name, specified as [type?][:options?] (e.g. ':rewrite_duration=1')", 1},
          {"find-decoders", {"--find-decoders"}, "find FFmpeg video decoders that match the provided search term (e.g. 'h264', 'hevc', 'av1' or 'cuvid'; use \"\" to list all)", 1},
-         {"hwaccel", {"--hwaccel"}, "FFmpeg video hardware acceleration for both sides, specified as [type][:device?[:options?]] (e.g. 'auto', 'videotoolbox' or 'vaapi:/dev/dri/renderD128'); 'auto' uses the platform's GPU decoder when it works for the stream and decodes in software otherwise", 1},
-         {"left-hwaccel", {"--left-hwaccel"}, "left FFmpeg video hardware acceleration, specified as [type][:device?[:options?]] (e.g. 'auto', 'cuda', 'cuda:1' or 'vulkan')", 1},
-         {"right-hwaccel", {"--right-hwaccel"}, "right FFmpeg video hardware acceleration, specified as [type][:device?[:options?]] (e.g. 'auto')", 1},
+         {"hwaccel", {"--hwaccel"}, "FFmpeg video hardware acceleration for both sides, specified as [type][:device?[:options?]] (e.g. 'auto', 'none', 'videotoolbox' or 'vaapi:/dev/dri/renderD128'); the default is 'auto', which uses the platform's GPU decoder when it works for the stream and decodes in software otherwise; 'none' always decodes in software", 1},
+         {"left-hwaccel", {"--left-hwaccel"}, "left FFmpeg video hardware acceleration, specified as [type][:device?[:options?]] (e.g. 'auto', 'none', 'cuda', 'cuda:1' or 'vulkan'); the default is 'auto', 'none' forces software decoding", 1},
+         {"right-hwaccel", {"--right-hwaccel"}, "right FFmpeg video hardware acceleration, specified as [type][:device?[:options?]] (e.g. 'auto', 'none'); the default is 'auto', 'none' forces software decoding", 1},
          {"find-hwaccels", {"--find-hwaccels"}, "find FFmpeg video hardware acceleration types that match the provided search term (e.g. 'videotoolbox' or 'vulkan'; use \"\" to list all)", 1},
          {"libvmaf-options", {"--libvmaf-options"}, "libvmaf FFmpeg filter options (e.g. 'model=version=vmaf_4k_v0.6.1' or 'model=version=vmaf_v0.6.1\\\\:name=hd|version=vmaf_4k_v0.6.1\\\\:name=4k')", 1},
          {"disable-auto-options-file", {"--no-auto-options-file"}, string_sprintf("do not read options from '%s' automatically", AUTO_OPTIONS_FILE_NAME.c_str()), 0},
@@ -1257,6 +1259,13 @@ int main(int argc, char** argv) {
         config.left.hw_accel_spec = static_cast<const std::string&>(args["hwaccel"]);
         right_template.hw_accel_spec = static_cast<const std::string&>(args["hwaccel"]);
       }
+      // A side with no hwaccel option at all uses the default (auto); a side given an empty value keeps decoding in software.
+      if (!args["hwaccel"] && !args["left-hwaccel"]) {
+        config.left.hw_accel_spec = default_hw_accel_spec();
+      }
+      if (!args["hwaccel"] && !args["right-hwaccel"]) {
+        right_template.hw_accel_spec = default_hw_accel_spec();
+      }
       if (args["left-hwaccel"]) {
         config.left.hw_accel_spec = safe_replace_placeholder(static_cast<const std::string&>(args["left-hwaccel"]), config.left.hw_accel_spec, "hardware acceleration");
       }
@@ -1267,6 +1276,8 @@ int main(int argc, char** argv) {
 
       config.left.hw_accel_spec = parse_ffmpeg_param_spec(config.left.hw_accel_spec, "", config.left.hw_accel_options, "hardware acceleration", 2, false, true);
       right_template.hw_accel_spec = parse_ffmpeg_param_spec(right_template.hw_accel_spec, "", right_template.hw_accel_options, "hardware acceleration", 2, false, true);
+      normalize_none_hw_accel_spec(config.left.hw_accel_spec);
+      normalize_none_hw_accel_spec(right_template.hw_accel_spec);
 
       config.left.file_name = args.pos[0];
 

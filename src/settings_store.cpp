@@ -60,7 +60,7 @@ const std::vector<SettingsKeySpec> SETTINGS_KEYS = {
     {"show-rates", "--show-rates", SettingsKeyKind::Flag, nullptr},
     {"frame-buffer-size", "--frame-buffer-size", SettingsKeyKind::Value, nullptr},         // restart needed
     {"frame-buffer-on-demand", "--frame-buffer-on-demand", SettingsKeyKind::Flag, nullptr},  // restart needed
-    {"hwaccel", "--hwaccel", SettingsKeyKind::Value, "none"},                              // restart needed: none writes nothing
+    {"hwaccel", "--hwaccel", SettingsKeyKind::Value, "auto"},                              // restart needed: auto writes nothing; none writes --hwaccel none
     {"histogram-window", "--histogram-window", SettingsKeyKind::Flag, nullptr},            // restart needed
     {"vectorscope-window", "--vectorscope-window", SettingsKeyKind::Flag, nullptr},        // restart needed
     {"waveform-window", "--waveform-window", SettingsKeyKind::Flag, nullptr},              // restart needed
