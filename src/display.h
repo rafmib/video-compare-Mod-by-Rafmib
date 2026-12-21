@@ -8,6 +8,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -521,6 +522,8 @@ class Display {
   bool handle_settings_action(SettingId id);
   bool apply_interface_font_change(SettingChange& change);
   std::string saved_setting_value(const SettingDescriptor& descriptor) const;
+  // A settings file text in the spelling the dialog compares (on/off for switches, lower case, steppers formatted); the default when empty.
+  static std::string normalized_setting_text(const SettingDescriptor& descriptor, std::string text);
   std::vector<std::string> about_lines() const;
   void toggle_settings_dialog();  // Ctrl+, : the full dialog (closes the quick settings popover first)
   void toggle_quick_settings();   // the gear button: the popover above it, or the full dialog when the window is too small for it
@@ -598,6 +601,25 @@ class Display {
   void layout_transport_chips(std::vector<TransportChip>& chips, int status_y, int status_right, int& status_x) const;
   SDL_Texture* get_cached_text_texture(TTF_Font* font, const std::string& text, const SDL_Color& color, bool wrapped, Uint32 wrap_width, int& width, int& height);
   void maybe_auto_switch_right_video();
+  void maybe_perf_restart();
+  // The window as it is now: size in the units of --window-size, client-area position and display bounds (see
+  // remember_window_size_for_next_start). False when there is nothing usable (a window that started in fullscreen and never was windowed).
+  bool capture_window_placement(int* width, int* height, int* x, int* y, window_position_setting::Rect* display, bool* display_known) const;
+  // Restart settings: the value of this session (from main.cpp), and the ones the user changed in the dialog (they show the saved value).
+  std::map<SettingId, std::string> session_restart_values_;
+  std::set<SettingId> restart_touched_;
+  bool restart_requested_{false};
+  int restart_generation_{0};
+  // Test hook: restart VIDEO_COMPARE_PERF_RESTART_AFTER_MS after the first frame, up to VIDEO_COMPARE_PERF_RESTART_COUNT times, applying
+  // the n-th '|'-separated group of VIDEO_COMPARE_PERF_RESTART_CHANGES ("key=value;key=value") as dialog changes; the first session first
+  // runs VIDEO_COMPARE_PERF_RESTART_PREP ("seek=12.5;right=2;shift=3;pause;mode=vstack;subtraction;swap") halfway.
+  int perf_restart_after_ms_{0};
+  int perf_restart_count_{0};
+  std::string perf_restart_changes_;
+  std::string perf_restart_prep_;
+  bool perf_restart_prep_done_{false};
+  bool perf_restart_quit_{false};  // VIDEO_COMPARE_PERF_RESTART_QUIT: quit once the last restart had its delay
+  std::chrono::steady_clock::time_point perf_restart_start_{};
   void maybe_auto_request_video_sync();
   bool auto_sync_ui_needs_redraw();
   std::string auto_sync_ui_label() const;
@@ -881,4 +903,66 @@ class Display {
   size_t get_num_right_videos() const;
   size_t get_active_right_index() const;
   void set_active_right_index(size_t index);
+
+  // ---- "Restart now" in the settings dialog (docs/restart-settings-plan.md) ----
+  // What the user was looking at, carried from one session to the next one in the same process.
+  struct RestartView {
+    bool valid{false};
+    DiffMode diff_mode{DiffMode::AbsLinear};
+    bool diff_luma_only{false};
+    bool subtraction{false};
+    bool swap{false};
+    bool show_hud{true};
+    bool show_metadata{false};
+    bool show_left{true};
+    bool show_right{true};
+    float zoom_level{0.0F};
+    float zoom_factor{1.0F};
+    float move_x{0.0F};
+    float move_y{0.0F};
+    float center_x{0.5F};
+    float center_y{0.5F};
+    int mouse_x{0};
+    int mouse_y{0};
+    float speed_level{0.0F};
+    float speed_factor{1.0F};
+    bool playing{true};
+    // The live settings as they are now (the next session starts with them).
+    Mode mode{Mode::Split};
+    AspectLockMode aspect_lock{AspectLockMode::Content};
+    AspectViewMode aspect_view{AspectViewMode::Stretch};
+    float ui_scale{1.0F};
+    bool ui_scale_auto{true};
+    FontSelection font{};
+    AppIcon icon{AppIcon::Split};
+    bool bilinear{false};
+    bool fast_alignment{false};
+    float wheel_sensitivity{1.0F};
+    bool fps_pinned{false};
+    // The window: size in the units of --window-size (drawable pixels with high DPI), the client-area position, its display.
+    bool window_known{false};
+    int window_w{0};
+    int window_h{0};
+    int window_x{0};
+    int window_y{0};
+    bool display_known{false};
+    window_position_setting::Rect display;
+    bool maximized{false};
+    bool fullscreen{false};
+  };
+  // The value each Restart setting has in this session, by settings key, in the spelling of the settings file (main.cpp computes them
+  // from the final options). A Restart row shows this value until the user changes it in the dialog.
+  void set_session_setting_values(const std::map<std::string, std::string>& values);
+  // The settings keys whose value differs from this session's (the changes "Restart now" applies; launch-only ones excluded).
+  std::set<std::string> pending_restart_keys() const;
+  // Ends the main loop like a quit, for a restart (the "Restart now" button, or the test hook).
+  void request_restart();
+  bool restart_requested() const { return restart_requested_; }
+  RestartView capture_restart_view() const;
+  // Restores the view state of the previous session (called once, after construction).
+  void apply_restart_view(const RestartView& view);
+  // An absolute seek that lands on the exact frame, like a pasted timestamp; seconds on the timeline of the time display.
+  void request_exact_seek_seconds(double seconds);
+  // Test hook (VIDEO_COMPARE_PERF_RESTART_*): how many restarts this process already did, set by VideoCompare from its config.
+  void set_restart_generation(int generation) { restart_generation_ = generation; }
 };

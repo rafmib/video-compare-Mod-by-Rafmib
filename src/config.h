@@ -1,4 +1,5 @@
 #pragma once
+#include <map>
 #include <string>
 #include <vector>
 #include <cstdint>
@@ -7,6 +8,7 @@
 #include "core_types.h"
 #include "display.h"
 #include "display_scale.h"
+#include "restart_state.h"
 #include "conversion_geometry.h"
 #include "scope_color.h"
 #include "settings_store.h"
@@ -120,4 +122,9 @@ struct VideoCompareConfig {
   bool remember_window_size{false};       // save the window size and position when the program quits (the "last" window size choice; never with --no-settings-file or an explicit size option)
   window_position_setting::SavedPlacement saved_window_placement;  // the saved position to reopen at; position_known is false when it must not be used (no -n, no explicit size, no --no-settings-file)
   bool remember_preferences{false};       // save the preferences changed with the keys, chips and transport bar (never with --no-settings-file)
+
+  // "Restart now": the value of each Restart setting in this session (settings key -> value, see Display::set_session_setting_values),
+  // and the state of the previous session when this one is a restart.
+  std::map<std::string, std::string> session_setting_values;
+  RestartState restart;
 };

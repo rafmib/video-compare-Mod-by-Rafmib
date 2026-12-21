@@ -208,6 +208,15 @@ bool ScopeManager::has_any() const {
   return false;
 }
 
+bool ScopeManager::is_open(const ScopeWindow::Type type) const {
+  for (size_t i = 0; i < windows_.size(); ++i) {
+    if (ScopeWindow::type_for_index(i) == type && windows_[i]) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void ScopeManager::create_window(const size_t idx) {
   windows_[idx] = make_scope_window(config_, use_10_bpc_, display_number_, ScopeWindow::type_for_index(idx));
 }

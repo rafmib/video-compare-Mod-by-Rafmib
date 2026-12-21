@@ -533,6 +533,15 @@ Display::Display(const int requested_display_number,
     PerfMetrics::instance().add_metadata("display.perf_auto_right_switch_ms", std::to_string(perf_auto_right_switch_interval_ms_));
     PerfMetrics::instance().add_metadata("display.perf_auto_sync_after_ms", std::to_string(perf_auto_video_sync_after_ms_));
   }
+  perf_restart_after_ms_ = display_env_int_or_default("VIDEO_COMPARE_PERF_RESTART_AFTER_MS", 0, 0, 600000);
+  if (perf_restart_after_ms_ > 0) {
+    perf_restart_count_ = display_env_int_or_default("VIDEO_COMPARE_PERF_RESTART_COUNT", 1, 0, 1000);
+    const char* changes = std::getenv("VIDEO_COMPARE_PERF_RESTART_CHANGES");
+    perf_restart_changes_ = changes != nullptr ? changes : "";
+    const char* prep = std::getenv("VIDEO_COMPARE_PERF_RESTART_PREP");
+    perf_restart_prep_ = prep != nullptr ? prep : "";
+    perf_restart_quit_ = display_env_flag_enabled("VIDEO_COMPARE_PERF_RESTART_QUIT");
+  }
 
   // SDL's video subsystem is up (sdl_): the display under the mouse cursor is known now.
   // The saved window position (the "last size and position" choice) is reused when the title bar is still visible on a connected display
@@ -5203,6 +5212,7 @@ void Display::begin_input_frame() {
     deferred_shift_right_frames_ = 0;
   }
   maybe_auto_request_video_sync();
+  maybe_perf_restart();
 }
 
 bool Display::has_pending_seek_request() const {
@@ -6100,16 +6110,11 @@ void Display::set_settings_store(std::shared_ptr<SettingsStore> store) {
   init_updater();
 }
 
-void Display::remember_window_size_for_next_start() {
-  flush_pending_preferences(true);
-  if (!remember_window_size_ || settings_store_ == nullptr || window_ == nullptr || settings_store_->window_size_mode() != WindowSizeMode::Last) {
-    return;
+bool Display::capture_window_placement(int* width_out, int* height_out, int* x_out, int* y_out, window_position_setting::Rect* display_out, bool* display_known_out) const {
+  if (window_ == nullptr) {
+    return false;
   }
   const Uint32 flags = SDL_GetWindowFlags(window_);
-  if ((flags & (SDL_WINDOW_MAXIMIZED | SDL_WINDOW_MINIMIZED)) != 0) {
-    return;  // not a size the user chose: keep the previous one
-  }
-
   // The window as the user left it: the windowed size and position, also when the program is closed in fullscreen (the values from before).
   int width = 0;
   int height = 0;
@@ -6117,7 +6122,7 @@ void Display::remember_window_size_for_next_start() {
   int y = 0;
   if ((flags & SDL_WINDOW_FULLSCREEN) != 0 || detect_fullscreen_like_state()) {
     if (!windowed_position_before_fullscreen_known_ || windowed_size_before_fullscreen_[0] <= 0 || windowed_size_before_fullscreen_[1] <= 0) {
-      return;  // the program started in fullscreen and never was windowed: keep the previous values
+      return false;  // the program started in fullscreen and never was windowed
     }
     width = windowed_size_before_fullscreen_[0];
     height = windowed_size_before_fullscreen_[1];
@@ -6143,7 +6148,7 @@ void Display::remember_window_size_for_next_start() {
     }
   }
   if (width < window_size_setting::kMinDimension || height < window_size_setting::kMinDimension) {
-    return;
+    return false;
   }
 
   // The display the window is on, to tell a later start whether the monitors are still the same.
@@ -6171,6 +6176,35 @@ void Display::remember_window_size_for_next_start() {
     }
   }
 
+  *width_out = width;
+  *height_out = height;
+  *x_out = x;
+  *y_out = y;
+  *display_out = display_rect;
+  *display_known_out = display_known;
+  return true;
+}
+
+void Display::remember_window_size_for_next_start() {
+  flush_pending_preferences(true);
+  if (!remember_window_size_ || settings_store_ == nullptr || window_ == nullptr || settings_store_->window_size_mode() != WindowSizeMode::Last) {
+    return;
+  }
+  const Uint32 flags = SDL_GetWindowFlags(window_);
+  if ((flags & (SDL_WINDOW_MAXIMIZED | SDL_WINDOW_MINIMIZED)) != 0) {
+    return;  // not a size the user chose: keep the previous one
+  }
+  int width = 0;
+  int height = 0;
+  int x = 0;
+  int y = 0;
+  window_position_setting::Rect display_rect;
+  bool display_known = false;
+  if (!capture_window_placement(&width, &height, &x, &y, &display_rect, &display_known)) {
+    return;
+  }
+  const bool position_valid = std::abs(x) <= window_position_setting::kMaxCoordinate && std::abs(y) <= window_position_setting::kMaxCoordinate;
+
   bool changed = settings_store_->set_last_window_size(width, height, high_dpi_allowed_);
   if (position_valid && display_known) {
     changed = settings_store_->set_last_window_position(x, y, display_rect) || changed;
@@ -6181,6 +6215,12 @@ void Display::remember_window_size_for_next_start() {
 }
 
 void Display::save_runtime_preference(const SettingId id, const std::string& value) {
+  // A Restart setting changed by a key while the program runs (the bit depth): the session runs with the new value now.
+  const auto session = session_restart_values_.find(id);
+  if (session != session_restart_values_.end()) {
+    const SettingDescriptor* d = find_setting_descriptor(id);
+    session->second = d != nullptr ? normalized_setting_text(*d, value) : value;
+  }
   if (!remember_preferences_ || settings_store_ == nullptr || settings_store_->path().empty() || !is_runtime_persisted_setting(id)) {
     return;
   }
@@ -6312,12 +6352,17 @@ SettingsSnapshot Display::build_settings_snapshot() const {
   snapshot.set(SettingId::ShowRates, fps_pinned_ ? "on" : "off");
   snapshot.set(SettingId::LoopNow, buffer_play_loop_mode_ == Loop::ForwardOnly ? "fw" : (buffer_play_loop_mode_ == Loop::ReverseOnly ? "bw" : (buffer_play_loop_mode_ == Loop::PingPong ? "pp" : "off")));
 
-  // Restart settings show what is saved (what the next launch will use), not what this run started with.
+  // Restart settings show the value this session runs with until the user changes them in the dialog; then what is saved (what a
+  // restart or the next launch uses). The launch-only ones always show what is saved. A row whose value differs from the session's is
+  // pending: it gets a badge, and "Restart now" appears for the ones a restart applies.
   for (const SettingDescriptor& d : settings_descriptors()) {
     if (!d.live && d.kind != SettingKind::Button) {
-      snapshot.set(d.id, saved_setting_value(d));
+      const auto session = session_restart_values_.find(d.id);
+      const bool shows_session = session != session_restart_values_.end() && !is_launch_only_setting(d.id) && restart_touched_.count(d.id) == 0;
+      snapshot.set(d.id, shows_session ? session->second : saved_setting_value(d));
     }
   }
+  snapshot.pending = pending_restart_settings(snapshot.values, session_restart_values_);
 
   // Auto-loop and the on-demand history exclude each other: whichever is on (saved, or running for on-demand) greys the other.
   const auto saved = [&](SettingId id) {
@@ -6371,6 +6416,10 @@ std::string Display::saved_setting_value(const SettingDescriptor& descriptor) co
   if (settings_store_ == nullptr || !settings_store_->get(descriptor.key, &text)) {
     return descriptor.default_value;
   }
+  return normalized_setting_text(descriptor, text);
+}
+
+std::string Display::normalized_setting_text(const SettingDescriptor& descriptor, std::string text) {
   size_t begin = text.find_first_not_of(" \t");
   size_t end = text.find_last_not_of(" \t");
   text = begin == std::string::npos ? std::string() : text.substr(begin, end - begin + 1);
@@ -6650,6 +6699,9 @@ bool Display::handle_settings_dialog_event(const SDL_Event& event) {
   if (settings_dialog_->take_all_settings_request()) {
     open_settings_dialog(SettingsTab::Display, false);  // "All settings..." of the popover
   }
+  if (settings_dialog_->take_restart_request()) {
+    request_restart();
+  }
   return consumed;
 }
 
@@ -6884,6 +6936,20 @@ void Display::apply_setting_changes(std::vector<SettingChange>& changes, const b
     }
   }
 
+  // The Restart rows the user changed show the saved value from now on (build_settings_snapshot).
+  for (const SettingChange& change : changes) {
+    if (is_restart_setting(change.id)) {
+      restart_touched_.insert(change.id);
+    }
+  }
+  if (reset_all) {
+    for (const SettingDescriptor& d : settings_descriptors()) {
+      if (is_restart_setting(d.id)) {
+        restart_touched_.insert(d.id);
+      }
+    }
+  }
+
   // A click in the dialog is a deliberate choice, so it is saved even when this run started with --no-settings-file.
   if (settings_store_ != nullptr) {
     if (reset_all) {
@@ -6910,8 +6976,14 @@ void Display::apply_setting_changes(std::vector<SettingChange>& changes, const b
   // A Restart setting changes nothing in this run: say when it will apply.
   if (!reset_all && changes.size() == 1 && !changes[0].reset) {
     const SettingDescriptor* d = find_setting_descriptor(changes[0].id);
-    if (d != nullptr && !d->live) {
-      notify_user("Saved: " + (d->group.empty() ? d->label : d->group_label + ", " + d->button_label) + " applies at the next launch");
+    if (d != nullptr && !d->live && is_restart_setting(d->id)) {
+      const std::string name = d->group.empty() ? d->label : d->group_label + ", " + d->button_label;
+      const bool pending = build_settings_snapshot().pending.count(d->id) != 0;
+      if (is_launch_only_setting(d->id)) {
+        notify_user("Saved: " + name + " applies at the next launch");
+      } else if (pending) {
+        notify_user("Saved: " + name + " applies after Restart now");
+      }
     }
   }
 
@@ -7170,4 +7242,211 @@ size_t Display::get_active_right_index() const {
 
 void Display::set_active_right_index(const size_t index) {
   active_right_index_ = std::min(index, num_right_videos_ > 0 ? num_right_videos_ - 1 : 0UL);
+}
+
+// ---- "Restart now" (docs/restart-settings-plan.md) ----
+
+void Display::set_session_setting_values(const std::map<std::string, std::string>& values) {
+  session_restart_values_.clear();
+  for (const SettingDescriptor& d : settings_descriptors()) {
+    if (!is_restart_setting(d.id)) {
+      continue;
+    }
+    if (is_launch_only_setting(d.id)) {
+      // Compared with what is saved now: they only apply at a real launch.
+      session_restart_values_[d.id] = saved_setting_value(d);
+      continue;
+    }
+    const auto it = values.find(d.key);
+    if (it != values.end()) {
+      session_restart_values_[d.id] = normalized_setting_text(d, it->second);
+    }
+  }
+}
+
+std::set<std::string> Display::pending_restart_keys() const {
+  std::set<std::string> keys;
+  for (const SettingId id : build_settings_snapshot().pending) {
+    const SettingDescriptor* d = find_setting_descriptor(id);
+    if (d != nullptr && !is_launch_only_setting(id)) {
+      keys.insert(d->key);
+    }
+  }
+  return keys;
+}
+
+void Display::request_restart() {
+  restart_requested_ = true;
+  quit_ = true;
+  if (settings_dialog_ != nullptr) {
+    settings_dialog_->close();
+    settings_dialog_->close_popover();
+  }
+}
+
+void Display::request_exact_seek_seconds(const double seconds) {
+  if (!(duration_ > 0.0)) {
+    return;
+  }
+  // The same request as a pasted timestamp: a seek from the start that lands on the exact frame.
+  seek_relative_ = static_cast<float>(seconds / duration_);
+  seek_from_start_ = true;
+  seek_exact_requested_ = true;
+  input_received_ = true;
+}
+
+Display::RestartView Display::capture_restart_view() const {
+  RestartView view;
+  view.valid = true;
+  view.diff_mode = diff_mode_;
+  view.diff_luma_only = diff_luma_only_;
+  view.subtraction = subtraction_mode_;
+  view.swap = swap_left_right_;
+  view.show_hud = show_hud_;
+  view.show_metadata = show_metadata_;
+  view.show_left = show_left_;
+  view.show_right = show_right_;
+  view.zoom_level = global_zoom_level_;
+  view.zoom_factor = global_zoom_factor_;
+  view.move_x = move_offset_.x();
+  view.move_y = move_offset_.y();
+  view.center_x = global_center_.x();
+  view.center_y = global_center_.y();
+  view.mouse_x = mouse_x_;
+  view.mouse_y = mouse_y_;
+  view.speed_level = playback_speed_level_;
+  view.speed_factor = playback_speed_factor_;
+  view.playing = play_;
+  view.mode = mode_;
+  view.aspect_lock = aspect_lock_mode_;
+  view.aspect_view = aspect_view_mode_;
+  view.ui_scale = ui_scale_;
+  view.ui_scale_auto = ui_scale_auto_;
+  view.font = font_selection_;
+  view.icon = app_icon_;
+  view.bilinear = bilinear_texture_filtering_;
+  view.fast_alignment = fast_input_alignment_;
+  view.wheel_sensitivity = wheel_sensitivity_;
+  view.fps_pinned = fps_pinned_;
+  if (window_ != nullptr) {
+    const Uint32 flags = SDL_GetWindowFlags(window_);
+    view.maximized = (flags & SDL_WINDOW_MAXIMIZED) != 0;
+    view.fullscreen = is_fullscreen_ || (flags & SDL_WINDOW_FULLSCREEN) != 0;
+    view.window_known = capture_window_placement(&view.window_w, &view.window_h, &view.window_x, &view.window_y, &view.display, &view.display_known);
+  }
+  return view;
+}
+
+void Display::apply_restart_view(const RestartView& view) {
+  if (!view.valid) {
+    return;
+  }
+  diff_mode_ = view.diff_mode;
+  diff_luma_only_ = view.diff_luma_only;
+  subtraction_mode_ = view.subtraction;
+  swap_left_right_ = view.swap;
+  show_hud_ = view.show_hud;
+  show_metadata_ = view.show_metadata;
+  show_left_ = view.show_left;
+  show_right_ = view.show_right;
+  global_zoom_level_ = view.zoom_level;
+  global_zoom_factor_ = view.zoom_factor;
+  move_offset_ = Vector2D(view.move_x, view.move_y);
+  global_center_ = Vector2D(view.center_x, view.center_y);
+  mouse_x_ = view.mouse_x;
+  mouse_y_ = view.mouse_y;
+  playback_speed_level_ = view.speed_level;
+  playback_speed_factor_ = view.speed_factor;
+  // Paused or playing is restored by VideoCompare once the restored frame is requested: the pipeline fills the first frames while playing.
+  if (view.maximized && !view.fullscreen && window_ != nullptr) {
+    SDL_MaximizeWindow(window_);
+  }
+  metadata_dirty_ = true;
+  input_received_ = true;
+}
+
+// Test hook: see the members perf_restart_*. Runs on the main thread, once per loop.
+void Display::maybe_perf_restart() {
+  if (perf_restart_after_ms_ <= 0 || restart_requested_ || quit_) {
+    return;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  if (perf_restart_start_.time_since_epoch().count() == 0) {
+    perf_restart_start_ = now;
+    return;
+  }
+  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - perf_restart_start_).count();
+  const auto split = [](const std::string& text, const char separator) {
+    std::vector<std::string> parts;
+    size_t start = 0;
+    while (start <= text.size()) {
+      const size_t end = text.find(separator, start);
+      parts.push_back(text.substr(start, end == std::string::npos ? std::string::npos : end - start));
+      if (end == std::string::npos) {
+        break;
+      }
+      start = end + 1;
+    }
+    return parts;
+  };
+  if (restart_generation_ == 0 && !perf_restart_prep_done_ && !perf_restart_prep_.empty() && elapsed_ms >= perf_restart_after_ms_ / 2) {
+    perf_restart_prep_done_ = true;
+    for (const std::string& step : split(perf_restart_prep_, ';')) {
+      const size_t eq = step.find('=');
+      const std::string name = step.substr(0, eq);
+      const std::string value = eq == std::string::npos ? std::string() : step.substr(eq + 1);
+      if (name == "seek") {
+        request_exact_seek_seconds(std::strtod(value.c_str(), nullptr));
+      } else if (name == "right") {
+        set_active_right_index(static_cast<size_t>(std::max(1L, std::strtol(value.c_str(), nullptr, 10)) - 1));
+      } else if (name == "shift") {
+        shift_right_frames_ += static_cast<int>(std::strtol(value.c_str(), nullptr, 10));
+      } else if (name == "pause") {
+        pause_playback();
+      } else if (name == "mode") {
+        set_display_mode(value == "vstack" ? Mode::VStack : (value == "hstack" ? Mode::HStack : Mode::Split));
+      } else if (name == "subtraction") {
+        subtraction_mode_ = true;
+      } else if (name == "swap") {
+        swap_left_right_ = !swap_left_right_;
+      }
+    }
+    std::cout << "Restart test hook: prepared " << perf_restart_prep_ << std::endl;
+    input_received_ = true;
+    return;
+  }
+  if (elapsed_ms < perf_restart_after_ms_) {
+    return;
+  }
+  if (restart_generation_ >= perf_restart_count_) {
+    // After the last restart: quit when VIDEO_COMPARE_PERF_RESTART_QUIT is set, else keep running.
+    if (perf_restart_quit_) {
+      std::cout << "Restart test hook: quit after " << restart_generation_ << " restart(s)" << std::endl;
+      quit_ = true;
+    }
+    perf_restart_after_ms_ = perf_restart_quit_ ? perf_restart_after_ms_ : 0;
+    return;
+  }
+  // The changes of this restart, applied as the settings dialog applies a click (saved, marked as changed in this session).
+  const std::vector<std::string> groups = split(perf_restart_changes_, '|');
+  std::vector<SettingChange> changes;
+  if (static_cast<size_t>(restart_generation_) < groups.size()) {
+    for (const std::string& assignment : split(groups[static_cast<size_t>(restart_generation_)], ';')) {
+      const size_t eq = assignment.find('=');
+      if (eq == std::string::npos) {
+        continue;
+      }
+      const std::string key = assignment.substr(0, eq);
+      for (const SettingDescriptor& d : settings_descriptors()) {
+        if (d.key == key && is_restart_setting(d.id)) {
+          changes.push_back(SettingChange{d.id, d.key, assignment.substr(eq + 1), false});
+        }
+      }
+    }
+  }
+  if (!changes.empty()) {
+    apply_setting_changes(changes, false);
+  }
+  std::cout << "Restart test hook: restart " << (restart_generation_ + 1) << " with " << (changes.empty() ? std::string("no change") : groups[static_cast<size_t>(restart_generation_)]) << std::endl;
+  request_restart();
 }

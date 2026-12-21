@@ -15,6 +15,8 @@
 #include "hw_accel_auto.h"
 #include "perf_metrics.h"
 #include "runtime_notes.h"
+#include "restart_args.h"
+#include "restart_state.h"
 #include "settings_store.h"
 #include "side_aware_logger.h"
 #include "string_utils.h"
@@ -697,22 +699,81 @@ static argagg::parser_results parse_arguments(const argagg::parser& parser, std:
   return parser.parse(static_cast<int>(pointers.size()), pointers.data());
 }
 
-int main(int argc, char** argv) {
-  char** argv_decoded = get_argv(&argc, argv);
-  int exit_code = 0;
+// The value each Restart setting has in this run, by settings key, from the final options (Display::set_session_setting_values): a
+// Restart row of the settings dialog shows it until the user changes it, and "Restart now" appears when they differ.
+static std::map<std::string, std::string> session_restart_setting_values(const VideoCompareConfig& config, const argagg::parser_results& args) {
+  std::map<std::string, std::string> values;
+  const auto on_off = [](const bool on) { return std::string(on ? "on" : "off"); };
+  values["10-bpc"] = on_off(config.use_10_bpc);
+  values["auto-crop"] = config.auto_crop_mode == AutoCropMode::Off ? "off" : (config.auto_crop_mode == AutoCropMode::Dimension ? "dimension" : "auto");
+  values["frame-buffer-size"] = std::to_string(config.frame_buffer_size);
+  values["frame-buffer-on-demand"] = on_off(config.frame_buffer_on_demand);
+  values["hwaccel"] = args["hwaccel"] ? static_cast<const std::string&>(args["hwaccel"]) : std::string("auto");
+  values["histogram-window"] = on_off(config.scopes.histogram);
+  values["vectorscope-window"] = on_off(config.scopes.vectorscope);
+  values["waveform-window"] = on_off(config.scopes.waveform);
+  return values;
+}
 
-#ifdef _WIN32
-  if (hand_over_to_file_dialog(argc, argv_decoded)) {
-    free_argv(argc, argv_decoded);
-    return 0;
+// "Restart now": the next session starts as the previous one was left (docs/restart-settings-plan.md). The changed settings already won
+// in the argument list (rebuild_restart_tokens); what follows is the state of the comparison and the live settings as they were.
+static void apply_restart_state(VideoCompareConfig& config, const RestartState& restart) {
+  const Display::RestartView& view = restart.view;
+  const auto changed = [&](const char* key) { return restart.changed_keys.count(key) != 0; };
+  if (view.valid) {
+    config.display_mode = view.mode;
+    config.aspect_lock_mode = view.aspect_lock;
+    config.aspect_view_mode = view.aspect_view;
+    config.ui_scale.automatic = view.ui_scale_auto;
+    config.ui_scale.value = view.ui_scale;
+    config.font_selection = view.font;
+    config.app_icon = view.icon;
+    config.bilinear_texture_filtering = view.bilinear;
+    config.fast_input_alignment = view.fast_alignment;
+    config.wheel_sensitivity = view.wheel_sensitivity;
+    config.show_rates = view.fps_pinned;
+    config.start_in_subtraction_mode = view.subtraction;
+    config.start_in_fullscreen = view.fullscreen;
+    if (view.window_known) {
+      // The same place and size (the "last size and position" path of the settings); a maximized window is maximized again afterwards.
+      config.window_size = std::make_tuple(view.window_w, view.window_h);
+      config.fit_window_to_usable_bounds = false;
+      config.display_number = -1;
+      config.window_size_from_settings = true;
+      config.saved_window_placement.position_known = true;
+      config.saved_window_placement.x = view.window_x;
+      config.saved_window_placement.y = view.window_y;
+      config.saved_window_placement.display_known = view.display_known;
+      config.saved_window_placement.display = view.display;
+    }
   }
-#endif
-  std::string settings_error_hint;  // set when settings file values were part of the run, to point at --no-settings-file on an error
+  config.tone = restart.tone;
+  config.dither = restart.dither;
+  if (!changed("10-bpc")) {
+    config.use_10_bpc = restart.use_10_bpc;  // the B key switches it while the program runs
+  }
+  config.seek_mode = restart.seek_mode;
+  config.seek_accuracy = restart.seek_accuracy;
+  if (!config.frame_buffer_on_demand) {
+    config.auto_loop_mode = restart.auto_loop_mode;
+  }
+  if (!changed("histogram-window")) {
+    config.scopes.histogram = restart.scopes_open[0];
+  }
+  if (!changed("vectorscope-window")) {
+    config.scopes.vectorscope = restart.scopes_open[1];
+  }
+  if (!changed("waveform-window")) {
+    config.scopes.waveform = restart.scopes_open[2];
+  }
+  config.auto_sync_on_open = false;  // the time shift of the previous session comes back instead
+}
 
-#if (LIBAVCODEC_VERSION_INT < AV_VERSION_INT(58, 6, 102))
-  av_register_all();
-  avcodec_register_all();
-#endif
+// One session: parse the options, build the configuration, run the comparison. *restart holds the state of the previous session when
+// this one is a restart, and receives the state for the next one when the user clicks "Restart now" (restart->active stays true).
+static int run_session(int argc, char** argv, char** argv_decoded, RestartState* restart) {
+  int exit_code = 0;
+  std::string settings_error_hint;  // set when settings file values were part of the run, to point at --no-settings-file on an error
 
   try {
     argagg::parser argparser{
@@ -818,6 +879,10 @@ int main(int argc, char** argv) {
     other_args.insert(other_args.end(), options_file_args.begin(), options_file_args.end());
     for (int i = 1; i < argc; ++i) {
       other_args.emplace_back(argv_decoded[i]);
+    }
+    if (restart->active && restart->settings_store != nullptr && !restart->changed_keys.empty()) {
+      // "Restart now": the settings the user changed win over the options of the launch (theirs are dropped, the new values appended).
+      other_args = rebuild_restart_tokens(other_args, argparser, *restart->settings_store, restart->changed_keys);
     }
 
     // The settings file is read even with --no-settings-file (the store is kept for the settings dialog to save to), but its values are
@@ -1320,15 +1385,63 @@ int main(int argc, char** argv) {
         VMAFCalculator::instance().set_libvmaf_options(args["libvmaf-options"]);
       }
 
-      maybe_log_runtime_note();
+      if (restart->generation == 0) {
+        maybe_log_runtime_note();
+      }
+
+      config.session_setting_values = session_restart_setting_values(config, args);
+      if (restart->active) {
+        apply_restart_state(config, *restart);
+        config.restart = *restart;
+      }
+      const RestartState previous = *restart;
+      restart->active = false;
 
       VideoCompare compare{config};
       compare();
+
+      if (compare.restart_requested()) {
+        RestartState next = compare.take_restart_state();
+        next.generation = previous.generation + 1;
+        next.changed_keys.insert(previous.changed_keys.begin(), previous.changed_keys.end());
+        next.settings_store = settings_store;
+        *restart = std::move(next);
+        if (config.verbose) {
+          std::cout << "Restarting the comparison (restart " << restart->generation << ")" << std::endl;
+        }
+        PerfMetrics::instance().sample_memory("restart_" + std::to_string(restart->generation));
+      }
     }
   } catch (const std::exception& e) {
     std::cerr << "Error: " << e.what() << settings_error_hint << std::endl;
     exit_code = -1;
+    restart->active = false;
   }
+  return exit_code;
+}
+
+int main(int argc, char** argv) {
+  char** argv_decoded = get_argv(&argc, argv);
+
+#ifdef _WIN32
+  if (hand_over_to_file_dialog(argc, argv_decoded)) {
+    free_argv(argc, argv_decoded);
+    return 0;
+  }
+#endif
+
+#if (LIBAVCODEC_VERSION_INT < AV_VERSION_INT(58, 6, 102))
+  av_register_all();
+  avcodec_register_all();
+#endif
+
+  // Sessions run one after the other while the user clicks "Restart now" in the settings dialog (same process: a script that waits
+  // for video-compare keeps waiting, and the console stays).
+  RestartState restart;
+  int exit_code = 0;
+  do {
+    exit_code = run_session(argc, argv, argv_decoded, &restart);
+  } while (exit_code == 0 && restart.active);
 
   free_argv(argc, argv_decoded);
   PerfMetrics::instance().sample_memory("main_before_exit");

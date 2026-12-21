@@ -57,6 +57,14 @@ What `check` covers:
 
 Font selection tests cover display names of the font selections, custom-file open/error formatting, UTF-8 well-formedness and glyph coverage, and Auto mode always selecting Source Code Pro and reporting labels it cannot draw (missing glyphs or malformed UTF-8).
 
+**Restart now** (settings dialog) — `test_restart_args` checks the argument list of the next session (a changed setting drops its command-line options, also short, `--opt=value` and grouped spellings, and is appended where it wins; `--` is respected; on-demand history and auto-loop exclude each other). `test_settings_dialog` checks the pending badges (none at rest, only on changed Restart rows, "Next launch" for the launch-only rows) and the footer button. The real restart is checked with a hidden test hook and a settings file of its own (never the user's):
+
+    VIDEO_COMPARE_SETTINGS_PATH=<tmp>/settings.ini VIDEO_COMPARE_PERF_RESTART_AFTER_MS=7000 VIDEO_COMPARE_PERF_RESTART_COUNT=3 \
+    VIDEO_COMPARE_PERF_RESTART_QUIT=1 VIDEO_COMPARE_PERF_RESTART_CHANGES='hwaccel=none|hwaccel=auto;frame-buffer-size=30|hwaccel=none' \
+    VIDEO_COMPARE_PERF_RESTART_PREP='seek=37.5;right=2;shift=3;pause;mode=vstack' video-compare -v --hwaccel d3d11va -f 40 left.mkv right.mkv right2.mkv
+
+Each restart prints `Restart: left frame pts ...` and the next session `Restored left frame pts ... (same frame)`.
+
 ## Manual / generated-stream checks
 
 These exercise the real pipeline. Generate clips with ffmpeg as needed.

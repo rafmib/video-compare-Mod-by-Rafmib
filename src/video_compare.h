@@ -157,6 +157,11 @@ class VideoCompare {
   ~VideoCompare();
   void operator()();
 
+  // True after operator() returned because the user clicked "Restart now" in the settings dialog (or the test hook asked for it).
+  bool restart_requested() const { return restart_state_.active; }
+  // The state to start the next session with (docs/restart-settings-plan.md); main.cpp adds the settings store and the generation.
+  RestartState take_restart_state() { return std::move(restart_state_); }
+
  private:
   void recreate_format_converter_for_side(const Side& side, const int sws_flags);
   void recreate_format_converters(const int sws_flags);
@@ -325,6 +330,7 @@ class VideoCompare {
   std::vector<std::thread> stages_;
 
   ExceptionHolder exception_holder_;
+  RestartState restart_state_;  // filled when the main loop ends for a restart
 
   std::atomic_bool seeking_{false};
   std::atomic_bool single_decoder_mode_{false};

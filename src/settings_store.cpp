@@ -240,6 +240,11 @@ const char* window_size_mode_text(const WindowSizeMode mode) {
 }
 
 std::string SettingsStore::default_path() {
+  // Tests and test hooks point the program at a settings file of their own, never at the user's.
+  const char* override_path = std::getenv("VIDEO_COMPARE_SETTINGS_PATH");
+  if (override_path != nullptr && override_path[0] != '\0') {
+    return override_path;
+  }
 #ifdef _WIN32
   std::string folder;
   PWSTR known_folder = nullptr;

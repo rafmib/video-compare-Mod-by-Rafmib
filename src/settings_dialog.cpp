@@ -215,15 +215,15 @@ std::vector<SettingDescriptor> build_descriptors() {
     d.tab = SettingsTab::Performance;
     d.section = "DECODING";
     d.label = "In use now";
-    d.hint = "This session; the choice above applies at the next launch";
+    d.hint = "This session; the choice above applies after a restart";
     d.kind = SettingKind::Button;
     d.live = false;
     d.no_badge = true;
     list.push_back(d);
   }
-  group_toggle(SettingId::HistogramWindow, SettingsTab::Performance, "SCOPES", "scope-windows", "Scope windows at start", "Always-on-top windows, applies at the next launch", "Histogram", "histogram-window", false);
-  group_toggle(SettingId::VectorscopeWindow, SettingsTab::Performance, "SCOPES", "scope-windows", "Scope windows at start", "Always-on-top windows, applies at the next launch", "Vectorscope", "vectorscope-window", false);
-  group_toggle(SettingId::WaveformWindow, SettingsTab::Performance, "SCOPES", "scope-windows", "Scope windows at start", "Always-on-top windows, applies at the next launch", "Waveform", "waveform-window", false);
+  group_toggle(SettingId::HistogramWindow, SettingsTab::Performance, "SCOPES", "scope-windows", "Scope windows at start", "Always-on-top windows, opened when the comparison starts", "Histogram", "histogram-window", false);
+  group_toggle(SettingId::VectorscopeWindow, SettingsTab::Performance, "SCOPES", "scope-windows", "Scope windows at start", "Always-on-top windows, opened when the comparison starts", "Vectorscope", "vectorscope-window", false);
+  group_toggle(SettingId::WaveformWindow, SettingsTab::Performance, "SCOPES", "scope-windows", "Scope windows at start", "Always-on-top windows, opened when the comparison starts", "Waveform", "waveform-window", false);
 
   // Windows integration tab: the Explorer context menu. Nothing here is Live or Restart (no badge): the choices are saved at once and
   // written to the registry when the menu is registered again. The status row and its button texts come from the snapshot.
@@ -345,6 +345,38 @@ bool is_action_setting(SettingId id) {
 
 bool is_explorer_list_setting(SettingId id) {
   return id == SettingId::ExplorerEntryCompare || id == SettingId::ExplorerEntryLeftRef || id == SettingId::ExplorerEntryCompareWith || (id >= SettingId::ExplorerExtMkv && id <= SettingId::ExplorerExtY4m);
+}
+
+bool is_launch_only_setting(SettingId id) {
+  return id == SettingId::WindowSizeAtStart || id == SettingId::StartFullscreen || id == SettingId::HighDpi;
+}
+
+bool is_restart_setting(SettingId id) {
+  const SettingDescriptor* d = find_setting_descriptor(id);
+  return d != nullptr && !d->live && !d->no_badge && !d->session && d->kind != SettingKind::Button && !d->key.empty();
+}
+
+std::set<SettingId> pending_restart_settings(const std::map<SettingId, std::string>& shown, const std::map<SettingId, std::string>& session) {
+  std::set<SettingId> pending;
+  for (const auto& entry : session) {
+    if (!is_restart_setting(entry.first)) {
+      continue;
+    }
+    const auto it = shown.find(entry.first);
+    if (it != shown.end() && it->second != entry.second) {
+      pending.insert(entry.first);
+    }
+  }
+  return pending;
+}
+
+bool restart_now_available(const SettingsSnapshot& snapshot) {
+  for (const SettingId id : snapshot.pending) {
+    if (!is_launch_only_setting(id)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 const std::vector<SettingDescriptor>& settings_descriptors() {
@@ -773,6 +805,43 @@ SDL_Rect SettingsDialog::close_button_rect() {
   return layout_.close_button;
 }
 
+SDL_Rect SettingsDialog::restart_button_rect() {
+  compute_layout();
+  return layout_.restart_button;
+}
+
+bool SettingsDialog::item_shows(const Item& item, const SettingId id) const {
+  if (item.descriptor != nullptr && item.descriptor->id == id) {
+    return true;
+  }
+  if (item.companion != nullptr && item.companion->id == id) {
+    return true;
+  }
+  for (const SettingDescriptor* member : item.members) {
+    if (member->id == id) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool SettingsDialog::badge_rect(SettingId id, SDL_Rect* rect) {
+  compute_layout();
+  for (const Item& item : layout_.items) {
+    if (item.type != Item::Type::Row || !item_shows(item, id)) {
+      continue;
+    }
+    if (item.badge.w <= 0 || item.badge.y < layout_.content.y || item.badge.y + item.badge.h > layout_.content.y + layout_.content.h) {
+      return false;
+    }
+    if (rect != nullptr) {
+      *rect = item.badge;
+    }
+    return true;
+  }
+  return false;
+}
+
 int SettingsDialog::max_scroll() {
   compute_layout();
   return std::max(0, layout_.content_height - layout_.content.h);
@@ -995,18 +1064,19 @@ void SettingsDialog::compute_layout() {
   }
   L.content = {L.tab_column.x + L.tab_column.w, L.tab_column.y, dialog_w - L.tab_column.w, L.tab_column.h};
 
-  // Footer: legend on the left, buttons on the right.
-  const int badge_w = std::max(text_width(Role::Tiny, "Restart"), text_width(Role::Tiny, "Live")) + px(16);
+  // Footer: the buttons on the right; "Restart now" left of them while a change waits for a restart.
   const int badge_h = px(20);
   const int footer_mid = L.footer.y + L.footer.h / 2;
-  L.legend_live = {L.dialog.x + px(20), footer_mid - badge_h / 2, badge_w, badge_h};
-  const int live_text_w = text_width(Role::Hint, "applies now");
-  L.legend_restart = {L.legend_live.x + badge_w + px(8) + live_text_w + px(24), footer_mid - badge_h / 2, badge_w, badge_h};
   const int button_h = px(28);
   const int close_w = text_width(Role::Control, "Close (Esc)") + px(28);
   const int reset_w = text_width(Role::Control, "Reset this tab") + px(28);
   L.close_button = {L.dialog.x + dialog_w - px(20) - close_w, footer_mid - button_h / 2, close_w, button_h};
   L.reset_button = {L.close_button.x - px(10) - reset_w, footer_mid - button_h / 2, reset_w, button_h};
+  L.restart_button = {0, 0, 0, 0};
+  if (restart_now_available(snapshot_)) {
+    const int restart_w = text_width(Role::Control, "Restart now") + px(28);
+    L.restart_button = {L.reset_button.x - px(10) - restart_w, footer_mid - button_h / 2, restart_w, button_h};
+  }
 
   // Content items, first with y relative to the top of the scrolled content.
   L.items.clear();
@@ -1092,11 +1162,7 @@ void SettingsDialog::compute_layout() {
     y += item.rect.h;
 
     const int row_mid = item.rect.y + item.rect.h / 2;
-    const bool has_badge = d.kind != SettingKind::Button && !d.no_badge;
-    if (has_badge) {
-      item.badge = {x1 - badge_w, row_mid - badge_h / 2, badge_w, badge_h};
-    }
-    const int control_right = has_badge ? item.badge.x - px(14) : x1;
+    const int control_right = x1;
     int control_left = control_right;
 
     item.choice_labels = d.choices;
@@ -1131,6 +1197,28 @@ void SettingsDialog::compute_layout() {
       item.dot = {x0, 0, dot, dot};  // the vertical position is the label's, known when drawing
       item.label_area.x += dot + px(8);
       item.label_area.w = std::max(px(40), item.label_area.w - dot - px(8));
+    }
+    {
+      // The pending badge: right after the label, on its line, only while the row holds a change that waits for a restart.
+      bool pending = false;
+      bool next_launch_only = true;
+      for (const SettingId id : snapshot_.pending) {
+        if (item_shows(item, id)) {
+          pending = true;
+          next_launch_only = next_launch_only && is_launch_only_setting(id);
+        }
+      }
+      if (pending) {
+        item.badge_next_launch = next_launch_only;
+        const int badge_w = text_width(Role::Tiny, next_launch_only ? "Next launch" : "Restart") + px(16);
+        const int gap = px(10);
+        const int label_w = std::min(text_width(Role::Label, shown_text(Role::Label, item.label)), std::max(0, item.label_area.w - badge_w - gap));
+        const int label_h = font(Role::Label) != nullptr ? TTF_FontHeight(font(Role::Label)) : px(16);
+        const int lines = static_cast<int>(item.hint_lines.size());
+        const int text_block = label_h + (lines > 0 ? px(3) + lines * hint_h + (lines - 1) * px(1) : 0);
+        const int text_y = item.rect.y + (item.rect.h - text_block) / 2;
+        item.badge = {item.label_area.x + label_w + gap, text_y + (label_h - badge_h) / 2, badge_w, badge_h};
+      }
     }
     L.items.push_back(item);
 
@@ -1180,9 +1268,9 @@ void SettingsDialog::scroll_by(int pixels) {
   clamp_scroll();
 }
 
-void SettingsDialog::draw_badge(const SDL_Rect& rect, bool live) {
-  fill(rect, live ? LIVE_BG_COLOR : RESTART_BG_COLOR);
-  draw_text_centered(Role::Tiny, live ? "Live" : "Restart", rect, live ? LIVE_TEXT_COLOR : RESTART_TEXT_COLOR);
+void SettingsDialog::draw_badge(const SDL_Rect& rect, bool next_launch) {
+  fill(rect, RESTART_BG_COLOR);
+  draw_text_centered(Role::Tiny, next_launch ? "Next launch" : "Restart", rect, RESTART_TEXT_COLOR);
 }
 
 void SettingsDialog::draw_item(const Item& item) {
@@ -1215,7 +1303,8 @@ void SettingsDialog::draw_item(const Item& item) {
   const int text_y = item.rect.y + ((item.main_h > 0 ? item.main_h : item.rect.h) - text_block) / 2;
   // A popover row draws its keyboard shortcut after the label, so the label may use only the room left of it.
   const int shortcut_room = item.shortcut.empty() ? 0 : text_width(Role::Tiny, item.shortcut) + px(8) + px(14);
-  const int label_drawn = draw_text(Role::Label, shown_text(Role::Label, item.label), item.label_area.x, text_y, disabled ? DISABLED_TEXT_COLOR : LABEL_COLOR, item.label_area.w - shortcut_room);
+  const int badge_room = item.badge.w > 0 ? item.badge.w + px(10) : 0;
+  const int label_drawn = draw_text(Role::Label, shown_text(Role::Label, item.label), item.label_area.x, text_y, disabled ? DISABLED_TEXT_COLOR : LABEL_COLOR, item.label_area.w - shortcut_room - badge_room);
   if (!item.shortcut.empty()) {
     draw_shortcut_chip(item, item.label_area.x + label_drawn + px(8), text_y + label_h / 2);
   }
@@ -1375,8 +1464,8 @@ void SettingsDialog::draw_item(const Item& item) {
       break;
     }
   }
-  if (d.kind != SettingKind::Button && !d.no_badge && item.badge.w > 0) {
-    draw_badge(item.badge, d.live);
+  if (item.badge.w > 0) {
+    draw_badge(item.badge, item.badge_next_launch);
   }
 }
 
@@ -1546,18 +1635,16 @@ void SettingsDialog::render(const SettingsSnapshot& snapshot) {
   // footer
   fill(L.footer, FOOTER_COLOR);
   fill({L.footer.x, L.footer.y, L.footer.w, 1}, PANEL_BORDER_COLOR);
-  draw_badge(L.legend_live, true);
-  draw_badge(L.legend_restart, false);
   {
-    const int h = TTF_FontHeight(font(Role::Hint));
-    draw_text(Role::Hint, "applies now", L.legend_live.x + L.legend_live.w + px(8), L.legend_live.y + (L.legend_live.h - h) / 2, HINT_COLOR);
-    draw_text(Role::Hint, "next launch", L.legend_restart.x + L.legend_restart.w + px(8), L.legend_restart.y + (L.legend_restart.h - h) / 2, HINT_COLOR);
-    for (int i = 0; i < 2; ++i) {
-      const SDL_Rect& r = i == 0 ? L.reset_button : L.close_button;
-      const bool enabled = i != 0 || tab_ != SettingsTab::About;  // the About tab has no settings to reset (it has Reset all)
+    for (int i = 0; i < 3; ++i) {
+      const SDL_Rect& r = i == 0 ? L.restart_button : (i == 1 ? L.reset_button : L.close_button);
+      if (r.w <= 0) {
+        continue;  // Restart now: no change waits for a restart
+      }
+      const bool enabled = i != 1 || tab_ != SettingsTab::About;  // the About tab has no settings to reset (it has Reset all)
       fill(r, enabled && inside(r, mouse_x_, mouse_y_) ? CHOICE_HOVER_COLOR : CHOICE_BG_COLOR);
       outline(r, CHOICE_BORDER_COLOR);
-      draw_text_centered(Role::Control, i == 0 ? "Reset this tab" : "Close (Esc)", r, enabled ? CHOICE_TEXT_COLOR : DISABLED_TEXT_COLOR);
+      draw_text_centered(Role::Control, i == 0 ? "Restart now" : (i == 1 ? "Reset this tab" : "Close (Esc)"), r, enabled ? CHOICE_TEXT_COLOR : DISABLED_TEXT_COLOR);
     }
   }
 
@@ -1696,6 +1783,10 @@ bool SettingsDialog::handle_click(int x, int y) {
     if (tab_ != SettingsTab::About) {
       reset_current_tab();
     }
+    return true;
+  }
+  if (L.restart_button.w > 0 && inside(L.restart_button, x, y)) {
+    restart_requested_ = true;
     return true;
   }
   for (int i = 0; i < SETTINGS_TAB_COUNT; ++i) {
@@ -1856,6 +1947,12 @@ void SettingsDialog::close_popover() {
 bool SettingsDialog::take_all_settings_request() {
   const bool requested = all_settings_requested_;
   all_settings_requested_ = false;
+  return requested;
+}
+
+bool SettingsDialog::take_restart_request() {
+  const bool requested = restart_requested_;
+  restart_requested_ = false;
   return requested;
 }
 

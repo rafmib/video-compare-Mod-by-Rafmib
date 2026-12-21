@@ -43,7 +43,7 @@ const char* window_size_mode_text(WindowSizeMode mode);  // "default", "fit" or 
 class SettingsStore {
  public:
   // %APPDATA%\video-compare\settings.ini on Windows, $XDG_CONFIG_HOME/video-compare/settings.ini or ~/.config/video-compare/settings.ini elsewhere.
-  // Empty when no folder can be found.
+  // Empty when no folder can be found. The environment variable VIDEO_COMPARE_SETTINGS_PATH, when set, replaces it (tests).
   static std::string default_path();
 
   // Reads the file and remembers the path for save(). A missing file is not an error (returns true, loaded() stays false);

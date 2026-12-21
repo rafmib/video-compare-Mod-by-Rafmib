@@ -105,9 +105,15 @@ fair (see [Usage](#usage)).
 
 Press `Ctrl+,` (or click the gear button at the right end of the transport bar, then **All settings...**) to open the
 settings dialog. Display, tone and color, playback and seeking, performance and Windows integration settings are in
-tabs. Most apply at once (marked **Live**); start-up settings such as the window at start, 10-bit output, the frame buffer
-or hardware decoding (Auto by default) apply at the next launch (marked **Restart**). Everything is saved to a settings file that is read at
-start; `--no-settings-file` ignores it.
+tabs. Most apply at once. A few are read when the comparison starts (10-bit output, the frame buffer, hardware decoding,
+Auto by default, the black bar crop, the scope windows at start): change one and its row shows an amber **Restart** badge
+and a **Restart now** button appears at the bottom of the dialog. Restart now reopens the same files with the same options
+in the same window and process, with the new settings, and brings back the comparison as it was: the same frame, paused or
+playing, the same right video and right offset (also one found by Auto video sync), view mode, zoom and pan. Setting the
+value back to the one in use removes the badge. The window at start, fullscreen at start and high DPI rendering only apply
+when the program starts (badge **Next launch**). A setting changed in the dialog wins over the command line at a restart;
+the other command-line options stay. Everything is saved to a settings file that is read at start; `--no-settings-file`
+ignores it.
 
 The program keeps your choices for the next use. A setting you change with the keyboard, a status chip or the transport
 bar is saved as soon as you change it, like one changed in the dialog: the display mode (`Shift+M`), the texture filter (`T`),

@@ -43,6 +43,7 @@ class ScopeManager {
 
   // Returns true if any scope window is open
   bool has_any() const;
+  bool is_open(ScopeWindow::Type type) const;
 
   // Fatal error handling for scope worker threads (e.g. bad filter options causing avfilter parse/config failures)
   bool has_fatal_error() const { return fatal_error_.load(std::memory_order_relaxed); }

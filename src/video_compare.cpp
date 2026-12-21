@@ -1465,6 +1465,11 @@ VideoCompare::VideoCompare(const VideoCompareConfig& config, playback_keyframe::
       use_10_bpc_(config.use_10_bpc),
       dither_enabled_(config.dither),
       keyframe_landing_observer_(std::move(keyframe_landing_observer)) {
+  if (config.restart.active && !config.right_videos.empty()) {
+    // "Restart now": the right video that was shown (the files are the same, so is their count).
+    active_right_index_ = std::min(config.restart.active_right_index, config.right_videos.size() - 1);
+    active_right_index_for_workers_.store(active_right_index_, std::memory_order_relaxed);
+  }
   PerfMetrics& perf = PerfMetrics::instance();
   if (perf.enabled()) {
     perf.add_metadata("app.version", VersionInfo::version);
@@ -1746,6 +1751,8 @@ VideoCompare::VideoCompare(const VideoCompareConfig& config, playback_keyframe::
   display_->set_remember_preferences(config_.remember_preferences);
   display_->set_settings_store(config_.settings_store);  // after the two lines above: it may start the daily update check
   display_->set_fps_pinned(config_.show_rates);
+  display_->set_session_setting_values(config_.session_setting_values);
+  display_->set_restart_generation(config_.restart.generation);
   if (config_.verbose) {
     const ToneSettings tone = config_.tone;
     std::cout << "Tone mapping:          " << tone_mode_cli_name(tone.mode) << string_sprintf(" (exposure %+.1f EV, source peak %.0f nits, preview look %s)", tone.exposure_ev, tone.peak_nits, tone.preview_look ? "on" : "off") << std::endl;
@@ -1757,6 +1764,9 @@ VideoCompare::VideoCompare(const VideoCompareConfig& config, playback_keyframe::
   display_->set_active_right_index(active_right_index_);
   display_->update_metadata(left_video_metadata_, right_video_info_[active_right].metadata);
   display_->set_frame_rates(av_q2d(demuxers_[LEFT]->guess_frame_rate()), av_q2d(demuxers_[active_right]->guess_frame_rate()));
+  if (config_.restart.active) {
+    display_->apply_restart_view(config_.restart.view);
+  }
 
   // Heads-up notes about inputs the shared display transform cannot treat alike.
   {
@@ -2988,8 +2998,11 @@ void VideoCompare::compare() {
 
     int frame_offset = 0;
 
-    int64_t manual_right_time_shift = 0;
-    int64_t static_right_time_shift = time_shift_offset_av_time_;
+    // After "Restart now" the right time shift of the previous session comes back (frame shifts and Auto video sync results).
+    int64_t manual_right_time_shift = config_.restart.active ? config_.restart.manual_right_time_shift : 0;
+    int64_t static_right_time_shift = time_shift_offset_av_time_ + manual_right_time_shift;
+    bool restore_position_pending = config_.restart.active;
+    int restore_verify_refreshes = -1;  // >= 0 after the restore seek: refreshes seen while waiting for the restored frame (verbose log)
     int total_right_time_shifted = 0;
     AVRational right_time_multiplier = compute_right_time_multiplier(active_right);
     auto notify_frame_rate_multiplier = [&]() {
@@ -3115,7 +3128,7 @@ void VideoCompare::compare() {
       }
     };
     AutoSyncJobState auto_sync_job;
-    bool auto_sync_on_open_pending = config_.auto_sync_on_open;
+    bool auto_sync_on_open_pending = config_.auto_sync_on_open && !config_.restart.active;  // a restart keeps the offset it had
 
     const bool log_event_routing = env_flag_enabled("VIDEO_COMPARE_LOG_EVENT_ROUTING");
     auto pump_pending_events = [&]() {
@@ -3188,6 +3201,39 @@ void VideoCompare::compare() {
       }
 
       if (!keep_running()) {
+        if (display_->restart_requested() && !exception_holder_.has_exception()) {
+          // "Restart now": what the next session needs to show the same thing (docs/restart-settings-plan.md).
+          RestartState& state = restart_state_;
+          state.active = true;
+          state.changed_keys = display_->pending_restart_keys();
+          if (frame_offset >= 0 && static_cast<size_t>(frame_offset) < left.frames_.size() && left.frames_[frame_offset] != nullptr) {
+            state.left_frame_pts = left.frames_[frame_offset]->pts;
+            state.position_seconds = static_cast<double>(state.left_frame_pts + left.source_start_pts_ - common_source_start_pts_) * AV_TIME_TO_SEC;
+            state.position_known = true;
+          }
+          state.active_right_index = active_right_index_;
+          state.manual_right_time_shift = manual_right_time_shift;
+          state.tone = tone_state_->get();
+          state.dither = dither_enabled_;
+          state.use_10_bpc = use_10_bpc_;
+          state.seek_mode = seek_mode_;
+          state.seek_accuracy = seek_accuracy_;
+          state.auto_loop_mode = auto_loop_mode_;
+          const auto scope_types = ScopeWindow::all_types();
+          for (size_t i = 0; i < scope_types.size() && i < 3; ++i) {
+            state.scopes_open[i] = scope_manager_->is_open(scope_types[i]);
+          }
+          state.view = display_->capture_restart_view();
+          if (config_.verbose) {
+            std::string keys;
+            for (const std::string& key : state.changed_keys) {
+              keys += (keys.empty() ? "" : ", ") + key;
+            }
+            std::cout << string_sprintf("Restart: left frame pts %lld (%.6f s), right %zu, right time shift %+.6f s, %s; changed: %s", static_cast<long long>(state.left_frame_pts), state.position_seconds, active_right_index_ + 1,
+                                        static_cast<double>(manual_right_time_shift) * AV_TIME_TO_SEC, state.view.playing ? "playing" : "paused", keys.empty() ? "none" : keys.c_str())
+                      << std::endl;
+          }
+        }
         auto_sync_job.cancel();
         break;
       }
@@ -3247,6 +3293,23 @@ void VideoCompare::compare() {
           step_forward_buffer_delta = -1;
         } else {
           forward_navigate_frames++;
+        }
+      }
+
+      // After "Restart now": back to the frame that was shown, once both sides show frames (the time shift is already restored).
+      if (restore_position_pending && !left.frames_.empty() && !right_ptr->frames_.empty()) {
+        restore_position_pending = false;
+        if (config_.restart.position_known) {
+          display_->request_exact_seek_seconds(config_.restart.position_seconds);
+          restore_verify_refreshes = 0;
+        }
+        if (config_.restart.view.valid && !config_.restart.view.playing) {
+          display_->pause_playback();
+        }
+        if (config_.verbose && config_.restart.position_known) {
+          std::cout << string_sprintf("Restoring position %.6f s (left frame pts %lld), right %zu, right time shift %+.6f s", config_.restart.position_seconds, static_cast<long long>(config_.restart.left_frame_pts), active_right_index_ + 1,
+                                      static_cast<double>(manual_right_time_shift) * AV_TIME_TO_SEC)
+                    << std::endl;
         }
       }
 
@@ -4858,6 +4921,16 @@ void VideoCompare::compare() {
             display_refresh_timer.update();
 
             update_display_transport_status();
+            if (restore_verify_refreshes >= 0 && left_state_frame != nullptr && !seeking_.load()) {
+              if (left_state_frame->pts == config_.restart.left_frame_pts || ++restore_verify_refreshes > 200) {
+                if (config_.verbose) {
+                  std::cout << string_sprintf("Restored left frame pts %lld (%s), right %zu", static_cast<long long>(left_state_frame->pts), left_state_frame->pts == config_.restart.left_frame_pts ? "same frame" : "NOT the same frame",
+                                              active_right_index_ + 1)
+                            << std::endl;
+                }
+                restore_verify_refreshes = -1;
+              }
+            }
             if (display_->possibly_refresh(left_display_frame, right_display_frame)) {
               // Energy-saving gating for scope windows
               const auto scope_sample = ScopeUpdateState::capture(left_display_frame, right_display_frame, scope_window_roi, display_->get_swap_left_right());

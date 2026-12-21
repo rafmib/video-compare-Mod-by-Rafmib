@@ -12,6 +12,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 #include "display_scale.h"
@@ -1542,6 +1544,115 @@ void render_hw_status_pngs(const std::string& png_dir) {
   }
 }
 
+// "Restart now": pending badges only on changed Restart rows, the footer button only while a change that a restart applies waits.
+void test_restart_pending() {
+  // Pure part: a Restart row is pending when its shown value differs from the session's; live rows and missing entries never are.
+  {
+    std::map<SettingId, std::string> shown;
+    std::map<SettingId, std::string> session;
+    shown[SettingId::HwAccel] = "none";
+    session[SettingId::HwAccel] = "auto";
+    shown[SettingId::FrameBufferSize] = "50";
+    session[SettingId::FrameBufferSize] = "50";
+    shown[SettingId::ToneMode] = "off";
+    session[SettingId::ToneMode] = "mobius";  // a live setting: never pending
+    shown[SettingId::AutoCrop] = "off";       // no session value: never pending
+    shown[SettingId::HighDpi] = "off";
+    session[SettingId::HighDpi] = "on";
+    const std::set<SettingId> pending = pending_restart_settings(shown, session);
+    check(pending == std::set<SettingId>({SettingId::HwAccel, SettingId::HighDpi}), "pending: the changed Restart rows only");
+    SettingsSnapshot snapshot;
+    snapshot.pending = {SettingId::HighDpi};
+    check(!restart_now_available(snapshot), "a launch-only change does not offer Restart now");
+    snapshot.pending.insert(SettingId::HwAccel);
+    check(restart_now_available(snapshot), "a Restart change offers Restart now");
+    check(is_launch_only_setting(SettingId::WindowSizeAtStart) && is_launch_only_setting(SettingId::StartFullscreen) && is_launch_only_setting(SettingId::HighDpi) && !is_launch_only_setting(SettingId::HwAccel),
+          "launch-only: the window at start, fullscreen at start and high DPI");
+    check(is_restart_setting(SettingId::HwAccel) && is_restart_setting(SettingId::HistogramWindow) && !is_restart_setting(SettingId::ToneMode) && !is_restart_setting(SettingId::HwDecoderInUse) &&
+              !is_restart_setting(SettingId::ExplorerPlacement),
+          "restart settings: not live, with a key, a badge allowed");
+  }
+
+  Canvas canvas(1280, 720);
+  SettingsDialog dialog(canvas.renderer, bundled_font());
+  dialog.open();
+  SettingsSnapshot snapshot = defaults_snapshot();
+  dialog.select_tab(SettingsTab::Performance);
+  dialog.render(snapshot);
+  SDL_Rect r;
+  // At rest: no badge anywhere, no Restart now button.
+  for (const SettingDescriptor& d : settings_descriptors()) {
+    if (d.tab == SettingsTab::Performance) {
+      check(!dialog.badge_rect(d.id, &r), "no badge at rest: " + d.label);
+    }
+  }
+  check(dialog.restart_button_rect().w == 0, "no Restart now button at rest");
+
+  // One pending Restart row: its badge, after its label, and the footer button left of Reset this tab.
+  snapshot.pending = {SettingId::HwAccel};
+  dialog.render(snapshot);
+  check(dialog.badge_rect(SettingId::HwAccel, &r), "the changed row has a badge");
+  SDL_Rect control;
+  check(dialog.control_rect(SettingId::HwAccel, 0, &control) && r.x + r.w <= control.x, "the badge sits left of the control");
+  check(!dialog.badge_rect(SettingId::FrameBufferSize, nullptr), "the other rows have none");
+  const SDL_Rect restart = dialog.restart_button_rect();
+  const SDL_Rect reset = dialog.reset_button_rect();
+  check(restart.w > 0 && restart.x + restart.w <= reset.x && restart.y == reset.y && restart.h == reset.h, "Restart now sits left of Reset this tab, same size");
+  check(!dialog.take_restart_request(), "no request before a click");
+  click(dialog, restart);
+  check(dialog.take_restart_request(), "a click on Restart now asks for a restart");
+  check(!dialog.take_restart_request(), "the request is taken once");
+  check(dialog.take_changes().empty(), "Restart now changes no setting");
+
+  // A pending member of the scope toggles badges the whole row.
+  snapshot.pending = {SettingId::VectorscopeWindow};
+  dialog.render(snapshot);
+  check(dialog.badge_rect(SettingId::HistogramWindow, nullptr) && dialog.badge_rect(SettingId::VectorscopeWindow, nullptr), "a joined row shows the badge of a member");
+
+  // A launch-only change: a badge ("Next launch"), but no button.
+  dialog.select_tab(SettingsTab::Display);
+  snapshot.pending = {SettingId::StartFullscreen};
+  dialog.render(snapshot);
+  check(dialog.badge_rect(SettingId::WindowSizeAtStart, nullptr), "the Window at start row shows the badge of its Fullscreen button");
+  check(dialog.restart_button_rect().w == 0, "a launch-only change offers no Restart now");
+  check(!dialog.badge_rect(SettingId::DisplayMode, nullptr), "a live row never has a badge");
+}
+
+// PNGs of a tab at rest and with one pending Restart row plus the footer button, at 100 % and 150 %.
+void render_restart_pngs(const std::string& png_dir) {
+  if (png_dir.empty()) {
+    return;
+  }
+  const struct {
+    const char* name;
+    int w;
+    int h;
+    float scale;
+  } sizes[] = {{"ui100", 1280, 720, 1.0F}, {"ui150", 1600, 1000, 1.5F}};
+  for (const auto& size : sizes) {
+    Canvas canvas(size.w, size.h);
+    SettingsDialog dialog(canvas.renderer, bundled_font());
+    dialog.set_scale(size.scale);
+    dialog.open();
+    dialog.select_tab(SettingsTab::Performance);
+    SettingsSnapshot snapshot = defaults_snapshot();
+    paint_background(canvas);
+    dialog.render(snapshot);
+    check(write_png(canvas, png_dir + "/restart_rest_" + size.name + ".png"), "write restart rest png");
+    snapshot.set(SettingId::HwAccel, "none");
+    snapshot.pending = {SettingId::HwAccel};
+    paint_background(canvas);
+    dialog.render(snapshot);
+    check(write_png(canvas, png_dir + "/restart_pending_" + size.name + ".png"), "write restart pending png");
+    dialog.select_tab(SettingsTab::Display);
+    snapshot.set(SettingId::HighDpi, "off");
+    snapshot.pending = {SettingId::HighDpi, SettingId::HwAccel};
+    paint_background(canvas);
+    dialog.render(snapshot);
+    check(write_png(canvas, png_dir + "/restart_nextlaunch_" + size.name + ".png"), "write restart next launch png");
+  }
+}
+
 int main(int argc, char** argv) {
   SDL_setenv("SDL_VIDEODRIVER", "dummy", 1);
   if (SDL_Init(SDL_INIT_VIDEO) != 0 || TTF_Init() != 0) {
@@ -1568,6 +1679,8 @@ int main(int argc, char** argv) {
   test_font_change_while_open();
   test_hw_decoder_status();
   render_hw_status_pngs(png_dir);
+  test_restart_pending();
+  render_restart_pngs(png_dir);
 
   TTF_Quit();
   SDL_Quit();

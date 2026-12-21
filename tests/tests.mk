@@ -81,6 +81,9 @@ tests/test_help_panel$(EXE): TEST_LIBS = $(LDLIBS)
 tests/test_settings_store$(EXE): $(filter-out src/main.o src/video_compare.o,$(obj))
 tests/test_settings_store$(EXE): TEST_LIBS = $(LDLIBS)
 
+tests/test_restart_args$(EXE): src/restart_args.o src/settings_store.o
+tests/test_restart_args$(EXE): TEST_LIBS = $(LDLIBS)
+
 tests/test_explorer_menu$(EXE): src/explorer_menu.o src/settings_store.o
 tests/test_explorer_menu$(EXE): TEST_LIBS = $(LDLIBS)
 

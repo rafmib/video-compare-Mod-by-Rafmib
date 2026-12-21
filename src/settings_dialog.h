@@ -84,6 +84,12 @@ bool is_session_setting(SettingId id);
 bool is_runtime_persisted_setting(SettingId id);
 // True for the buttons (About tab, Explorer menu registration); their SettingChange has an empty key and value.
 bool is_action_setting(SettingId id);
+// True for the Restart-kind settings that only matter when the program really starts (Window at start, Fullscreen at start, High DPI
+// rendering): "Restart now" keeps the window as it is and cannot change the DPI awareness of the process, so a change of one of them
+// shows a "Next launch" badge and never the "Restart now" button.
+bool is_launch_only_setting(SettingId id);
+// True for the settings that can show a pending badge: Restart-kind (live false), with a key, not a button, not marked no_badge.
+bool is_restart_setting(SettingId id);
 // True for the settings of the Windows integration tab that Display stores in the explorer-* lists (entries and file types).
 bool is_explorer_list_setting(SettingId id);
 
@@ -106,7 +112,7 @@ struct SettingDescriptor {
   std::string auto_button;                // Stepper: the text of an extra button after the stepper that sets the value "auto" (the stepper then shows the effective value)
   std::string unit;                       // text appended to the shown stepper value, such as " EV"
   bool skip_zero{false};                  // Stepper: stepping over 0 jumps from -step to +step
-  bool live{true};                        // true: "Live" badge; false: "Restart" badge
+  bool live{true};                        // true: applies at once; false: a Restart setting (read when the comparison starts)
   std::string default_value;              // built-in default, in the spelling of the settings file
   std::string reselect_value;             // Choice: a value that emits even when it is already the current one ("custom": pick another file)
   // Toggle only: consecutive descriptors of one tab with the same non-empty group are drawn as one row of joined buttons, each of
@@ -116,7 +122,7 @@ struct SettingDescriptor {
   std::string group_hint;
   std::string button_label;               // Toggle in a group: the button text; Button: the text of the button
   bool hint_is_path{false};               // the hint is a file path: it is shortened in the middle, not at the end
-  bool no_badge{false};                   // no Live or Restart badge (the settings of the Explorer menu apply when it is registered again)
+  bool no_badge{false};                   // never a pending badge, even when live is false (the Explorer menu applies when it is registered again)
   int label_max_width{0};                 // logical pixels; 0: the label may use all the room left of the control
   // Where the control of the row starts, in logical pixels from the left edge of the row: > 0 a fixed column (the control sits next to
   // its label instead of at the right edge), -1 right after the label and hint text; 0 right-aligned. A control wider than the room
@@ -145,6 +151,9 @@ struct SettingsSnapshot {
   std::map<SettingId, std::string> buttons;   // replaces the text of a button; an empty text hides the button
   std::map<SettingId, std::string> status;    // the dot of a status row: "ok" (green), "warn" (amber) or anything else (grey)
   std::set<SettingId> automatic;              // Stepper with an auto button: the value is automatic now (the value is then the effective number)
+  // Restart settings whose shown value differs from the one this session runs with: their row shows an amber "Restart" badge (or
+  // "Next launch" for is_launch_only_setting()), and the footer shows "Restart now" while one of them is not launch-only.
+  std::set<SettingId> pending;
   void set(SettingId id, const std::string& value) { values[id] = value; }
   void set_button(SettingId id, const std::string& text) { buttons[id] = text; }
   void set_status(SettingId id, const std::string& state) { status[id] = state; }
@@ -171,6 +180,12 @@ struct SettingChange {
   std::string value;
   bool reset{false};
 };
+
+// The Restart settings (is_restart_setting) whose shown value differs from the value this session runs with. A setting missing from
+// session is never pending.
+std::set<SettingId> pending_restart_settings(const std::map<SettingId, std::string>& shown, const std::map<SettingId, std::string>& session);
+// True when the snapshot has a pending change that "Restart now" applies (a pending setting that is not launch-only).
+bool restart_now_available(const SettingsSnapshot& snapshot);
 
 // Fills the snapshot rows of the registration status (label, dot, button texts, hint) for the Windows integration tab.
 // state: "registered" (for this copy), "other" (for another copy, at other_path) or anything else for "not registered".
@@ -209,6 +224,8 @@ class SettingsDialog {
   void set_popover_anchor(const SDL_Rect& anchor) { popover_anchor_ = anchor; }
   // True once after the "All settings..." link was clicked (the popover is closed by then); the caller opens the dialog on the Display tab.
   bool take_all_settings_request();
+  // True once after "Restart now" was clicked in the footer (the dialog stays open; the caller restarts the comparison).
+  bool take_restart_request();
   // True while handle_event() wants to see events: the dialog or the popover is open, or the release of a click it consumed is still to come.
   bool wants_events() const { return open_ || popover_open_ || swallow_release_; }
   SDL_Rect popover_rect();
@@ -254,6 +271,10 @@ class SettingsDialog {
   SDL_Rect close_cross_rect();
   SDL_Rect reset_button_rect();
   SDL_Rect close_button_rect();
+  SDL_Rect restart_button_rect();  // empty (w 0) when the button is not shown
+  // The pending badge of the row that shows the setting (a row of joined toggles or the Window at start row also for its members);
+  // false when the row has no badge now or is not shown.
+  bool badge_rect(SettingId id, SDL_Rect* rect);
   int scroll_offset() const { return scroll_; }
   int max_scroll();  // 0 when the rows of the tab fit in the content area
   float effective_scale();
@@ -269,7 +290,8 @@ class SettingsDialog {
     std::string text;  // section title or note text
     SDL_Rect rect{0, 0, 0, 0};
     SDL_Rect label_area{0, 0, 0, 0};
-    SDL_Rect badge{0, 0, 0, 0};
+    SDL_Rect badge{0, 0, 0, 0};  // the pending badge after the label; w 0 when the row has none
+    bool badge_next_launch{false};  // "Next launch" instead of "Restart"
     std::vector<SDL_Rect> parts;  // Choice/IconChoice: options; Toggle: [0] switch; Stepper: [0] minus, [1] value, [2] plus; Button: [0]; group: one per member
     std::vector<const SettingDescriptor*> members;  // a row of joined toggle buttons: the settings of its buttons, in order
     const SettingDescriptor* companion{nullptr};    // a Choice row with a toggle button at its end (Window at start + Fullscreen)
@@ -296,8 +318,7 @@ class SettingsDialog {
     SDL_Rect tabs[SETTINGS_TAB_COUNT];
     SDL_Rect content{0, 0, 0, 0};
     SDL_Rect footer{0, 0, 0, 0};
-    SDL_Rect legend_live{0, 0, 0, 0};
-    SDL_Rect legend_restart{0, 0, 0, 0};
+    SDL_Rect restart_button{0, 0, 0, 0};  // w 0 while no change waits for a restart
     SDL_Rect reset_button{0, 0, 0, 0};
     SDL_Rect close_button{0, 0, 0, 0};
     int content_height{0};
@@ -339,7 +360,8 @@ class SettingsDialog {
 
   void fill(const SDL_Rect& rect, SDL_Color color);
   void outline(const SDL_Rect& rect, SDL_Color color);
-  void draw_badge(const SDL_Rect& rect, bool live);
+  void draw_badge(const SDL_Rect& rect, bool next_launch);
+  bool item_shows(const Item& item, SettingId id) const;
   void draw_item(const Item& item);
   void draw_explorer_preview(const SDL_Rect& rect);
   std::string button_text(const SettingDescriptor& descriptor) const;
@@ -361,6 +383,7 @@ class SettingsDialog {
   bool popover_open_{false};
   SDL_Rect popover_anchor_{0, 0, 0, 0};
   bool all_settings_requested_{false};
+  bool restart_requested_{false};
   float popover_scale_{0.0F};  // the scale the popover layout settled at, and the window/anchor it was for
   unsigned long long popover_scale_key_{0};
   bool swallow_release_{false};  // the left press was consumed: its release is too
