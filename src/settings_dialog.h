@@ -42,6 +42,7 @@ enum class SettingId {
   FrameBufferSize,
   FrameBufferOnDemand,
   HwAccel,
+  HwDecoderInUse,      // read-only status row under Hardware decoding: which decoder each side uses now (text and dot come from the snapshot)
   HistogramWindow,
   VectorscopeWindow,
   WaveformWindow,
@@ -174,6 +175,13 @@ struct SettingChange {
 // Fills the snapshot rows of the registration status (label, dot, button texts, hint) for the Windows integration tab.
 // state: "registered" (for this copy), "other" (for another copy, at other_path) or anything else for "not registered".
 void set_explorer_registration_snapshot(SettingsSnapshot* snapshot, const std::string& state, const std::string& other_path);
+
+// Fills the read-only row under Hardware decoding with the decoder each side really uses in this session. left and right are the
+// "Hardware Acceleration" values of the metadata overlay: the name of the hardware decoder, or "None" (or empty) for software.
+// A value that is "N/A" (not known yet) leaves the row as it is.
+void set_hw_decoder_snapshot(SettingsSnapshot* snapshot, const std::string& left, const std::string& right);
+// The text of that row, such as "In use now: d3d11va on both sides" or "In use now: left d3d11va, right software".
+std::string hw_decoder_in_use_text(const std::string& left, const std::string& right);
 
 // A gear (a ring with eight spokes) of the given outer radius, drawn with plain renderer calls in the current draw colour mode.
 void draw_gear_icon(SDL_Renderer* renderer, int center_x, int center_y, int outer_radius, SDL_Color color);

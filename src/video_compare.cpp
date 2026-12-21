@@ -2569,6 +2569,11 @@ void VideoCompare::publish_settings_snapshot() {
     // set_auto_loop_mode refuses a non-Off mode here; the dialog greys the row instead of saving a value that cannot apply.
     snapshot.set_disabled(SettingId::AutoLoop, "Not available: this session uses 'Rebuild history on demand'");
   }
+  // The decoder each side uses now: the same "Hardware Acceleration" values the metadata overlay shows (it follows an auto reopen in software).
+  const auto active_right_info = right_video_info_.find(Side::Right(active_right_index_));
+  if (active_right_info != right_video_info_.end()) {
+    set_hw_decoder_snapshot(&snapshot, left_video_metadata_.get(MetadataProperties::HARDWARE_ACCELERATION), active_right_info->second.metadata.get(MetadataProperties::HARDWARE_ACCELERATION));
+  }
   display_->set_settings_snapshot(snapshot);
 }
 

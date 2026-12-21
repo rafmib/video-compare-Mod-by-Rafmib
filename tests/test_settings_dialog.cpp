@@ -166,6 +166,7 @@ SettingsSnapshot defaults_snapshot() {
   snapshot.set_automatic(SettingId::UiScale, true);
   add_about_texts(snapshot);
   set_explorer_registration_snapshot(&snapshot, "none", "");
+  set_hw_decoder_snapshot(&snapshot, "d3d11va", "d3d11va");
   return snapshot;
 }
 
@@ -211,6 +212,7 @@ SettingsSnapshot varied_snapshot() {
   snapshot.set(SettingId::ExplorerExtTs, "off");
   snapshot.set(SettingId::ExplorerExtAvi, "on");
   add_available_update(snapshot);
+  set_hw_decoder_snapshot(&snapshot, "d3d11va", "None");
   return snapshot;
 }
 
@@ -650,7 +652,7 @@ void test_restart_settings_and_about() {
   changes = dialog.take_changes();
   int performance_settings = 0;
   for (const SettingDescriptor& d : settings_descriptors()) {
-    performance_settings += d.tab == SettingsTab::Performance ? 1 : 0;
+    performance_settings += d.tab == SettingsTab::Performance && d.kind != SettingKind::Button ? 1 : 0;  // the decoder status row is not a setting
   }
   check(performance_settings == 7 && static_cast<int>(changes.size()) == performance_settings, "Reset this tab on Performance gives one reset for each of its 7 settings");
   bool has_hwaccel_reset = false;
@@ -1448,6 +1450,98 @@ void test_font_change_while_open() {
 
 }  // namespace
 
+// The read-only "In use now" row under Hardware decoding.
+void test_hw_decoder_status() {
+  // The text, for each case.
+  check(hw_decoder_in_use_text("d3d11va", "d3d11va") == "In use now: d3d11va on both sides", "same hardware decoder on both sides");
+  check(hw_decoder_in_use_text("d3d11va", "None") == "In use now: left d3d11va, right software", "hardware on the left, software on the right");
+  check(hw_decoder_in_use_text("None", "cuda") == "In use now: left software, right cuda", "software on the left, hardware on the right");
+  check(hw_decoder_in_use_text("d3d11va", "cuda") == "In use now: left d3d11va, right cuda", "two different hardware decoders");
+  check(hw_decoder_in_use_text("None", "None") == "In use now: software on both sides", "software on both sides");
+  check(hw_decoder_in_use_text("", "none") == "In use now: software on both sides", "an empty or lower-case none is software");
+
+  // The snapshot: text and dot (green both hardware, amber mixed, grey software); an unknown value leaves the row alone.
+  SettingsSnapshot snapshot;
+  set_hw_decoder_snapshot(&snapshot, "d3d11va", "d3d11va");
+  check(snapshot.labels[SettingId::HwDecoderInUse] == "In use now: d3d11va on both sides" && snapshot.status[SettingId::HwDecoderInUse] == "ok", "both hardware: text and green dot");
+  set_hw_decoder_snapshot(&snapshot, "d3d11va", "None");
+  check(snapshot.labels[SettingId::HwDecoderInUse] == "In use now: left d3d11va, right software" && snapshot.status[SettingId::HwDecoderInUse] == "warn", "mixed: text and amber dot");
+  set_hw_decoder_snapshot(&snapshot, "None", "None");
+  check(snapshot.labels[SettingId::HwDecoderInUse] == "In use now: software on both sides" && snapshot.status[SettingId::HwDecoderInUse] == "off", "both software: text and grey dot");
+  SettingsSnapshot unknown;
+  set_hw_decoder_snapshot(&unknown, "N/A", "d3d11va");
+  check(unknown.labels.empty() && unknown.status.empty(), "an unknown value leaves the row as it is");
+
+  // The descriptor: in the Performance tab, after Hardware decoding, with no key and no control.
+  const SettingDescriptor* row = find_setting_descriptor(SettingId::HwDecoderInUse);
+  check(row != nullptr && row->tab == SettingsTab::Performance && row->kind == SettingKind::Button && row->key.empty() && row->no_badge && row->button_label.empty(), "the row exists in the Performance tab, read-only");
+  bool after_hwaccel = false;
+  const std::vector<SettingDescriptor>& all = settings_descriptors();
+  for (size_t i = 1; i < all.size(); ++i) {
+    after_hwaccel = after_hwaccel || (all[i].id == SettingId::HwDecoderInUse && all[i - 1].id == SettingId::HwAccel);
+  }
+  check(after_hwaccel, "the row comes right after the Hardware decoding row");
+  check(!is_action_setting(SettingId::HwDecoderInUse) && !is_session_setting(SettingId::HwDecoderInUse), "the row is neither an action nor a session control");
+
+  Canvas canvas(1280, 720);
+  SettingsDialog dialog(canvas.renderer, bundled_font());
+  dialog.set_scale(1.0F);
+  dialog.open();
+  dialog.select_tab(SettingsTab::Performance);
+  SettingsSnapshot shown = defaults_snapshot();
+  set_hw_decoder_snapshot(&shown, "d3d11va", "None");
+  dialog.set_snapshot(shown);
+  paint_background(canvas);
+  dialog.render(shown);
+  SDL_Rect hw{};
+  SDL_Rect none{};
+  check(dialog.control_rect(SettingId::HwAccel, 1, &hw) && !dialog.control_rect(SettingId::HwDecoderInUse, 0, &none), "the status row has no control to hit");
+  // Clicks anywhere on the status row (just under the Hardware decoding row), including where a button would be, change nothing.
+  const SDL_Rect content = dialog.content_rect();
+  for (int dy = 6; dy < 56; dy += 10) {
+    for (const int x : {content.x + 40, hw.x + hw.w / 2, content.x + content.w - 40}) {
+      dialog.handle_event(mouse_down(x, hw.y + hw.h + dy));
+    }
+  }
+  check(dialog.take_changes().empty(), "clicking the status row gives no change");
+  // The longest text still fits the tab.
+  set_hw_decoder_snapshot(&shown, "d3d11va", "cuda");
+  dialog.render(shown);
+  check(dialog.max_scroll() == 0, "the Performance tab with the status row fits without scrolling at scale 1");
+}
+
+// Writes the Performance tab for the three cases of the status row, at 100 % and 150 % (for a visual review).
+void render_hw_status_pngs(const std::string& png_dir) {
+  if (png_dir.empty()) {
+    return;
+  }
+  const struct {
+    const char* name;
+    const char* left;
+    const char* right;
+  } cases[] = {{"both_hw", "d3d11va", "d3d11va"}, {"mixed", "d3d11va", "None"}, {"software", "None", "None"}};
+  const struct {
+    const char* name;
+    int w;
+    int h;
+    float scale;
+  } sizes[] = {{"ui100", 1280, 720, 1.0F}, {"ui150", 1600, 1000, 1.5F}};
+  for (const auto& size : sizes) {
+    Canvas canvas(size.w, size.h);
+    SettingsDialog dialog(canvas.renderer, bundled_font());
+    dialog.set_scale(size.scale);
+    dialog.open();
+    dialog.select_tab(SettingsTab::Performance);
+    for (const auto& c : cases) {
+      SettingsSnapshot snapshot = defaults_snapshot();
+      set_hw_decoder_snapshot(&snapshot, c.left, c.right);
+      paint_background(canvas);
+      dialog.render(snapshot);
+      check(write_png(canvas, png_dir + "/hwstatus_" + c.name + "_" + size.name + ".png"), "write hwstatus png");
+    }
+  }
+}
+
 int main(int argc, char** argv) {
   SDL_setenv("SDL_VIDEODRIVER", "dummy", 1);
   if (SDL_Init(SDL_INIT_VIDEO) != 0 || TTF_Init() != 0) {
@@ -1472,6 +1566,8 @@ int main(int argc, char** argv) {
   test_popover_greyed_row();
   test_popover_rendering(png_dir);
   test_font_change_while_open();
+  test_hw_decoder_status();
+  render_hw_status_pngs(png_dir);
 
   TTF_Quit();
   SDL_Quit();

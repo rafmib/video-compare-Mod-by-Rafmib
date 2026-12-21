@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cctype>
 #include <cstdlib>
 #include "dialog_palette.h"
 #include "display_scale.h"
@@ -207,6 +208,19 @@ std::vector<SettingDescriptor> build_descriptors() {
   list.back().live = false;
   choice(SettingId::HwAccel, SettingsTab::Performance, "DECODING", "Hardware decoding", "Auto uses the GPU when it can; None is software", "hwaccel", {"None", "Auto", "CUDA", "D3D11VA"}, {"none", "auto", "cuda", "d3d11va"}, "auto");
   list.back().live = false;
+  {
+    // Read-only: no button, no key. The text and the dot come from the snapshot (set_hw_decoder_snapshot).
+    SettingDescriptor d;
+    d.id = SettingId::HwDecoderInUse;
+    d.tab = SettingsTab::Performance;
+    d.section = "DECODING";
+    d.label = "In use now";
+    d.hint = "This session; the choice above applies at the next launch";
+    d.kind = SettingKind::Button;
+    d.live = false;
+    d.no_badge = true;
+    list.push_back(d);
+  }
   group_toggle(SettingId::HistogramWindow, SettingsTab::Performance, "SCOPES", "scope-windows", "Scope windows at start", "Always-on-top windows, applies at the next launch", "Histogram", "histogram-window", false);
   group_toggle(SettingId::VectorscopeWindow, SettingsTab::Performance, "SCOPES", "scope-windows", "Scope windows at start", "Always-on-top windows, applies at the next launch", "Vectorscope", "vectorscope-window", false);
   group_toggle(SettingId::WaveformWindow, SettingsTab::Performance, "SCOPES", "scope-windows", "Scope windows at start", "Always-on-top windows, applies at the next launch", "Waveform", "waveform-window", false);
@@ -388,6 +402,43 @@ void set_explorer_registration_snapshot(SettingsSnapshot* snapshot, const std::s
     snapshot->set_button(SettingId::ExplorerUnregister, "");
     snapshot->set_hint(SettingId::ExplorerRegister, rights + "\nRegister adds Video-compare to the right-click menu of videos.");
   }
+}
+
+namespace {
+// "software" for no hardware decoder; the name of the decoder otherwise.
+std::string hw_decoder_display_name(const std::string& value) {
+  std::string name = value;
+  while (!name.empty() && name.back() == ' ') {
+    name.pop_back();
+  }
+  std::string lower = name;
+  for (char& c : lower) {
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  }
+  return lower.empty() || lower == "none" ? std::string("software") : name;
+}
+}  // namespace
+
+std::string hw_decoder_in_use_text(const std::string& left, const std::string& right) {
+  const std::string l = hw_decoder_display_name(left);
+  const std::string r = hw_decoder_display_name(right);
+  if (l == r) {
+    return "In use now: " + l + " on both sides";
+  }
+  return "In use now: left " + l + ", right " + r;
+}
+
+void set_hw_decoder_snapshot(SettingsSnapshot* snapshot, const std::string& left, const std::string& right) {
+  if (left == "N/A" || right == "N/A") {
+    return;
+  }
+  const std::string l = hw_decoder_display_name(left);
+  const std::string r = hw_decoder_display_name(right);
+  snapshot->set_label(SettingId::HwDecoderInUse, hw_decoder_in_use_text(left, right));
+  // Green when both sides use the GPU, amber when only one does, grey for software on both.
+  const bool left_hw = l != "software";
+  const bool right_hw = r != "software";
+  snapshot->set_status(SettingId::HwDecoderInUse, left_hw && right_hw ? "ok" : (left_hw || right_hw ? "warn" : "off"));
 }
 
 void draw_gear_icon(SDL_Renderer* renderer, int cx, int cy, int radius, SDL_Color color) {
@@ -1074,7 +1125,7 @@ void SettingsDialog::compute_layout() {
     if (d.label_max_width > 0) {
       item.label_area.w = std::min(item.label_area.w, px(d.label_max_width));
     }
-    if (d.id == SettingId::ExplorerRegister || d.id == SettingId::AboutUpdateCheck) {
+    if (d.id == SettingId::ExplorerRegister || d.id == SettingId::AboutUpdateCheck || d.id == SettingId::HwDecoderInUse) {
       // The status dot sits before the label.
       const int dot = px(10);
       item.dot = {x0, 0, dot, dot};  // the vertical position is the label's, known when drawing
