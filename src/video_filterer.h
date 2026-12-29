@@ -6,6 +6,7 @@
 #include <utility>
 #include "core_types.h"
 #include "demuxer.h"
+#include "dovi_ipt.h"
 #include "side_aware.h"
 #include "tone_map.h"
 #include "video_decoder.h"
@@ -100,10 +101,8 @@ class VideoFilterer : public SideAware {
 
   // True when the stream (or the user's --color-trc override) is PQ/HLG/HDR-flagged.
   bool is_hdr() const;
-  // Dolby Vision profile 5 (IPT-PQ-c2): converted to PQ BT.2020 by libplacebo with the RPU and no tone mapping.
+  // Dolby Vision profile 5 (IPT-PQ-c2): every decoded frame is converted to PQ BT.2020 with its RPU before it enters the filter graph.
   bool is_dolby_vision_profile5() const;
-  // Dolby Vision profile 5 without libplacebo: the colours are wrong (warned on the OSD).
-  bool dolby_vision_profile5_unconverted() const;
 
  private:
   int init_filters();
@@ -124,12 +123,12 @@ class VideoFilterer : public SideAware {
   bool custom_color_range_given_{false};
   bool custom_color_primaries_given_{false};
   const int dolby_vision_profile_;
-  bool dolby_vision_p5_libplacebo_{false};
+  std::unique_ptr<DoviIptConverter> dovi_converter_;  // profile 5 only
   unsigned latest_max_cll_{0};
   unsigned latest_max_fall_{0};
 
   std::string pre_filter_description_;
-  std::string tone_mapping_post_filter_description_;  // SDR non-BT.709 normalisation (zscale) or the DV profile 5 libplacebo step
+  std::string tone_mapping_post_filter_description_;  // SDR non-BT.709 normalisation (zscale)
   std::string custom_post_filters_;
   std::string post_filter_description_;
 

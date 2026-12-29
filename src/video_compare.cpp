@@ -1787,14 +1787,6 @@ VideoCompare::VideoCompare(const VideoCompareConfig& config, playback_keyframe::
       std::cerr << "Warning: " << message << std::endl;
       display_->notify_user(message);
     }
-    for (const auto& pair : video_filterers_) {
-      if (pair.second->dolby_vision_profile5_unconverted()) {
-        const std::string message = string_sprintf("%s: Dolby Vision profile 5 without libplacebo: colours are wrong", pair.first.to_string().c_str());
-        std::cerr << "Warning: " << message << std::endl;
-        display_->notify_user(message);
-        break;
-      }
-    }
   }
 
   scope_manager_ = std::make_unique<ScopeManager>(config.scopes, use_10_bpc_, display_->display_number());  // the display the main window opened on

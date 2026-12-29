@@ -219,6 +219,18 @@ VideoFilterer::VideoFilterer(const Side& side,
       sample_aspect_ratio_(video_decoder->sample_aspect_ratio(demuxer_, true)),
       time_base_(demuxer_->time_base()) {
   ScopedLogSide scoped_log_side(side);
+  if (dolby_vision_profile_ == 5) {
+    // The graph is fed with the output of the converter, not with the decoded frames (see send).
+    dovi_converter_ = std::make_unique<DoviIptConverter>();
+    pixel_format_ = DoviIptConverter::OUTPUT_FORMAT;
+    color_space_ = AVCOL_SPC_BT2020_NCL;
+    color_range_ = AVCOL_RANGE_MPEG;
+    color_primaries_ = AVCOL_PRI_BT2020;
+    color_trc_ = AVCOL_TRC_SMPTE2084;
+#if LIBAVFILTER_VERSION_INT >= AV_VERSION_INT(12, 4, 102)
+    chroma_location_ = AVCHROMA_LOC_UNSPECIFIED;
+#endif
+  }
   // The SDR non-BT.709 normalisation follows the shared tone mode (on unless the mode is off), like the old 'auto' mode.
   sdr_normalization_enabled_ = tone_state_ == nullptr || tone_state_->get().mode != ToneMode::Off;
   pending_sdr_normalization_.store(sdr_normalization_enabled_, std::memory_order_relaxed);
@@ -299,13 +311,13 @@ VideoFilterer::VideoFilterer(const Side& side,
   if (!disable_auto_filters || !custom_color_space.empty() || !custom_color_range.empty() || !custom_color_primaries.empty() || !custom_color_trc.empty()) {
     std::vector<std::string> notes, setparams_options;
 
-    if ((video_decoder->color_space() == AVCOL_SPC_UNSPECIFIED) || !custom_color_space.empty()) {
+    if ((color_space_ == AVCOL_SPC_UNSPECIFIED) || !custom_color_space.empty()) {
       if (custom_color_space.empty()) {
         notes.push_back("'Color space' (colorspace)");
       }
       setparams_options.push_back("colorspace=" + (custom_color_space.empty() ? std::string(assumed_color_space) : custom_color_space));
     }
-    if ((video_decoder->color_range() == AVCOL_RANGE_UNSPECIFIED) || !custom_color_range.empty()) {
+    if ((color_range_ == AVCOL_RANGE_UNSPECIFIED) || !custom_color_range.empty()) {
       if (custom_color_range.empty()) {
         notes.push_back("'Color range' (range)");
       }
@@ -365,22 +377,11 @@ void VideoFilterer::configure_tone_mapping_filters() {
   // transform runs in FormatConverter, identically for every side, and never reads per-file HDR side data.
   tone_mapping_post_filter_description_.clear();
   force_sdr_output_metadata_ = false;
-  dolby_vision_p5_libplacebo_ = false;
 
   const bool is_hdr = is_hdr_dynamic_range(dynamic_range_);
 
-  if (dolby_vision_profile_ == 5) {
-    // Profile 5 is IPT-PQ-c2: without its RPU the colours are wrong. libplacebo applies the RPU and outputs PQ BT.2020
-    // (an HDR10-equivalent signal) without tone mapping; the shared transform then maps it like any HDR10 side.
-    if (avfilter_get_by_name("libplacebo") != nullptr) {
-      tone_mapping_post_filter_description_ =
-          "libplacebo=apply_dolbyvision=1:tonemapping=clip:gamut_mode=clip:peak_detect=0:contrast_recovery=0:apply_filmgrain=0:"
-          "colorspace=bt2020nc:color_primaries=bt2020:color_trc=smpte2084:range=tv:format=yuv444p16le";
-      dolby_vision_p5_libplacebo_ = true;
-      log_info("Dolby Vision profile 5: libplacebo applies the RPU (no tone mapping) to PQ BT.2020, then the shared display transform.");
-    } else {
-      log_warning("Dolby Vision profile 5 needs the libplacebo filter (Vulkan) to apply its RPU; it is missing, so the colours of this side are wrong.");
-    }
+  if (dovi_converter_ != nullptr) {
+    log_info("Dolby Vision profile 5: RPU applied to the decoded frames (no tone mapping) to get PQ BT.2020, then the shared display transform.");
   } else if (!is_hdr && sdr_normalization_enabled_ && !is_sdr_bt709_like(color_space_, color_primaries_, color_trc_)) {
     if (avfilter_get_by_name("zscale")) {
       // Convert the matrix and the primaries to BT.709 and keep the BT.709 / BT.1886 display transfer in and out (zimg's "709" transfer is the
@@ -426,21 +427,7 @@ void VideoFilterer::configure_tone_mapping_filters() {
 void VideoFilterer::init() {
   filter_graph_ = avfilter_graph_alloc();
 
-  int ret = init_filters();
-
-  if (ret < 0 && dolby_vision_p5_libplacebo_) {
-    log_warning("libplacebo (Vulkan) failed to initialize; Dolby Vision profile 5 is shown without its RPU, so the colours of this side are wrong.");
-    free();
-
-    dolby_vision_p5_libplacebo_ = false;
-    tone_mapping_post_filter_description_.clear();
-    rebuild_post_filter_description();
-
-    filter_graph_ = avfilter_graph_alloc();
-    ret = init_filters();
-  }
-
-  ffmpeg::check(ret);
+  ffmpeg::check(init_filters());
 
   filter_generation_.fetch_add(1, std::memory_order_acq_rel);
 }
@@ -525,6 +512,17 @@ int VideoFilterer::init_filters() {
 }
 
 bool VideoFilterer::send(AVFrame* decoded_frame) {
+  std::unique_ptr<AVFrame, void (*)(AVFrame*)> converted_frame{nullptr, [](AVFrame* frame) { av_frame_free(&frame); }};
+  if (decoded_frame != nullptr && dovi_converter_ != nullptr) {
+    if (DoviIptConverter::supports(static_cast<AVPixelFormat>(decoded_frame->format))) {
+      converted_frame.reset(dovi_converter_->convert(decoded_frame));
+      decoded_frame = converted_frame.get();
+    } else {
+      const char* format_name = av_get_pix_fmt_name(static_cast<AVPixelFormat>(decoded_frame->format));
+      throw ffmpeg::Error{string_sprintf("Dolby Vision profile 5 is not supported in the %s pixel format", format_name != nullptr ? format_name : "unknown")};
+    }
+  }
+
   if (decoded_frame != nullptr) {
     bool must_reinit = false;
     unsigned frame_max_cll = 0;
@@ -742,10 +740,6 @@ bool VideoFilterer::is_hdr() const {
 
 bool VideoFilterer::is_dolby_vision_profile5() const {
   return dolby_vision_profile_ == 5;
-}
-
-bool VideoFilterer::dolby_vision_profile5_unconverted() const {
-  return dolby_vision_profile_ == 5 && !dolby_vision_p5_libplacebo_;
 }
 
 CropState VideoFilterer::crop_state() const {

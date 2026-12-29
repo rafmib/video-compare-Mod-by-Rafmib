@@ -535,7 +535,7 @@ const std::vector<std::pair<std::string, std::string>>& removed_tone_options() {
       {"tone-map-engine", "libplacebo/zscale tone mapping engines no longer exist; use --tone-map-mode mobius|bt2390"},
       {"libplacebo-map", "libplacebo tone mapping no longer exists; use --tone-map-mode mobius|bt2390"},
       {"libplacebo-peak-detect", "dynamic peak detection no longer exists (the transform is static); use --tone-peak-nits for the BT.2390 peak"},
-      {"libplacebo-dolbyvision", "Dolby Vision metadata is ignored; profile 5 sources are converted by libplacebo automatically"},
+      {"libplacebo-dolbyvision", "Dolby Vision metadata is ignored; the RPU of profile 5 sources is applied automatically"},
       {"boost-tone", "use --tone-exposure (EV, -3..3)"},
       {"tone-map-algorithm", "the shared display transform replaces upstream's FFmpeg tonemap algorithms; use --tone-map-mode mobius|bt2390"},
       {"left-peak-nits", "use --tone-peak-nits (one shared BT.2390 source peak)"},

@@ -333,6 +333,10 @@ HDR inputs (HDR10, HLG, HDR10+, Dolby Vision) are converted to SDR for display b
 same for every input, so that two encodes of the same source can be compared fairly. HDR side data (MaxCLL, mastering
 display, RPU) is ignored, so a missing tag cannot change the picture.
 
+Dolby Vision profile 5 (most streaming releases without an HDR10 fallback) is the exception: its colours cannot be read without
+the RPU, so the reshaping and colour matrices of the RPU are applied first, without any of its tone mapping or trims. This is done
+by the program itself, on every system, and needs neither libplacebo nor Vulkan.
+
 - `mobius` (default): the Mobius tone curve, source peak 10000 nits.
 - `bt2390`: BT.2408 reference white (203 nits) and a BT.2390 roll-off up to `--tone-peak-nits`.
 - `off` (shown as `Raw HDR`): no tone mapping; the PQ/HLG code values are shown as if they were SDR.

@@ -106,6 +106,8 @@ tests/test_transport_button_art$(EXE): TEST_LIBS = $(LDLIBS)
 tests/test_video_filterer$(EXE): TEST_LIBS = $(LDLIBS)
 
 # Mod by Rafmib tests: shared HDR->SDR display transform (unit mode by default), blue-noise dither, FormatConverter dithering.
+tests/test_dovi_ipt$(EXE): $(filter-out src/main.o src/video_compare.o,$(obj))
+tests/test_dovi_ipt$(EXE): TEST_LIBS = $(LDLIBS)
 tests/test_tone_map$(EXE): src/tone_map.o
 tests/test_tone_map$(EXE): TEST_LIBS = $(LDLIBS)
 tests/test_format_converter_dither$(EXE): $(filter-out src/main.o src/video_compare.o,$(obj))
