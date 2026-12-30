@@ -6,14 +6,14 @@
 #include <thread>
 #include "ffmpeg.h"
 #include "row_workers.h"
+#include "yuv_rows.h"
 extern "C" {
-#include <libavutil/pixdesc.h>
 #include <libavutil/rational.h>
 }
 
 // Curve tables: 16 steps per 10-bit code, so 10-bit luma is exact and interpolated chroma is rounded to 1/16 of a code.
 static constexpr int LUT_SIZE = 1023 * 16;
-static constexpr int BLOCK = 128;
+static constexpr int BLOCK = LogLut::MAX_BLOCK;
 
 // Linear LMS (Hunt-Pointer-Estevez normalised to D65, without crosstalk) -> linear BT.2020 RGB. tests/test_dovi_ipt.cpp derives it again.
 static constexpr double LMS_TO_BT2020[9] = {3.06441879, -2.16597676, 0.10155818, -0.65612108, 1.78554118, -0.12943749, 0.01736321, -0.04725154, 1.03004253};
@@ -52,71 +52,6 @@ static int resolve_threads(const int requested) {
   return std::min(MAX_THREADS, std::max(2, static_cast<int>(std::thread::hardware_concurrency()) / 2));
 }
 
-// ---------------------------------------------------------------- chroma interpolation
-
-// Position of the chroma samples: chroma coordinate of a luma sample = luma / 2 - (0 when co-sited with the even samples, 0.25 when centred).
-struct Taps {
-  int first;  // index of the first of 4 samples, may be out of the picture
-  float weight[4];
-};
-
-// Bicubic with B = 0, C = 0.6, the default of swscale's bicubic that the other sources go through.
-static double cubic_weight(double x) {
-  static constexpr double C = 0.6;
-  x = std::fabs(x);
-  if (x < 1.0) {
-    return ((2.0 - C) * x - (3.0 - C)) * x * x + 1.0;
-  }
-  if (x < 2.0) {
-    return ((-C * x + 5.0 * C) * x - 8.0 * C) * x + 4.0 * C;
-  }
-  return 0.0;
-}
-
-static Taps chroma_taps(const int position, const int log2_subsampling, const bool centred) {
-  const int factor = 1 << log2_subsampling;
-  const double centre = static_cast<double>(position) / factor - (centred ? (factor - 1) / (2.0 * factor) : 0.0);
-  const int base = static_cast<int>(std::floor(centre));
-  Taps taps;
-  taps.first = base - 1;
-  double sum = 0.0;
-  double w[4];
-  for (int i = 0; i < 4; i++) {
-    w[i] = cubic_weight(centre - (taps.first + i));
-    sum += w[i];
-  }
-  for (int i = 0; i < 4; i++) {
-    taps.weight[i] = static_cast<float>(w[i] / sum);
-  }
-  return taps;
-}
-
-// Reads one row of a component as 0..1 floats, whatever its layout (planar, or interleaved chroma with the value in the high bits like P010).
-static void read_row(const AVFrame* frame, const AVPixFmtDescriptor* desc, const int component, const int row, const int width, float* out) {
-  const AVComponentDescriptor& comp = desc->comp[component];
-  const uint8_t* line = frame->data[comp.plane] + static_cast<ptrdiff_t>(row) * frame->linesize[comp.plane] + comp.offset;
-  const float scale = 1.0F / static_cast<float>((1 << comp.depth) - 1);
-  if (comp.depth <= 8 && comp.shift == 0) {
-    for (int x = 0; x < width; x++) {
-      out[x] = static_cast<float>(line[static_cast<ptrdiff_t>(x) * comp.step]) * scale;
-    }
-    return;
-  }
-  const uint16_t* samples = reinterpret_cast<const uint16_t*>(line);
-  const int step = comp.step / 2;
-  const int shift = comp.shift;
-  const int mask = (1 << comp.depth) - 1;
-  if (step == 1 && shift == 0) {  // the usual planar layout, vectorised
-    for (int x = 0; x < width; x++) {
-      out[x] = static_cast<float>(samples[x] & mask) * scale;
-    }
-    return;
-  }
-  for (int x = 0; x < width; x++) {
-    out[x] = static_cast<float>((samples[static_cast<ptrdiff_t>(x) * step] >> shift) & mask) * scale;
-  }
-}
-
 // ---------------------------------------------------------------- converter
 
 DoviIptConverter::DoviIptConverter(const int threads) : threads_(resolve_threads(threads)) {
@@ -130,22 +65,6 @@ DoviIptConverter::DoviIptConverter(const int threads) : threads_(resolve_threads
 
 DoviIptConverter::~DoviIptConverter() {
   av_buffer_pool_uninit(&pool_);  // buffers still in use keep the pool alive until they are released
-}
-
-bool DoviIptConverter::supports(const AVPixelFormat format) {
-  const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(format);
-  if (desc == nullptr || desc->nb_components < 3 || (desc->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_BE | AV_PIX_FMT_FLAG_HWACCEL | AV_PIX_FMT_FLAG_BITSTREAM | AV_PIX_FMT_FLAG_PAL | AV_PIX_FMT_FLAG_FLOAT)) != 0) {
-    return false;
-  }
-  if (desc->comp[1].plane == 0 || desc->log2_chroma_w > 1 || desc->log2_chroma_h > 1) {
-    return false;  // packed Y'CbCr, 4:1:1, 4:1:0
-  }
-  for (int i = 0; i < 3; i++) {
-    if (desc->comp[i].depth < 8 || desc->comp[i].depth > 16) {
-      return false;
-    }
-  }
-  return true;
 }
 
 void DoviIptConverter::set_default_metadata() {
@@ -260,71 +179,19 @@ float DoviIptConverter::mmr(const Curve& curve, const float signal[3], const int
 }
 
 void DoviIptConverter::convert_rows(const AVFrame* src, AVFrame* dst, const int row_begin, const int row_end) const {
-  const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(src->format));
   const int width = src->width;
-  const int chroma_width = AV_CEIL_RSHIFT(width, desc->log2_chroma_w);
-  const int chroma_height = AV_CEIL_RSHIFT(src->height, desc->log2_chroma_h);
 
   // Untagged 4:2:0 is left-sited, like everywhere else in video.
   const AVChromaLocation location = src->chroma_location;
   const bool centred_x = location == AVCHROMA_LOC_CENTER || location == AVCHROMA_LOC_TOP || location == AVCHROMA_LOC_BOTTOM;
   const bool centred_y = location != AVCHROMA_LOC_TOPLEFT && location != AVCHROMA_LOC_TOP;
 
-  static constexpr int PAD = 4;
+  YuvRowReader reader(src, centred_x, centred_y);
   std::vector<float> luma(width);
-  // the last chroma rows read, by row number modulo 4: two consecutive picture rows use the same ones or all but one
-  std::vector<float> chroma_line[2][4];
-  int chroma_row[2][4];
-  for (int c = 0; c < 2; c++) {
-    for (int i = 0; i < 4; i++) {
-      chroma_line[c][i].resize(chroma_width);
-      chroma_row[c][i] = -1;
-    }
-  }
-  std::vector<float> chroma_blend(chroma_width + 2 * PAD);
   std::vector<float> full[2] = {std::vector<float>(width), std::vector<float>(width)};
 
-  const Taps phase[2] = {chroma_taps(0, desc->log2_chroma_w, centred_x), chroma_taps(1, desc->log2_chroma_w, centred_x)};
-
   for (int y = row_begin; y < row_end; y++) {
-    read_row(src, desc, 0, y, width, luma.data());
-
-    const Taps vertical = chroma_taps(y, desc->log2_chroma_h, centred_y);
-    for (int c = 0; c < 2; c++) {
-      float* blend = chroma_blend.data() + PAD;
-      const float* lines[4];
-      for (int i = 0; i < 4; i++) {
-        const int row = std::min(std::max(vertical.first + i, 0), chroma_height - 1);
-        const int slot = row & 3;
-        if (chroma_row[c][slot] != row) {
-          read_row(src, desc, c + 1, row, chroma_width, chroma_line[c][slot].data());
-          chroma_row[c][slot] = row;
-        }
-        lines[i] = chroma_line[c][slot].data();
-      }
-      const float *l0 = lines[0], *l1 = lines[1], *l2 = lines[2], *l3 = lines[3];
-      const float w0 = vertical.weight[0], w1 = vertical.weight[1], w2 = vertical.weight[2], w3 = vertical.weight[3];
-      for (int x = 0; x < chroma_width; x++) {
-        blend[x] = l0[x] * w0 + l1[x] * w1 + l2[x] * w2 + l3[x] * w3;
-      }
-      for (int i = 1; i <= PAD; i++) {
-        blend[-i] = blend[0];
-        blend[chroma_width - 1 + i] = blend[chroma_width - 1];
-      }
-
-      float* out = full[c].data();
-      if (desc->log2_chroma_w == 0) {
-        std::copy(blend, blend + width, out);
-      } else {
-        for (int p = 0; p < 2; p++) {
-          const float a = phase[p].weight[0], b = phase[p].weight[1], d = phase[p].weight[2], e = phase[p].weight[3];
-          const float* in = blend + phase[p].first;
-          for (int x = p, i = 0; x < width; x += 2, i++) {
-            out[x] = in[i] * a + in[i + 1] * b + in[i + 2] * d + in[i + 3] * e;
-          }
-        }
-      }
-    }
+    reader.read(y, luma.data(), full[0].data(), full[1].data());
 
     const float* lut0 = curves_[0].lut.data();
     const float* lut1 = curves_[1].lut.data();
@@ -387,8 +254,9 @@ void DoviIptConverter::convert_rows(const AVFrame* src, AVFrame* dst, const int 
         v[2][x] = linear_[6] * l + linear_[7] * m + linear_[8] * s;
       }
       for (int c = 0; c < 3; c++) {
+        oetf_.apply(v[c], v[c], n);
         for (int x = 0; x < n; x++) {
-          v[c][x] = clamp01(oetf_(v[c][x]));
+          v[c][x] = clamp01(v[c][x]);
         }
       }
 
@@ -452,7 +320,7 @@ AVFrame* DoviIptConverter::convert(const AVFrame* src) {
     if (workers_ == nullptr) {
       workers_ = std::make_unique<RowWorkers>(threads_);
     }
-    workers_->run_static(src->height, [&](const int begin, const int end) { convert_rows(src, dst, begin, end); });
+    workers_->run_dynamic(src->height, [&](const int begin, const int end) { convert_rows(src, dst, begin, end); }, dynamic_block_rows(src->height, threads_));
   } else {
     convert_rows(src, dst, 0, src->height);
   }

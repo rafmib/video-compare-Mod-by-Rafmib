@@ -229,6 +229,8 @@ void bt2020_to_bt709_matrix(double m[9]) {
 
 // ---------------------------------------------------------------- mapper
 
+static_assert(dither::kTileSize == 64, "map_block works on one tile width");
+
 static constexpr float KR709 = 0.2126F;
 static constexpr float KB709 = 0.0722F;
 static constexpr float KG709 = 1.0F - KR709 - KB709;
@@ -380,62 +382,186 @@ void ToneMapper::map_pixel(const uint16_t in[3], float out[3]) const {
   map_linear_to_display(r, g, b, out);
 }
 
-void ToneMapper::map_rows(const uint8_t* src, const size_t src_stride, uint8_t* dst, const size_t dst_stride, const int width, const int row_begin, const int row_end, const ToneOutput output) const {
-  const uint32_t* dither_offsets = dither::get_table().offset;
+void ToneMapper::map_block(const int32_t in[3][64], float out[3][64], const int n) const {
+  static constexpr int N = 64;
+  float v[3][N];
+  float gain[N];
 
-  for (int y = row_begin; y < row_end; y++) {
-    const uint16_t* s = reinterpret_cast<const uint16_t*>(src + static_cast<size_t>(y) * src_stride);
-    uint8_t* d8 = dst + static_cast<size_t>(y) * dst_stride;
-    uint16_t* d16 = reinterpret_cast<uint16_t*>(d8);
-    const uint32_t* tile_row = dither_offsets + (y & dither::kTileMask) * dither::kTileSize;
-
-    // Map 64-pixel chunks into a local float buffer first: no byte stores in the mapping loop, so the compiler keeps the
-    // tables and coefficients in registers (stores through uint8_t* may alias anything).
-    for (int x0 = 0; x0 < width; x0 += dither::kTileSize) {
-      const int run = std::min(dither::kTileSize, width - x0);
-      float v[dither::kTileSize * 3];
-      for (int i = 0; i < run; i++, s += 3) {
-        const uint16_t in[3] = {s[0], s[1], s[2]};
-        map_pixel(in, v + i * 3);
-      }
-
-      switch (output) {
-        case ToneOutput::Rgb24Dither: {
-          uint8_t* o = d8 + static_cast<size_t>(x0) * 3;
-          for (int i = 0; i < run; i++) {
-            const uint32_t t = tile_row[i];  // x0 is a multiple of 64
-            for (int c = 0; c < 3; c++) {
-              const uint32_t v16 = static_cast<uint32_t>(v[i * 3 + c] * 65535.0F + 0.5F);
-              const uint32_t q = (v16 * 8192u + t) / dither::kDivisor;
-              o[i * 3 + c] = static_cast<uint8_t>(q > 255u ? 255u : q);
-            }
-          }
-          break;
-        }
-        case ToneOutput::Rgb24Round: {
-          uint8_t* o = d8 + static_cast<size_t>(x0) * 3;
-          for (int i = 0; i < run * 3; i++) {
-            o[i] = static_cast<uint8_t>(v[i] * 255.0F + 0.5F);
-          }
-          break;
-        }
-        case ToneOutput::Rgb48Ten: {
-          uint16_t* o = d16 + static_cast<size_t>(x0) * 3;
-          for (int i = 0; i < run * 3; i++) {
-            const uint32_t q10 = static_cast<uint32_t>(v[i] * 1023.0F + 0.5F);
-            o[i] = static_cast<uint16_t>((q10 * 65535u + 511u) / 1023u);
-          }
-          break;
-        }
-        case ToneOutput::Rgb48Full:
-        default: {
-          uint16_t* o = d16 + static_cast<size_t>(x0) * 3;
-          for (int i = 0; i < run * 3; i++) {
-            o[i] = static_cast<uint16_t>(v[i] * 65535.0F + 0.5F);
-          }
-          break;
-        }
+  if (transfer_ == HdrTransfer::HLG) {
+    float ys[N];
+    float peak[N];
+    for (int i = 0; i < n; i++) {
+      for (int c = 0; c < 3; c++) {
+        v[c][i] = eotf_[in[c][i]];
       }
     }
+    for (int i = 0; i < n; i++) {
+      ys[i] = 0.2627F * v[0][i] + 0.6780F * v[1][i] + 0.0593F * v[2][i];
+    }
+    hlg_ootf_pow_.apply(ys, gain, n);
+    for (int i = 0; i < n; i++) {
+      const float f = static_cast<float>(TONE_HLG_NOMINAL_PEAK_NITS / 100.0) * gain[i];
+      v[0][i] *= f;
+      v[1][i] *= f;
+      v[2][i] *= f;
+      peak[i] = std::max(v[0][i], std::max(v[1][i], v[2][i]));
+    }
+    gain_log_.apply(peak, gain, n);
+  } else {
+    const float* eotf = eotf_.data();
+    const float* gains = gain_.data();
+    for (int i = 0; i < n; i++) {
+      const int32_t r = in[0][i];
+      const int32_t g = in[1][i];
+      const int32_t b = in[2][i];
+      gain[i] = gains[std::max(r, std::max(g, b))];
+      v[0][i] = eotf[r];
+      v[1][i] = eotf[g];
+      v[2][i] = eotf[b];
+    }
+  }
+
+  if (!look_y_.empty()) {
+    for (int i = 0; i < n; i++) {
+      float rgb[3];
+      map_linear_to_display(v[0][i] * gain[i], v[1][i] * gain[i], v[2][i] * gain[i], rgb);
+      out[0][i] = rgb[0];
+      out[1][i] = rgb[1];
+      out[2][i] = rgb[2];
+    }
+    return;
+  }
+
+  // map_linear_to_display, one short vectorised pass per step
+  float l[3][N];
+  for (int i = 0; i < n; i++) {
+    const float r = v[0][i] * gain[i];
+    const float g = v[1][i] * gain[i];
+    const float b = v[2][i] * gain[i];
+    l[0][i] = m_[0] * r + m_[1] * g + m_[2] * b;
+    l[1][i] = m_[3] * r + m_[4] * g + m_[5] * b;
+    l[2][i] = m_[6] * r + m_[7] * g + m_[8] * b;
+  }
+  if (desaturate_negatives_) {
+    for (int i = 0; i < n; i++) {
+      const float lr = l[0][i];
+      const float lg = l[1][i];
+      const float lb = l[2][i];
+      const float mn = std::min(lr, std::min(lg, lb));
+      const float y = KR709 * lr + KG709 * lg + KB709 * lb;
+      const float span = y - mn;
+      const float ratio = y / (span > 1e-30F ? span : 1e-30F);
+      const float t = mn < 0.0F ? (y > 0.0F ? ratio : 0.0F) : 1.0F;
+      const float base = mn < 0.0F ? (y > 0.0F ? y : 0.0F) : 0.0F;  // t = 1: the colour itself, base + (colour - 0)
+      l[0][i] = clamp01(base + t * (lr - base));
+      l[1][i] = clamp01(base + t * (lg - base));
+      l[2][i] = clamp01(base + t * (lb - base));
+    }
+  }
+  for (int c = 0; c < 3; c++) {
+    oetf_.apply(l[c], out[c], n);
+    for (int i = 0; i < n; i++) {
+      out[c][i] = clamp01(out[c][i]);
+    }
+  }
+}
+
+void ToneMapper::store_block(const float v[3][64], uint8_t* dst, const int x0, const int y, const int n, const ToneOutput output) {
+  static constexpr int N = 64;
+  uint16_t* o16 = reinterpret_cast<uint16_t*>(dst) + static_cast<size_t>(x0) * 3;
+  uint8_t* o8 = dst + static_cast<size_t>(x0) * 3;
+  const float scale = output == ToneOutput::Rgb24Round ? 255.0F : (output == ToneOutput::Rgb48Ten ? 1023.0F : 65535.0F);
+  uint32_t q[3][N];
+  for (int c = 0; c < 3; c++) {
+    for (int i = 0; i < n; i++) {
+      q[c][i] = static_cast<uint32_t>(static_cast<int32_t>(v[c][i] * scale + 0.5F));
+    }
+  }
+  if (output == ToneOutput::Rgb24Dither) {
+    const uint32_t* tile_row = dither::get_table().offset + (y & dither::kTileMask) * dither::kTileSize;
+    for (int c = 0; c < 3; c++) {
+      for (int i = 0; i < n; i++) {
+        q[c][i] = (q[c][i] * 8192u + tile_row[i]) / dither::kDivisor;  // at most 255: codes stop at 65535 = 255 * 257 and the offset is below kDivisor
+      }
+    }
+  } else if (output == ToneOutput::Rgb48Ten) {
+    for (int c = 0; c < 3; c++) {
+      for (int i = 0; i < n; i++) {
+        q[c][i] = (q[c][i] * 65535u + 511u) / 1023u;
+      }
+    }
+  }
+  if (output == ToneOutput::Rgb24Dither || output == ToneOutput::Rgb24Round) {
+    for (int i = 0; i < n; i++) {
+      o8[i * 3] = static_cast<uint8_t>(q[0][i]);
+      o8[i * 3 + 1] = static_cast<uint8_t>(q[1][i]);
+      o8[i * 3 + 2] = static_cast<uint8_t>(q[2][i]);
+    }
+  } else {
+    for (int i = 0; i < n; i++) {
+      o16[i * 3] = static_cast<uint16_t>(q[0][i]);
+      o16[i * 3 + 1] = static_cast<uint16_t>(q[1][i]);
+      o16[i * 3 + 2] = static_cast<uint16_t>(q[2][i]);
+    }
+  }
+}
+
+void ToneMapper::map_rows(const uint8_t* src, const size_t src_stride, uint8_t* dst, const size_t dst_stride, const int width, const int row_begin, const int row_end, const ToneOutput output) const {
+  static constexpr int N = 64;
+  for (int y = row_begin; y < row_end; y++) {
+    const uint16_t* s = reinterpret_cast<const uint16_t*>(src + static_cast<size_t>(y) * src_stride);
+    uint8_t* d = dst + static_cast<size_t>(y) * dst_stride;
+    for (int x0 = 0; x0 < width; x0 += N, s += N * 3) {
+      const int n = std::min(N, width - x0);
+      int32_t code[3][N];
+      float v[3][N];
+      for (int i = 0; i < n; i++) {
+        code[0][i] = s[i * 3];
+        code[1][i] = s[i * 3 + 1];
+        code[2][i] = s[i * 3 + 2];
+      }
+      map_block(code, v, n);
+      store_block(v, d, x0, y, n, output);
+    }
+  }
+}
+
+ToneMapper::YuvScale ToneMapper::yuv_scale(const int depth, const bool full_range) {
+  const double max_code = static_cast<double>((1 << depth) - 1);
+  const double step = static_cast<double>(1 << (depth - 8));  // size of an 8-bit code
+  YuvScale scale;
+  scale.luma_offset = full_range ? 0.0F : static_cast<float>(16.0 * step / max_code);
+  scale.luma_gain = full_range ? 1.0F : static_cast<float>(max_code / (219.0 * step));
+  scale.chroma_offset = static_cast<float>(128.0 * step / max_code);
+  scale.chroma_gain = full_range ? 1.0F : static_cast<float>(max_code / (224.0 * step));
+  return scale;
+}
+
+void ToneMapper::map_yuv_row(const float* luma, const float* cb, const float* cr, const YuvScale& scale, uint8_t* dst, const int width, const int y, const ToneOutput output) const {
+  static constexpr int N = 64;
+  static constexpr float KR = 0.2627F;
+  static constexpr float KB = 0.0593F;
+  static constexpr float KG = 1.0F - KR - KB;
+  const float y_gain = scale.luma_gain * 65535.0F;
+  const float y_base = 0.5F - scale.luma_offset * y_gain;
+  const float r_gain = 2.0F * (1.0F - KR) * scale.chroma_gain * 65535.0F;
+  const float b_gain = 2.0F * (1.0F - KB) * scale.chroma_gain * 65535.0F;
+  const float g_from_r = -KR / KG * r_gain;
+  const float g_from_b = -KB / KG * b_gain;
+  const float neutral = scale.chroma_offset;
+  for (int x0 = 0; x0 < width; x0 += N) {
+    const int n = std::min(N, width - x0);
+    int32_t code[3][N];
+    float v[3][N];
+    for (int i = 0; i < n; i++) {
+      const float l = luma[x0 + i] * y_gain + y_base;
+      const float u = cb[x0 + i] - neutral;
+      const float w = cr[x0 + i] - neutral;
+      code[0][i] = static_cast<int32_t>(clamp_code(l + r_gain * w));
+      code[1][i] = static_cast<int32_t>(clamp_code(l + g_from_r * w + g_from_b * u));
+      code[2][i] = static_cast<int32_t>(clamp_code(l + b_gain * u));
+    }
+    map_block(code, v, n);
+    store_block(v, dst, x0, y, n, output);
   }
 }

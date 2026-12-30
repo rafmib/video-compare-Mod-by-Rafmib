@@ -1,6 +1,7 @@
 #pragma once
 #include <functional>
 #include <memory>
+#include <vector>
 #include <atomic>
 #include "conversion_geometry.h"
 #include "side_aware.h"
@@ -55,11 +56,16 @@ class FormatConverter : public SideAware {
   void operator()(AVFrame* src, AVFrame* dst);
 
  private:
-  // Converts src into one packed plane (dst_data / dst_linesize, dest_height() rows) through the threaded swscale frame API when it is active, else sws_scale.
-  void scale_to_packed(const AVFrame* src, uint8_t* dst_data, int dst_linesize);
+  // Converts src into one packed plane (dst_data / dst_linesize, dest_height() rows) and calls then(start_row, end_row), when given, on every block of rows
+  // once it is converted. With more than one thread the workers take blocks in turn, each with its own swscale context, and run both steps on the same
+  // block while it is still in their cache.
+  void scale_to_packed(const AVFrame* src, uint8_t* dst_data, int dst_linesize, const std::function<void(int, int)>& then = nullptr);
   // Runs fn(start_row, end_row) over [0, rows) on this converter's own row pool (inline when single-threaded).
   void run_rows(int rows, const std::function<void(int, int)>& fn);
   void create_sws_context();
+  void free_worker_contexts();
+  bool can_map_yuv_directly(const AVFrame* src, int out_width, int out_height) const;
+  bool scale_blocks(const AVFrame* src, const std::function<void(int, int)>& then);
   void ensure_source_fits_canvas() const;
   int packed_dest_bytes_per_pixel() const;
   void ensure_native_scratch(const int width, const int height);
@@ -94,11 +100,12 @@ class FormatConverter : public SideAware {
   bool tone_active_{false};
 
   SwsContext* conversion_context_{};
+  std::vector<SwsContext*> worker_contexts_;  // one single-threaded context per worker; empty when single-threaded (conversion_context_ is the first one)
 
   // Threading: requested count (0 = automatic / VIDEO_COMPARE_SWS_THREADS), the resolved one, and the objects that only exist when it is above 1.
   int threads_requested_{0};
   int threads_{1};
-  AVFrame* sws_dst_frame_{};  // reusable wrapper handed to sws_scale_frame so the caller's destination frame is never touched
+  AVFrame* sws_dst_frame_{};  // reusable wrapper handed to sws_frame_start so the caller's destination frame is never touched
   std::unique_ptr<RowWorkers> row_workers_;
   uint8_t* native_scratch_{};
   int native_scratch_linesize_{};

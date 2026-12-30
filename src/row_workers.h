@@ -16,6 +16,12 @@
 #include <thread>
 #include <vector>
 
+// Rows per block for run_dynamic when every row costs the same: small enough that a slow core (the efficiency cores of a laptop, a core busy with
+// something else) does not keep the others waiting, large enough for the work repeated at each block start to stay small.
+inline int dynamic_block_rows(const int total_rows, const int threads) {
+  return std::max(32, total_rows / (6 * std::max(1, threads)));
+}
+
 class RowWorkers {
  public:
   explicit RowWorkers(int requested_threads = 0) {

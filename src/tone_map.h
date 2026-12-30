@@ -76,6 +76,9 @@ class LogLut {
   void build(F f, int min_exp, int max_exp, bool zero_at_zero);
 
   inline float operator()(float x) const;
+  // Same values for n <= MAX_BLOCK numbers (in place allowed), with the arithmetic in loops the compiler vectorises.
+  static constexpr int MAX_BLOCK = 128;
+  inline void apply(const float* in, float* out, int n) const;
 
  private:
   std::vector<float> table_;
@@ -103,6 +106,17 @@ class ToneMapper {
   // src and dst may alias only for Rgb48Full / Rgb48Ten (same layout).
   void map_rows(const uint8_t* src, size_t src_stride, uint8_t* dst, size_t dst_stride, int width, int row_begin, int row_end, ToneOutput output) const;
 
+  // Same transform for one row given as 0..1 Y'CbCr (BT.2020 non-constant luminance), as YuvRowReader returns it: the matrix, the tone mapping and the
+  // quantisation in one pass, without a RGB48 picture in between.
+  struct YuvScale {
+    float luma_offset;
+    float luma_gain;
+    float chroma_offset;
+    float chroma_gain;
+  };
+  static YuvScale yuv_scale(int depth, bool full_range);
+  void map_yuv_row(const float* luma, const float* cb, const float* cr, const YuvScale& scale, uint8_t* dst, int width, int y, ToneOutput output) const;
+
   // Display value (0..1, before quantisation) of one pixel; same arithmetic as map_rows. For tests.
   void map_pixel(const uint16_t in[3], float out[3]) const;
 
@@ -118,6 +132,10 @@ class ToneMapper {
 
  private:
   inline void map_linear_to_display(float r, float g, float b, float out[3]) const;
+  // map_pixel for n <= 64 pixels; planar codes (0..65535) in, planar display values out.
+  void map_block(const int32_t in[3][64], float out[3][64], int n) const;
+  // Quantises one block starting at pixel x0 (a multiple of 64) of row y into the row dst.
+  static void store_block(const float v[3][64], uint8_t* dst, int x0, int y, int n, ToneOutput output);
 
   ToneSettings settings_;
   HdrTransfer transfer_;
@@ -155,7 +173,7 @@ void LogLut::build(F f, const int min_exp, const int max_exp, const bool zero_at
   std::memcpy(&lo_bits, &lo_, 4);
   std::memcpy(&hi_bits, &hi_, 4);
   base_bits_ = lo_bits;
-  const uint32_t n = ((hi_bits - lo_bits) >> 13) + 2;
+  const uint32_t n = ((hi_bits - lo_bits) >> 13) + 2;  // apply() reads up to the last entry at x = hi
   table_.resize(n);
   for (uint32_t i = 0; i < n; i++) {
     const uint32_t bits = lo_bits + (i << 13);
@@ -165,6 +183,43 @@ void LogLut::build(F f, const int min_exp, const int max_exp, const bool zero_at
   }
   f_lo_ = table_[0];
   f_hi_ = static_cast<float>(f(static_cast<double>(hi_)));
+}
+
+inline void LogLut::apply(const float* in, float* out, const int n) const {
+  float clamped[MAX_BLOCK];
+  uint32_t bits[MAX_BLOCK];
+  int32_t index[MAX_BLOCK];
+  float fraction[MAX_BLOCK];
+  float a[MAX_BLOCK];
+  float b[MAX_BLOCK];
+  const float lo = lo_;
+  const float hi = hi_;
+  for (int i = 0; i < n; i++) {
+    const float x = in[i] > lo ? in[i] : lo;
+    clamped[i] = x < hi ? x : hi;
+  }
+  std::memcpy(bits, clamped, static_cast<size_t>(n) * sizeof(float));
+  const uint32_t base = base_bits_;
+  for (int i = 0; i < n; i++) {
+    const uint32_t d = bits[i] - base;
+    index[i] = static_cast<int32_t>(d >> 13);
+    fraction[i] = static_cast<float>(static_cast<int32_t>(d & 0x1FFFu)) * (1.0F / 8192.0F);
+  }
+  const float* table = table_.data();
+  for (int i = 0; i < n; i++) {
+    a[i] = table[index[i]];
+    b[i] = table[index[i] + 1];
+  }
+  const float below_slope = zero_at_zero_ ? f_lo_ / lo_ : 0.0F;  // under lo: a line to 0, or the constant f(lo)
+  const float below_base = zero_at_zero_ ? 0.0F : f_lo_;
+  const float f_hi = f_hi_;
+  for (int i = 0; i < n; i++) {
+    const float x = in[i];
+    const float inside = a[i] + (b[i] - a[i]) * fraction[i];
+    const float below = below_base + (x > 0.0F ? x : 0.0F) * below_slope;
+    const float low_or_inside = x < lo ? below : inside;
+    out[i] = x >= hi ? f_hi : low_or_inside;
+  }
 }
 
 inline float LogLut::operator()(const float x) const {

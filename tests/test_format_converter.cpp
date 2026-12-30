@@ -1,6 +1,8 @@
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include "format_converter.h"
@@ -380,7 +382,75 @@ static void test_stretch_fills_canvas() {
   free_frame(dst);
 }
 
+// An unscaled HDR picture skips swscale (FormatConverter::can_map_yuv_directly). The same picture tagged BT.2020 constant luminance goes through swscale with
+// the same matrix, so both ways must show the same thing, for any thread count.
+static void test_hdr_direct_path_matches_swscale(const AVPixelFormat format, const AVColorTransferCharacteristic trc, const ToneMode mode) {
+  const int width = 322;
+  const int height = 258;
+  AVFrame* src = alloc_frame(width, height, format);
+  src->color_range = AVCOL_RANGE_MPEG;
+  src->color_trc = trc;
+  const bool p010 = format == AV_PIX_FMT_P010LE;
+  for (int y = 0; y < height; y++) {
+    for (int x = 0; x < width; x++) {
+      const int luma = 200 + x * 500 / width + y % 7;
+      reinterpret_cast<uint16_t*>(src->data[0] + y * src->linesize[0])[x] = static_cast<uint16_t>(p010 ? luma << 6 : luma);
+      if (x < width / 2 && y < height / 2) {
+        const int cb = 480 + x / 3;
+        const int cr = 490 + y / 3;
+        if (p010) {
+          uint16_t* row = reinterpret_cast<uint16_t*>(src->data[1] + y * src->linesize[1]);
+          row[x * 2] = static_cast<uint16_t>(cb << 6);
+          row[x * 2 + 1] = static_cast<uint16_t>(cr << 6);
+        } else {
+          reinterpret_cast<uint16_t*>(src->data[1] + y * src->linesize[1])[x] = static_cast<uint16_t>(cb);
+          reinterpret_cast<uint16_t*>(src->data[2] + y * src->linesize[2])[x] = static_cast<uint16_t>(cr);
+        }
+      }
+    }
+  }
+
+  ToneSettings settings;
+  settings.mode = mode;
+  const auto tone_state = std::make_shared<ToneMapState>(settings);
+  AVFrame* out[3];
+  for (int i = 0; i < 3; i++) {
+    src->colorspace = i == 2 ? AVCOL_SPC_BT2020_CL : AVCOL_SPC_BT2020_NCL;
+    out[i] = alloc_frame(width, height, AV_PIX_FMT_RGB24);
+    FormatConverter converter(width, height, width, height, format, AV_PIX_FMT_RGB24, src->colorspace, src->color_range, ConversionFit::Stretch, NONE, SWS_BICUBIC | SWS_FULL_CHR_H_INT | SWS_ACCURATE_RND, false, tone_state, i == 0 ? 1 : 4);
+    converter(src, out[i]);
+  }
+  int worst = 0;
+  bool same_for_threads = true;
+  for (int y = 0; y < height; y++) {
+    const uint8_t* rows[3];
+    for (int i = 0; i < 3; i++) {
+      rows[i] = out[i]->data[0] + y * out[i]->linesize[0];
+    }
+    same_for_threads = same_for_threads && std::memcmp(rows[0], rows[1], width * 3) == 0;
+    for (int x = 0; x < width * 3; x++) {
+      worst = std::max(worst, std::abs(rows[1][x] - rows[2][x]));
+    }
+  }
+  const std::string label = std::string("hdr direct path = swscale path, ") + (p010 ? "p010le" : "yuv420p10le") + (trc == AVCOL_TRC_SMPTE2084 ? " PQ " : " HLG ") + tone_mode_cli_name(mode) + ", max difference " + std::to_string(worst) + " of 255";
+  (worst <= 1 && same_for_threads ? pass : fail)(label.c_str());
+
+  for (AVFrame* frame : out) {
+    av_freep(&frame->data[0]);
+    av_frame_free(&frame);
+  }
+  av_freep(&src->data[0]);
+  av_frame_free(&src);
+}
+
 int main() {
+  for (const AVPixelFormat format : {AV_PIX_FMT_YUV420P10LE, AV_PIX_FMT_P010LE}) {
+    for (const AVColorTransferCharacteristic trc : {AVCOL_TRC_SMPTE2084, AVCOL_TRC_ARIB_STD_B67}) {
+      for (const ToneMode mode : {ToneMode::Mobius, ToneMode::Bt2390}) {
+        test_hdr_direct_path_matches_swscale(format, trc, mode);
+      }
+    }
+  }
   test_native_rgb24_centered();
   test_native_rgb24_odd_offset_and_linesize();
   test_native_rgb48le();

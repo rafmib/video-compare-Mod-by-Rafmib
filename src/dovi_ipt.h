@@ -9,6 +9,7 @@
 #include <memory>
 #include <vector>
 #include "tone_map.h"
+#include "yuv_rows.h"
 extern "C" {
 #include <libavutil/buffer.h>
 #include <libavutil/dovi_meta.h>
@@ -24,7 +25,7 @@ class DoviIptConverter {
   ~DoviIptConverter();
 
   // Little-endian planar or semi-planar Y'CbCr layouts, 8 to 16 bits (yuv420p10le, and p010le from the hardware decoders).
-  static bool supports(AVPixelFormat format);
+  static bool supports(const AVPixelFormat format) { return YuvRowReader::supports(format); }
 
   static constexpr AVPixelFormat OUTPUT_FORMAT = AV_PIX_FMT_YUV444P16LE;
 

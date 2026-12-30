@@ -20,6 +20,7 @@ extern "C" {
 #include "ffmpeg.h"
 #include "frame_metadata.h"
 #include "row_workers.h"
+#include "yuv_rows.h"
 
 static constexpr int FIXED_1_0 = (1 << 16);
 
@@ -261,12 +262,19 @@ void FormatConverter::init() {
 
   const int contrast = sws_dest_pixel_format_ == AV_PIX_FMT_RGB48LE ? yuv_to_rgb48_contrast(src_pixel_format(), src_color_range_, active_flags_) : FIXED_1_0;
 
-  sws_setColorspaceDetails(conversion_context_, yuv2rgb_coeffs, sws_color_range, yuv2rgb_coeffs, sws_color_range, 0, contrast, FIXED_1_0);
+  if (worker_contexts_.empty()) {
+    sws_setColorspaceDetails(conversion_context_, yuv2rgb_coeffs, sws_color_range, yuv2rgb_coeffs, sws_color_range, 0, contrast, FIXED_1_0);
+  }
+  for (SwsContext* context : worker_contexts_) {
+    sws_setColorspaceDetails(context, yuv2rgb_coeffs, sws_color_range, yuv2rgb_coeffs, sws_color_range, 0, contrast, FIXED_1_0);
+  }
 }
 
-// With more than one thread the context is built with the explicit-init variant of the frame API (sws_alloc_context + options + sws_init_context, scaled with
-// sws_scale_frame), the only form of libswscale that slices a frame over worker threads. Frame properties stay fixed at init, and sws_setColorspaceDetails
-// (matrix, range, contrast gain) applies to it exactly as to a legacy context. Single-threaded, or when that setup is refused, it is the plain sws_getContext.
+// With more than one thread, every worker gets its own single-threaded context and converts blocks of rows with the slice API (sws_frame_start,
+// sws_receive_slice), as libswscale's own threads do, except that the blocks are handed out one by one: libswscale splits the picture in equal parts, and the
+// slowest core then sets the pace. The contexts are made with sws_alloc_context + options + sws_init_context; frame properties stay fixed at init, and
+// sws_setColorspaceDetails (matrix, range, contrast gain) applies to them as to a legacy context. Single-threaded, or when that setup is refused, it is the
+// plain sws_getContext.
 void FormatConverter::create_sws_context() {
   conversion_context_ = nullptr;
 
@@ -274,8 +282,11 @@ void FormatConverter::create_sws_context() {
   const int sws_dest_h = sws_output_extent(conversion_fit_, src_height_, dest_height_);
 
   if (threads_ > 1 && av_pix_fmt_count_planes(sws_dest_pixel_format_) == 1) {
-    SwsContext* context = sws_alloc_context();
-    if (context != nullptr) {
+    for (int i = 0; i < threads_; i++) {
+      SwsContext* context = sws_alloc_context();
+      if (context == nullptr) {
+        break;
+      }
       av_opt_set_int(context, "srcw", static_cast<int64_t>(src_width()), 0);
       av_opt_set_int(context, "srch", static_cast<int64_t>(src_height()), 0);
       av_opt_set_int(context, "src_format", src_pixel_format(), 0);
@@ -283,19 +294,20 @@ void FormatConverter::create_sws_context() {
       av_opt_set_int(context, "dsth", sws_dest_h, 0);
       av_opt_set_int(context, "dst_format", sws_dest_pixel_format_, 0);
       av_opt_set_int(context, "sws_flags", active_flags_, 0);
-      av_opt_set_int(context, "threads", threads_, 0);
-      if (sws_init_context(context, nullptr, nullptr) >= 0) {
-        conversion_context_ = context;
-        sws_dst_frame_ = av_frame_alloc();
-      } else {
+      if (sws_init_context(context, nullptr, nullptr) < 0) {
         sws_freeContext(context);
+        break;
       }
+      worker_contexts_.push_back(context);
     }
-  }
-
-  if (conversion_context_ != nullptr && sws_dst_frame_ == nullptr) {
-    sws_freeContext(conversion_context_);
-    conversion_context_ = nullptr;
+    if (static_cast<int>(worker_contexts_.size()) == threads_) {
+      sws_dst_frame_ = av_frame_alloc();
+    }
+    if (sws_dst_frame_ != nullptr) {
+      conversion_context_ = worker_contexts_[0];
+    } else {
+      free_worker_contexts();
+    }
   }
 
   if (conversion_context_ == nullptr) {
@@ -322,8 +334,18 @@ void FormatConverter::create_sws_context() {
   }
 }
 
+void FormatConverter::free_worker_contexts() {
+  for (SwsContext* context : worker_contexts_) {
+    sws_freeContext(context);
+  }
+  worker_contexts_.clear();
+}
+
 void FormatConverter::free() {
-  sws_freeContext(conversion_context_);
+  if (worker_contexts_.empty()) {
+    sws_freeContext(conversion_context_);
+  }
+  free_worker_contexts();
   conversion_context_ = nullptr;
   av_frame_free(&sws_dst_frame_);
   av_freep(&dither_buffer_);
@@ -333,21 +355,49 @@ int FormatConverter::threads() const {
   return threads_;
 }
 
-void FormatConverter::scale_to_packed(const AVFrame* src, uint8_t* dst_data, const int dst_linesize) {
+// Blocks of rows converted by the workers into sws_dst_frame_. False when libswscale refused; the caller then converts the whole picture itself.
+bool FormatConverter::scale_blocks(const AVFrame* src, const std::function<void(int, int)>& then) {
+  std::atomic<bool> ok{true};
+  for (SwsContext* context : worker_contexts_) {
+    // takes references to both frames: no copy
+    if (sws_frame_start(context, sws_dst_frame_, src) < 0 || sws_send_slice(context, 0, static_cast<unsigned int>(src_height_)) < 0) {
+      ok = false;
+    }
+  }
+  if (ok) {
+    const int rows = sws_dst_frame_->height;
+    row_workers_->run_dynamic_indexed(
+        rows,
+        [&](const int start_row, const int end_row, const int worker) {
+          if (sws_receive_slice(worker_contexts_[worker], static_cast<unsigned int>(start_row), static_cast<unsigned int>(end_row - start_row)) < 0) {
+            ok = false;
+          } else if (then) {
+            then(start_row, end_row);
+          }
+        },
+        (dynamic_block_rows(rows, threads_) + 15) & ~15);
+  }
+  for (SwsContext* context : worker_contexts_) {
+    sws_frame_end(context);
+  }
+  return ok;
+}
+
+void FormatConverter::scale_to_packed(const AVFrame* src, uint8_t* dst_data, const int dst_linesize, const std::function<void(int, int)>& then) {
   if (sws_dst_frame_ != nullptr) {
-    // The wrapper carries a non-owning buffer reference (sws_scale_frame needs one to write into the given planes rather than allocate its own).
+    // The wrapper carries a non-owning buffer reference (swscale needs one to write into the given planes rather than allocate its own).
     sws_dst_frame_->extended_data = sws_dst_frame_->data;
     sws_dst_frame_->data[0] = dst_data;
     sws_dst_frame_->linesize[0] = dst_linesize;
     sws_dst_frame_->buf[0] = av_buffer_create(dst_data, static_cast<size_t>(dst_linesize) * static_cast<size_t>(sws_dst_frame_->height), no_free, nullptr, 0);
-    const int result = sws_dst_frame_->buf[0] != nullptr ? sws_scale_frame(conversion_context_, sws_dst_frame_, src) : AVERROR(ENOMEM);
+    const bool converted = sws_dst_frame_->buf[0] != nullptr && scale_blocks(src, then);
     av_buffer_unref(&sws_dst_frame_->buf[0]);
     sws_dst_frame_->data[0] = nullptr;
     sws_dst_frame_->linesize[0] = 0;
-    if (result >= 0) {
+    if (converted) {
       return;
     }
-    // Not expected (same context, same properties); the context also works through the legacy call, on one thread.
+    // Not expected (same contexts, same properties); a context also works through the legacy call, on one thread.
   }
 
   uint8_t* data[4] = {dst_data, nullptr, nullptr, nullptr};
@@ -357,11 +407,14 @@ void FormatConverter::scale_to_packed(const AVFrame* src, uint8_t* dst_data, con
             src->data, src->linesize, 0, src_height_,
             // Destination
             data, linesize);
+  if (then) {
+    run_rows(sws_output_extent(conversion_fit_, src_height_, dest_height_), then);
+  }
 }
 
 void FormatConverter::run_rows(const int rows, const std::function<void(int, int)>& fn) {
   if (row_workers_ != nullptr) {
-    row_workers_->run_static(rows, fn);
+    row_workers_->run_dynamic(rows, fn, dynamic_block_rows(rows, threads_));
   } else {
     fn(0, rows);
   }
@@ -406,6 +459,14 @@ bool FormatConverter::tone_map_active() const {
 
 void FormatConverter::set_pending_flags(const int flags) {
   pending_flags_.store(flags, std::memory_order_relaxed);
+}
+
+// HDR picture that needs no scaling: read, matrix, tone map and quantise it in one pass, about twice as fast as through swscale and a RGB48 picture.
+// The chroma is interpolated as swscale does (same bicubic, same sample positions), so a side that does need scaling still looks the same.
+bool FormatConverter::can_map_yuv_directly(const AVFrame* src, const int out_width, const int out_height) const {
+  static constexpr int ACCURATE_FLAGS = SWS_BICUBIC | SWS_FULL_CHR_H_INT;
+  const bool bt2020 = src->colorspace == AVCOL_SPC_BT2020_NCL || src->colorspace == AVCOL_SPC_UNSPECIFIED;  // the matrix init() picks for an untagged HDR side
+  return tone_active_ && bt2020 && (active_flags_ & ACCURATE_FLAGS) == ACCURATE_FLAGS && src->width == out_width && src->height == out_height && YuvRowReader::supports(src_pixel_format_);
 }
 
 void FormatConverter::operator()(AVFrame* src, AVFrame* dst) {
@@ -514,7 +575,22 @@ void FormatConverter::operator()(AVFrame* src, AVFrame* dst) {
     }
   };
 
-  if (tone_active_) {
+  if (can_map_yuv_directly(src, out_width, out_height)) {
+    const ToneMapper* mapper = tone_mapper_.get();
+    const ToneOutput output = dest_pixel_format() != AV_PIX_FMT_RGB24 ? ToneOutput::Rgb48Ten : (use_dither_ ? ToneOutput::Rgb24Dither : ToneOutput::Rgb24Round);
+    const ToneMapper::YuvScale scale = ToneMapper::yuv_scale(max_component_depth(src_pixel_format_), src->color_range == AVCOL_RANGE_JPEG);
+
+    run_rows(out_height, [=](const int start_row, const int end_row) {
+      YuvRowReader reader(src, true, true);
+      std::vector<float> luma(out_width);
+      std::vector<float> cb(out_width);
+      std::vector<float> cr(out_width);
+      for (int y = start_row; y < end_row; y++) {
+        reader.read(y, luma.data(), cb.data(), cr.data());
+        mapper->map_yuv_row(luma.data(), cb.data(), cr.data(), scale, out + static_cast<ptrdiff_t>(y) * out_linesize, out_width, y, output);
+      }
+    });
+  } else if (tone_active_) {
     // RGB24: swscale into the RGB48 work buffer, then map + quantise into dst. RGB48 (10-bit mode): swscale into dst, map in place.
     // (native placement mid-row in RGB48: swscale into the aligned scratch, then map from it into the canvas)
     const bool to_rgb24 = dest_pixel_format() == AV_PIX_FMT_RGB24;
@@ -524,37 +600,36 @@ void FormatConverter::operator()(AVFrame* src, AVFrame* dst) {
     uint8_t* rgb48 = to_rgb24 ? dither_buffer_ : (out_x_offset ? native_scratch_ : out);
     const int rgb48_stride = to_rgb24 ? dither_linesize_ : (out_x_offset ? native_scratch_linesize_ : out_linesize);
 
-    scale_to_packed(src, rgb48, rgb48_stride);
-
     const ToneMapper* mapper = tone_mapper_.get();
     const ToneOutput output = !to_rgb24 ? ToneOutput::Rgb48Ten : (use_dither_ ? ToneOutput::Rgb24Dither : ToneOutput::Rgb24Round);
     const size_t out_stride = static_cast<size_t>(out_linesize);
     const size_t in_stride = static_cast<size_t>(rgb48_stride);
     const int width = out_width;
 
-    run_rows(out_height, [=](const int start_row, const int end_row) { mapper->map_rows(rgb48, in_stride, out, out_stride, width, start_row, end_row, output); });
+    scale_to_packed(src, rgb48, rgb48_stride, [=](const int start_row, const int end_row) { mapper->map_rows(rgb48, in_stride, out, out_stride, width, start_row, end_row, output); });
   } else if (use_quantiser_) {
     // RGB48 source of the same size (the SDR normalisation output): quantise straight from the frame, no swscale copy.
     const bool direct = src_pixel_format_ == AV_PIX_FMT_RGB48LE && static_cast<int>(src_width_) == out_width && static_cast<int>(src_height_) == out_height;
     const uint8_t* rgb48 = direct ? src->data[0] : dither_buffer_;
     const size_t rgb48_stride = static_cast<size_t>(direct ? src->linesize[0] : dither_linesize_);
 
-    if (!direct) {
-      scale_to_packed(src, dither_buffer_, dither_linesize_);
-    }
-
     uint8_t* rgb24 = out;
     const size_t rgb24_stride = static_cast<size_t>(out_linesize);
     const int width = out_width;
     const bool dither = use_dither_;
 
-    run_rows(out_height, [=](const int start_row, const int end_row) {
+    const auto quantise = [=](const int start_row, const int end_row) {
       if (dither) {
         dither::quantize_rgb48_to_rgb24_rows(rgb48, rgb48_stride, rgb24, rgb24_stride, width, start_row, end_row);
       } else {
         dither::round_rgb48_to_rgb24_rows(rgb48, rgb48_stride, rgb24, rgb24_stride, width, start_row, end_row);
       }
-    });
+    };
+    if (direct) {
+      run_rows(out_height, quantise);
+    } else {
+      scale_to_packed(src, dither_buffer_, dither_linesize_, quantise);
+    }
   } else if (sws_dst_frame_ != nullptr || out_offset) {
     scale_to_output();
   } else {
